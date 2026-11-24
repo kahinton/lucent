@@ -636,6 +636,61 @@ class TestTaskLifecycle:
         assert failed["completed_at"] is not None
 
     @pytest.mark.asyncio
+    async def test_fail_task_remote_empty_outcome_is_not_rejected_output(
+        self, repo, task, test_organization
+    ):
+        """A remote session that produced nothing rejected nothing.
+
+        The remote engine supplies its verdict (``outcome``) and the length
+        actually produced. Recording that payload as ``rejected_output_chars``
+        counted the explanatory placeholder as discarded work — the exact
+        false signal a failed remote task used to advertise.
+        """
+        org = str(test_organization["id"])
+        await repo.claim_task(str(task["id"]), "daemon-1", org_id=org)
+        placeholder = "The agent session ran but produced no text output (0 characters)."
+        await repo.fail_task(
+            str(task["id"]),
+            "Remote executor exited with code 1",
+            result=placeholder,
+            outcome="empty",
+            produced_chars=0,
+            org_id=org,
+        )
+
+        events = await repo.list_task_events(str(task["id"]), org_id=org)
+        failed = [e for e in events["items"] if e["event_type"] == "failed"]
+        metadata = failed[-1]["metadata"]
+        assert "rejected_output_chars" not in metadata
+        assert metadata["outcome"] == "empty"
+        assert metadata["produced_chars"] == 0
+
+    @pytest.mark.asyncio
+    async def test_fail_task_unclassified_payload_keeps_rejected_output_signal(
+        self, repo, task, test_organization
+    ):
+        """The script/validation failure path really did reject a payload.
+
+        Those callers pass the rejected text without a session verdict, so the
+        legacy key must keep recording its length — the fix for the remote
+        path must not silence a true rejection.
+        """
+        org = str(test_organization["id"])
+        await repo.claim_task(str(task["id"]), "daemon-1", org_id=org)
+        rejected = "script stderr: output contract violation"
+        await repo.fail_task(
+            str(task["id"]),
+            "Script output failed the task's output_contract",
+            result=rejected,
+            org_id=org,
+        )
+
+        events = await repo.list_task_events(str(task["id"]), org_id=org)
+        failed = [e for e in events["items"] if e["event_type"] == "failed"]
+        metadata = failed[-1]["metadata"]
+        assert metadata["rejected_output_chars"] == len(rejected)
+
+    @pytest.mark.asyncio
     async def test_mark_task_needs_review_and_retry(self, repo, task, test_organization):
         await repo.claim_task(
             str(task["id"]), "daemon-1", org_id=str(test_organization["id"])
@@ -714,6 +769,51 @@ class TestTaskLifecycle:
             str(task["id"]), org_id=str(test_organization["id"])
         )
         assert result is None
+
+    @pytest.mark.asyncio
+    async def test_retry_clears_stale_terminal_summary(
+        self, repo, task, test_organization, db_pool
+    ):
+        """A pending task must make no terminal claim at all.
+
+        ``retry_task`` nulls ``result`` and ``error``; before this guard it
+        left ``result_summary`` (and the validation verdict on the discarded
+        result) behind, so a re-queued task still advertised how its previous
+        attempt ended.
+        """
+        org = str(test_organization["id"])
+        await repo.claim_task(str(task["id"]), "daemon-1", org_id=org)
+        failed = await repo.fail_task(
+            str(task["id"]),
+            "Remote executor exited with code 1",
+            result="The agent session ran but produced no text output.",
+            result_summary="The agent session ran but produced no text output.",
+            org_id=org,
+        )
+        assert failed["result_summary"] is not None
+
+        # fail_task has no validation parameters; stamp the verdict an earlier
+        # result could have left so the retry reset is actually exercised.
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE tasks
+                   SET result_structured = '{"summary": "stale"}'::jsonb,
+                       validation_status = 'invalid',
+                       validation_errors = '["total is not an integer"]'::jsonb
+                   WHERE id = $1""",
+                failed["id"],
+            )
+
+        retried = await repo.retry_task(str(task["id"]), org_id=org)
+
+        assert retried is not None
+        assert retried["status"] == "pending"
+        assert retried["result"] is None
+        assert retried["error"] is None
+        assert retried["result_summary"] is None
+        assert retried["result_structured"] is None
+        assert retried["validation_status"] == "not_applicable"
+        assert retried["validation_errors"] is None
 
     @pytest.mark.asyncio
     async def test_full_lifecycle(self, repo, task, test_organization):

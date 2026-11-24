@@ -304,3 +304,166 @@ def test_client_reports_what_is_missing_instead_of_a_bare_exit_code(tmp_path):
     for expected in ("backend_id", "model", "execution_config"):
         assert expected in result.output
     assert "lucent-dev" in result.output
+
+
+# ── Session verdict: empty, failed-with-a-reason, and accepted are distinct ──
+#
+# The defect behind this section: a session that produced text but ended in an
+# engine error was reported as "The agent session finished without producing
+# any text output." — the reason was dropped at the session seam and the
+# failure was presented as emptiness. These tests pin both halves of the fix:
+# the session must carry the reason forward (Seam A), and the executor must
+# keep partial text plus that reason in the stored record (Seam B).
+
+
+def _stub_session_outcome(monkeypatch, outcome):
+    """Make the remote-side session return ``outcome`` without an engine call."""
+
+    async def fake_run_task_session(plan):
+        return outcome
+
+    monkeypatch.setattr(
+        "lucent.llm.remote_session.run_task_session", fake_run_task_session
+    )
+
+
+def _run_engine_with_outcome(monkeypatch, tmp_path, outcome):
+    from lucent.llm.remote_session import encode_plan_for_transport
+
+    _stub_session_outcome(monkeypatch, outcome)
+    task = {"id": "t1", "execution_plan": encode_plan_for_transport(_plan())}
+    return agent.execute_engine(_engine_config(), task, str(tmp_path))
+
+
+def _run_session_against_fake_engine(monkeypatch, events, final):
+    """Drive the real ``run_task_session`` with a scripted engine."""
+    import asyncio
+
+    from lucent.llm.remote_session import run_task_session
+
+    class FakeEngine:
+        async def run_session_streaming(self, **kwargs):
+            on_event = kwargs["on_event"]
+            for event in events:
+                on_event(event)
+            return final
+
+    monkeypatch.setattr(
+        "lucent.llm.engine_registry.get_engine", lambda name: FakeEngine()
+    )
+    return asyncio.run(run_task_session(_plan()))
+
+
+# Seam A: the session-level outcome must carry the reason, not drop it.
+
+
+def test_run_task_session_carries_partial_text_and_reason_on_error(monkeypatch):
+    from lucent.llm.engine import SessionEvent, SessionEventType
+    from lucent.llm.remote_session import SessionOutcomeState
+
+    outcome = _run_session_against_fake_engine(
+        monkeypatch,
+        [
+            SessionEvent(
+                type=SessionEventType.MESSAGE, content="partial report from the agent"
+            ),
+            SessionEvent(
+                type=SessionEventType.ERROR,
+                content="terminal_reason=error_max_turns; api_error_status=500",
+            ),
+        ],
+        None,
+    )
+
+    assert outcome.state is SessionOutcomeState.REJECTED
+    assert outcome.text == "partial report from the agent"
+    assert "terminal_reason=error_max_turns" in (outcome.reason or "")
+    assert "api_error_status=500" in (outcome.reason or "")
+
+
+def test_run_task_session_empty_session_does_not_invent_a_reason(monkeypatch):
+    from lucent.llm.remote_session import SessionOutcomeState
+
+    outcome = _run_session_against_fake_engine(monkeypatch, [], None)
+
+    assert outcome.state is SessionOutcomeState.EMPTY
+    assert outcome.text == ""
+    assert outcome.reason is None
+
+
+def test_run_task_session_accepts_normal_text(monkeypatch):
+    from lucent.llm.engine import SessionEvent, SessionEventType
+    from lucent.llm.remote_session import SessionOutcomeState
+
+    outcome = _run_session_against_fake_engine(
+        monkeypatch,
+        [SessionEvent(type=SessionEventType.MESSAGE, content="complete answer")],
+        "complete answer",
+    )
+
+    assert outcome.state is SessionOutcomeState.ACCEPTED
+    assert outcome.text == "complete answer"
+
+
+# Seam B: the stored record must let an operator tell the two cases apart.
+
+_PARTIAL = "partial report from the agent"
+_FAILURE_REASON = "terminal_reason=error_max_turns; api_error_status=500"
+
+
+def test_rejected_session_keeps_partial_text_and_names_the_reason(monkeypatch, tmp_path):
+    """(a) partial text + an error reason -> both present, ok False."""
+    from lucent.llm.remote_session import SessionOutcome, SessionOutcomeState
+
+    result = _run_engine_with_outcome(
+        monkeypatch,
+        tmp_path,
+        SessionOutcome(SessionOutcomeState.REJECTED, _PARTIAL, _FAILURE_REASON),
+    )
+
+    assert result.ok is False
+    assert result.exit_code == 1
+    assert result.session_outcome == "rejected"
+    assert _PARTIAL in result.output
+    assert _FAILURE_REASON in result.output
+    assert result.rejection_reason == _FAILURE_REASON
+    assert result.produced_chars == len(_PARTIAL)
+    # A failure must never be dressed up as emptiness.
+    assert "produced no text output" not in result.output
+    assert "finished without producing" not in result.output
+
+
+def test_empty_session_has_its_own_message_and_no_reason(monkeypatch, tmp_path):
+    """(b) None with no reason -> the distinct empty message, ok False."""
+    from lucent.llm.remote_session import SessionOutcome, SessionOutcomeState
+
+    result = _run_engine_with_outcome(
+        monkeypatch, tmp_path, SessionOutcome(SessionOutcomeState.EMPTY, "", None)
+    )
+
+    assert result.ok is False
+    assert result.exit_code == 1
+    assert result.session_outcome == "empty"
+    assert "produced no text output" in result.output
+    assert "0 characters" in result.output
+    assert result.produced_chars == 0
+    assert result.rejection_reason is None
+    # The empty message must not read like the rejected one.
+    assert "Rejected because" not in result.output
+    assert "finished without producing" not in result.output
+
+
+def test_accepted_session_returns_text_unchanged(monkeypatch, tmp_path):
+    """(c) normal text -> ok True, exit 0, output unchanged."""
+    from lucent.llm.remote_session import SessionOutcome, SessionOutcomeState
+
+    text = "Done: updated three files and ran the suite."
+    result = _run_engine_with_outcome(
+        monkeypatch, tmp_path, SessionOutcome(SessionOutcomeState.ACCEPTED, text)
+    )
+
+    assert result.ok is True
+    assert result.exit_code == 0
+    assert result.output == text
+    assert result.session_outcome == "accepted"
+    assert result.produced_chars == len(text)

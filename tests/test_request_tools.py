@@ -563,6 +563,33 @@ class TestLogTaskEvent:
         )
         assert result["error"] == "Task not found"
 
+    @pytest.mark.asyncio
+    async def test_log_event_rejects_non_uuid_task_id_with_cause(self, mcp, auth_user):
+        """A model-invented id must produce an actionable ToolError.
+
+        Passing a non-UUID straight to the repository raises a bare
+        ``ValueError``; the MCP SDK classifies that as a crash and sanitizes
+        the message to the causeless literal ``Error executing tool
+        log_task_event``. The caller cannot see which argument was wrong or
+        what it sent, so it cannot retry correctly.
+        """
+        from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+
+        with pytest.raises(ToolError) as excinfo:
+            await _call(
+                mcp,
+                "log_task_event",
+                {"task_id": "7303002a", "event_type": "progress"},
+            )
+
+        assert not isinstance(excinfo.value, UnexpectedToolError)
+        message = str(excinfo.value)
+        assert "task_id" in message
+        assert "7303002a" in message
+        assert "not a valid UUID" in message
+        # The causeless literal is exactly the sanitized crash message.
+        assert message != "Error executing tool log_task_event"
+
 
 # ============================================================================
 # link_task_memory

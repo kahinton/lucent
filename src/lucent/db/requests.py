@@ -5308,8 +5308,9 @@ class RequestRepository:
                 row = await conn.fetchrow(
                     """UPDATE tasks SET status = 'pending', claimed_by = NULL,
                        claimed_at = NULL, claim_expires_at = NULL, last_heartbeat_at = NULL,
-                       completed_at = NULL, result = NULL,
-                       error = NULL, updated_at = $2
+                       completed_at = NULL, result = NULL, result_structured = NULL,
+                       result_summary = NULL, validation_status = 'not_applicable',
+                       validation_errors = NULL, error = NULL, updated_at = $2
                        WHERE id = $1 AND status IN ('failed', 'needs_review')
                        AND organization_id = $3 RETURNING *""",
                     UUID(task_id),
@@ -5323,8 +5324,9 @@ class RequestRepository:
                 row = await conn.fetchrow(
                     """UPDATE tasks SET status = 'pending', claimed_by = NULL,
                        claimed_at = NULL, claim_expires_at = NULL, last_heartbeat_at = NULL,
-                       completed_at = NULL, result = NULL,
-                       error = NULL, updated_at = $2
+                       completed_at = NULL, result = NULL, result_structured = NULL,
+                       result_summary = NULL, validation_status = 'not_applicable',
+                       validation_errors = NULL, error = NULL, updated_at = $2
                        WHERE id = $1 AND status IN ('failed', 'needs_review') RETURNING *""",
                     UUID(task_id),
                     now,
