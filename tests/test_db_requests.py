@@ -4,6 +4,7 @@ Covers: request CRUD, task lifecycle, events, memory links, dashboard queries.
 """
 
 import asyncio
+import json
 
 import pytest
 import pytest_asyncio
@@ -1213,6 +1214,89 @@ class TestGetRequestWithTasks:
         assert result["tasks"] == []
         assert result["task_tree"] == []
         assert result["stats"]["total"] == 0
+
+    @pytest.mark.asyncio
+    async def test_non_script_task_has_no_tool_access_summary(
+        self, repo, req, task, test_organization
+    ):
+        """Only a script task can declare tool access; other kinds get nothing."""
+        org = str(test_organization["id"])
+        result = await repo.get_request_with_tasks(str(req["id"]), org)
+        found = next(t for t in result["tasks"] if t["id"] == task["id"])
+        assert "tool_access_summary" not in found
+
+    @pytest.mark.asyncio
+    async def test_script_tool_access_summary_reports_declaration_and_key(
+        self, repo, db_pool, req, task, test_organization, test_user
+    ):
+        """The projection shows declared tools and whether a key was minted.
+
+        It must never carry key material: only the derived booleans are added
+        to the task row.
+        """
+        from uuid import UUID
+
+        from lucent.db.api_key import ApiKeyRepository
+
+        org = str(test_organization["id"])
+        tid = str(task["id"])
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE tasks
+                      SET task_kind = 'script',
+                          execution_config = $2::jsonb
+                    WHERE id = $1""",
+                UUID(tid),
+                '{"source": "inline", "script": "print(1)",'
+                ' "tool_access": {"tools": ["search_memories"]}}',
+            )
+
+        result = await repo.get_request_with_tasks(str(req["id"]), org)
+        found = next(t for t in result["tasks"] if t["id"] == task["id"])
+        assert found["tool_access_summary"] == {
+            "declared": True,
+            "tools": ["search_memories"],
+            "allow_writes": False,
+            "key_minted": False,
+        }
+
+        await ApiKeyRepository(db_pool).create(
+            user_id=UUID(str(test_user["id"])),
+            organization_id=UUID(org),
+            name=f"script-tool-{tid}-abcd1234",
+            scopes=["script-tool-access"],
+        )
+
+        result = await repo.get_request_with_tasks(str(req["id"]), org)
+        found = next(t for t in result["tasks"] if t["id"] == task["id"])
+        assert found["tool_access_summary"]["key_minted"] is True
+        # The summary is derived metadata only — no key, no hash, no prefix.
+        assert "key_prefix" not in found["tool_access_summary"]
+
+    @pytest.mark.asyncio
+    async def test_script_task_without_declaration_reports_no_access(
+        self, repo, db_pool, req, task, test_organization
+    ):
+        from uuid import UUID
+
+        org = str(test_organization["id"])
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE tasks
+                      SET task_kind = 'script',
+                          execution_config = $2::jsonb
+                    WHERE id = $1""",
+                UUID(str(task["id"])),
+                '{"source": "inline", "script": "print(1)"}',
+            )
+        result = await repo.get_request_with_tasks(str(req["id"]), org)
+        found = next(t for t in result["tasks"] if t["id"] == task["id"])
+        assert found["tool_access_summary"] == {
+            "declared": False,
+            "tools": [],
+            "allow_writes": False,
+            "key_minted": False,
+        }
 
 
 class TestDashboardQueries:
@@ -2765,3 +2849,118 @@ class TestUpdatePendingTask:
                 task["id"],
             )
         assert row is not None
+
+
+class TestExecutionConfigShape:
+    """`tasks.execution_config` is an object for new rows, a string historically.
+
+    `_insert_task_row` used to pre-serialise the config with `json.dumps`, and
+    the pool's jsonb codec (`encoder=json.dumps`) encoded it a second time, so
+    every historical row holds a jsonb *string* scalar. The write site now
+    hands the codec the mapping, which stores a jsonb *object*. Both shapes
+    coexist in the table forever, so every reader must tolerate both.
+    """
+
+    @pytest.mark.asyncio
+    async def test_create_task_stores_execution_config_as_jsonb_object(
+        self, repo, req, test_organization
+    ):
+        """A new row is a jsonb object that round-trips to the caller's dict."""
+        org = str(test_organization["id"])
+        config = {"executor": "engine", "timeout_seconds": 1800}
+
+        created = await repo.create_task(
+            request_id=str(req["id"]),
+            title="Remote-pinned task",
+            org_id=org,
+            agent_type="code",
+            execution_config=config,
+        )
+
+        # The codec decodes the stored object to a dict, unchanged.
+        assert isinstance(created["execution_config"], dict)
+        assert created["execution_config"] == config
+
+        async with repo.pool.acquire() as conn:
+            stored = await conn.fetchrow(
+                """SELECT jsonb_typeof(execution_config) AS jsonb_type,
+                          execution_config
+                   FROM tasks WHERE id = $1""",
+                created["id"],
+            )
+        assert stored["jsonb_type"] == "object"
+        assert stored["execution_config"] == config
+
+        fetched = await repo.get_task(str(created["id"]), org_id=org)
+        assert fetched is not None
+        assert fetched["execution_config"] == config
+
+        # The detail-page `_parse_jsonb` transform must leave an already-decoded
+        # dict untouched rather than mangling the new object shape.
+        detail = await repo.get_request_with_tasks(str(req["id"]), org)
+        detail_task = next(t for t in detail["tasks"] if t["id"] == created["id"])
+        assert detail_task["execution_config"] == config
+
+    @pytest.mark.asyncio
+    async def test_legacy_string_row_is_readable_by_every_in_process_reader(
+        self, repo, req, task, test_organization
+    ):
+        """A pre-fix jsonb *string* row still reads correctly everywhere.
+
+        Every reader on the task-row path is exercised against the same legacy
+        row: `get_task`'s raw value, the detail-page `_parse_jsonb` projection
+        (including its tool_access summary), the script middleware, the web
+        `_as_dict` coercion, and the remote planner's engine detection.
+        """
+        org = str(test_organization["id"])
+        legacy = {
+            "executor": "engine",
+            "timeout_seconds": 900,
+            "tool_access": {"tools": ["search_memories"]},
+        }
+        # Reproduce the historical write through the same codec path the old
+        # `_insert_task_row` used: a Python str handed to a jsonb parameter is
+        # `json.dumps`-encoded by the pool and lands as a string scalar.
+        async with repo.pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE tasks
+                      SET task_kind = 'script', execution_config = $2
+                    WHERE id = $1""",
+                task["id"],
+                json.dumps(legacy),
+            )
+            shape = await conn.fetchval(
+                "SELECT jsonb_typeof(execution_config) FROM tasks WHERE id = $1",
+                task["id"],
+            )
+        assert shape == "string", "fixture must reproduce the legacy shape"
+
+        # get_task: the codec decodes the string scalar to a Python str.
+        fetched = await repo.get_task(str(task["id"]), org_id=org)
+        assert fetched is not None
+        assert isinstance(fetched["execution_config"], str)
+        assert json.loads(fetched["execution_config"]) == legacy
+
+        # Detail page: `_parse_jsonb` turns the string into a dict, and the
+        # tool_access summary is derived from it.
+        detail = await repo.get_request_with_tasks(str(req["id"]), org)
+        detail_task = next(t for t in detail["tasks"] if t["id"] == task["id"])
+        assert detail_task["execution_config"] == legacy
+        assert detail_task["tool_access_summary"]["declared"] is True
+        assert detail_task["tool_access_summary"]["tools"] == ["search_memories"]
+
+        # Script middleware: the declaration is honoured, not default-denied.
+        from lucent.llm.script_tool_access import _declared_tool_names
+
+        assert _declared_tool_names(fetched) == {"search_memories"}
+
+        # Web detail helpers: str and dict both coerce to the same dict.
+        from lucent.web.routes.requests_routes import _as_dict
+
+        assert _as_dict(fetched["execution_config"]) == legacy
+        assert _as_dict(fetched["execution_config"]) == _as_dict(legacy)
+
+        # Remote planner: a string row still selects the engine executor.
+        from lucent.llm.remote_planner import _task_wants_engine
+
+        assert _task_wants_engine(fetched) is True

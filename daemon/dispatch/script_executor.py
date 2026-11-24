@@ -53,8 +53,11 @@ import asyncio
 import hashlib
 import json
 import posixpath
+import secrets
 import shlex
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+from uuid import UUID
 
 from daemon.runtime.module_proxy import runtime
 from lucent.script_tasks import (
@@ -92,6 +95,19 @@ SCRIPT_MAX_EXTRA_ATTEMPTS = 3
 # cloned there).
 SCRIPT_GIT_DIRNAME = ".lucent-scripts"
 GIT_ASKPASS_USERNAME = "x-access-token"
+
+# A declared ``execution_config.tool_access`` is served by a short-lived API
+# key bound to the declaring user and the task. The key (and the endpoint it
+# is for) is injected into the script's *exec environment* only: never into
+# ``execution_config``, which every task read returns, and never into the
+# persisted sandbox config. Scope is the key's only scope — never read/write,
+# which ``CurrentUser.has_scope`` treats as full access.
+SCRIPT_TOOL_ACCESS_ENV = "LUCENT_TOOL_ACCESS"
+SCRIPT_MCP_URL_ENV = "LUCENT_MCP_URL"
+SCRIPT_MCP_URL_DEFAULT = "http://host.docker.internal:8766/mcp"
+SCRIPT_TOOL_ACCESS_SCOPE = "script-tool-access"
+SCRIPT_TOOL_ACCESS_MAX_TTL_SECONDS = 3600
+SCRIPT_TOOL_ACCESS_TTL_GRACE_SECONDS = 300
 
 # stderr fragments that mean "the ref does not exist at the remote" rather
 # than "the transport/authentication failed".
@@ -302,6 +318,80 @@ async def _resolve_script_env(
         ) from exc
     finally:
         runtime.set_current_user(None)
+
+
+async def _mint_script_tool_key(
+    *,
+    org_id: str,
+    requesting_user_id: str | None,
+    task_id: str,
+    timeout_seconds: int,
+) -> tuple[str, str]:
+    """Mint the key that backs a script's declared Lucent tool access.
+
+    Uses the same primitive as the remote-engine session key: an ordinary
+    ``hs_`` key owned by the daemon-service account, bound to the task's
+    organization and to the declaring user's memory scope. Returns
+    ``(plain_key, key_id)``. The key is revoked when the run ends; TTL is the
+    fallback if the worker dies before ``finally`` runs.
+    """
+    from lucent.daemon_identity import resolve_daemon_service_user
+    from lucent.db import ApiKeyRepository, get_pool
+    from lucent.db.pool import scoped_acquire_on
+    from lucent.memory_scope import MEMORY_SCOPE_USER
+
+    if not org_id:
+        raise RuntimeError(
+            "a task organization is required to mint script tool access"
+        )
+    if not requesting_user_id:
+        raise RuntimeError(
+            "script tool_access requires a requesting user to bind the key's "
+            "memory scope"
+        )
+
+    pool = await get_pool()
+    async with scoped_acquire_on(pool, organization_id=org_id, role="daemon") as conn:
+        owner = await resolve_daemon_service_user(conn, org_id)
+    if not owner:
+        raise RuntimeError("the daemon-service user could not be resolved")
+
+    ttl_seconds = min(
+        int(timeout_seconds) + SCRIPT_TOOL_ACCESS_TTL_GRACE_SECONDS,
+        SCRIPT_TOOL_ACCESS_MAX_TTL_SECONDS,
+    )
+    record, plain_key = await ApiKeyRepository(pool).create(
+        user_id=UUID(str(owner["id"])),
+        organization_id=UUID(str(org_id)),
+        # Name shape matters: the server-side auth path parses the task id
+        # back out of it rather than trusting a header.
+        name=f"script-tool-{task_id}-{secrets.token_hex(4)}",
+        scopes=[SCRIPT_TOOL_ACCESS_SCOPE],
+        expires_at=datetime.now(timezone.utc) + timedelta(seconds=ttl_seconds),
+        memory_scope_user_id=UUID(str(requesting_user_id)),
+        memory_scope=MEMORY_SCOPE_USER,
+    )
+    return plain_key, str(record["id"])
+
+
+async def _revoke_script_tool_key(key_id: str | None, org_id: str) -> None:
+    """Revoke a script tool key; teardown must never raise."""
+    if not key_id:
+        return
+    try:
+        from lucent.db import ApiKeyRepository, get_pool
+
+        await ApiKeyRepository(await get_pool()).revoke_any(
+            UUID(str(key_id)), organization_id=org_id
+        )
+    except Exception as exc:  # noqa: BLE001 — TTL is the fallback
+        try:
+            runtime.log(
+                f"Script tool key revocation failed for {str(key_id)[:8]}: {exc}",
+                "WARN",
+            )
+        except Exception:  # noqa: BLE001 — teardown must never raise
+            pass
 
 
 async def _resolve_git_credential(
@@ -690,20 +780,50 @@ async def run_script_task(
         await on_fail(task_id, str(exc))
         return
 
-    sandbox_id, runtime_config, failure_meta, reused = await daemon._create_task_sandbox(
-        task_id,
-        sandbox_config,
-        request_id=request_id,
-        requesting_user_id=requesting_user_id,
-        org_id=org_id,
-        sequence_order=sequence_order,
-        sandbox_template_id=(
-            str(task.get("sandbox_template_id"))
-            if task.get("sandbox_template_id")
-            else None
-        ),
-    )
+    # Declared tool access is granted before provisioning: a script must not
+    # start if the access it declared could not be minted, and a failure here
+    # must not pay for a container. The key is injected into the exec
+    # environment only (never into execution_config or the sandbox row) and is
+    # revoked when the run ends.
+    tool_key: str | None = None
+    tool_key_id: str | None = None
+    if isinstance(execution_config.get("tool_access"), dict):
+        try:
+            tool_key, tool_key_id = await _mint_script_tool_key(
+                org_id=org_id,
+                requesting_user_id=requesting_user_id,
+                task_id=task_id,
+                timeout_seconds=timeout,
+            )
+        except Exception as exc:  # noqa: BLE001 — reported as a task failure
+            message = f"Script tool access could not be granted: {exc}"
+            await _event(task_id, "script_tool_access_failed", message)
+            await on_fail(task_id, message)
+            return
+        run_env[SCRIPT_TOOL_ACCESS_ENV] = tool_key
+        run_env[SCRIPT_MCP_URL_ENV] = SCRIPT_MCP_URL_DEFAULT
+
+    try:
+        sandbox_id, runtime_config, failure_meta, reused = await daemon._create_task_sandbox(
+            task_id,
+            sandbox_config,
+            request_id=request_id,
+            requesting_user_id=requesting_user_id,
+            org_id=org_id,
+            sequence_order=sequence_order,
+            sandbox_template_id=(
+                str(task.get("sandbox_template_id"))
+                if task.get("sandbox_template_id")
+                else None
+            ),
+        )
+    except BaseException:
+        # Provisioning raised after a key was minted: revoke it before the
+        # exception leaves the executor.
+        await _revoke_script_tool_key(tool_key_id, org_id)
+        raise
     if not sandbox_id:
+        await _revoke_script_tool_key(tool_key_id, org_id)
         # Provisioning failed before a sandbox id existed: there is no teardown
         # to run and no ``sandbox_destroyed`` event to emit, which is why this
         # path does not fall through to the finally teardown below.
@@ -841,8 +961,14 @@ async def run_script_task(
                 env=run_env or None,
                 timeout=timeout,
             )
-            stdout, stdout_truncated = truncate(result.stdout, SCRIPT_STDOUT_CAP)
-            stderr, stderr_truncated = truncate(result.stderr, SCRIPT_STDERR_CAP)
+            stdout, stdout_truncated = truncate(
+                _redact(result.stdout, [tool_key] if tool_key else []),
+                SCRIPT_STDOUT_CAP,
+            )
+            stderr, stderr_truncated = truncate(
+                _redact(result.stderr, [tool_key] if tool_key else []),
+                SCRIPT_STDERR_CAP,
+            )
             metadata = {
                 "attempt": attempt,
                 "exit_code": result.exit_code,
@@ -976,3 +1102,6 @@ async def run_script_task(
         await _destroy_script_sandbox(
             daemon=daemon, task_id=task_id, sandbox_id=sandbox_id
         )
+        # The key outlives the sandbox only long enough to be revoked; TTL is
+        # the fallback if the worker is killed before this runs.
+        await _revoke_script_tool_key(tool_key_id, org_id)

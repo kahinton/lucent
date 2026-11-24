@@ -874,6 +874,45 @@ class TestRequestTaskMutations:
             "status"
         ] == "pending"
 
+    def test_user_scoped_daemon_key_cannot_mutate_a_peer_request(self):
+        """Role 'daemon' on the key's owning account is not a mutation bypass.
+
+        A ``memory_scope='user'`` key is owned by the daemon-service account
+        (role 'daemon') but acts as the scoped user. The org-wide arm of the
+        mutation gate must therefore key on the effective user and the scope,
+        not on the account role.
+        """
+        from lucent.tools.requests import _can_mutate_request
+
+        peer_id = uuid4()
+        scoped_user_id = uuid4()
+        peer_request = {"created_by": str(peer_id)}
+
+        assert (
+            _can_mutate_request(
+                peer_request,
+                scoped_user_id,
+                "daemon",
+                memory_scope="user",
+            )
+            is False
+        )
+        # The owner arm still applies to the effective scoped user.
+        assert (
+            _can_mutate_request(
+                {"created_by": str(scoped_user_id)},
+                scoped_user_id,
+                "daemon",
+                memory_scope="user",
+            )
+            is True
+        )
+        # A genuine daemon-wide key keeps its cross-user authority.
+        assert (
+            _can_mutate_request(peer_request, scoped_user_id, "daemon", memory_scope=None)
+            is True
+        )
+
 
 # ============================================================================
 # list_available_models

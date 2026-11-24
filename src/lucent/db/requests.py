@@ -44,6 +44,7 @@ from lucent.llm.decision import (
     QUESTION_TYPES,
     DecisionQuestion,
 )
+from lucent.script_tasks import summarize_tool_access
 
 logger = logging.getLogger(__name__)
 
@@ -1593,7 +1594,19 @@ async def _insert_task_row(
         json.dumps(fusion_config) if fusion_config else None,
         UUID(backend_id) if backend_id else None,
         task_kind,
-        json.dumps(execution_config) if execution_config else None,
+        # The pool's jsonb codec encodes a mapping exactly once. Handing it a
+        # pre-serialised string encodes a second time and stores a jsonb string
+        # scalar, which is the shape every historical row holds. Write the
+        # mapping itself so a new row is a jsonb object; decode a stray string
+        # rather than re-wrapping it. Readers tolerate both shapes because the
+        # rows written before this change stay strings.
+        (
+            json.loads(execution_config)
+            if isinstance(execution_config, str) and execution_config
+            else execution_config
+            if execution_config
+            else None
+        ),
         UUID(remote_target_id) if remote_target_id else None,
     )
 
@@ -3081,6 +3094,54 @@ class RequestRepository:
                 "fusion_config",
                 "execution_config",
             )
+
+        # What a script may reach, visible before it runs. Only a script task
+        # can declare tool access; other kinds get no summary at all so the
+        # page never implies a capability the kind does not have.
+        script_task_ids: list[str] = []
+        for task in req["tasks"]:
+            if str(task.get("task_kind") or "").strip().lower() != "script":
+                continue
+            config = task.get("execution_config")
+            declaration = (
+                config.get("tool_access") if isinstance(config, dict) else None
+            )
+            summary = summarize_tool_access(declaration)
+            # False until the row lookup below finds a key minted for this
+            # task. Dispatch mints before provisioning and revokes in
+            # ``finally``, but revocation keeps the row (revoked_at) until the
+            # expired-key reaper removes it — so ``True`` is proof a key was
+            # granted, while ``False`` only means no record is retained.
+            summary["key_minted"] = False
+            task["tool_access_summary"] = summary
+            if summary["declared"]:
+                script_task_ids.append(str(task["id"]))
+
+        if script_task_ids:
+            # Only names are selected, and only to derive a boolean. Key
+            # material (hash, plaintext) is never read here, never persisted in
+            # the projection, and never reaches a template.
+            async with scoped_acquire_on(
+                self.pool, organization_id=org_id
+            ) as conn:
+                key_rows = await conn.fetch(
+                    """SELECT name FROM api_keys
+                       WHERE organization_id = $1
+                         AND name LIKE ANY($2::text[])""",
+                    UUID(org_id),
+                    [f"script-tool-{task_id}-%" for task_id in script_task_ids],
+                )
+            minted = {task_id: False for task_id in script_task_ids}
+            for row in key_rows:
+                key_name = str(row["name"] or "")
+                for task_id in script_task_ids:
+                    if key_name.startswith(f"script-tool-{task_id}-"):
+                        minted[task_id] = True
+                        break
+            for task in req["tasks"]:
+                summary = task.get("tool_access_summary")
+                if summary is not None:
+                    summary["key_minted"] = minted.get(str(task["id"]), False)
 
         # Batch-load events, memory links, and outputs for ALL tasks (avoids N+1)
         task_ids = [task["id"] for task in req["tasks"]]

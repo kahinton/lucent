@@ -11,7 +11,7 @@ Uses real DB sessions + CSRF tokens through the full ASGI stack.
 """
 
 import json
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest_asyncio
@@ -25,6 +25,7 @@ from lucent.auth_providers import (
     create_session,
 )
 from lucent.db import OrganizationRepository, UserRepository
+from lucent.db.api_key import ApiKeyRepository
 from lucent.db.requests import RequestRepository
 
 # ============================================================================
@@ -612,6 +613,47 @@ class TestRequestDetail:
         resp = await client.get(f"/activity/{req['id']}")
         assert resp.status_code == 200
         assert "Web Test Task" in resp.text
+
+    async def test_detail_shows_script_tool_access_without_key_material(
+        self, client, db_pool, request_with_task, web_user
+    ):
+        """Declared tools and write policy are visible before a script runs.
+
+        A minted key is reported only as "Yes"; neither the plaintext key nor
+        its stored lookup prefix may appear on the page.
+        """
+        user, org, _token = web_user
+        req, task = request_with_task
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """UPDATE tasks
+                      SET task_kind = 'script',
+                          execution_config = $2::jsonb
+                    WHERE id = $1""",
+                task["id"],
+                '{"source": "inline", "script": "print(1)",'
+                ' "tool_access": {"tools": ["search_memories"],'
+                ' "allow_writes": true}}',
+            )
+
+        resp = await client.get(f"/activity/{req['id']}")
+        assert resp.status_code == 200
+        assert "Tool access" in resp.text
+        assert "search_memories" in resp.text
+        assert "Allowed" in resp.text
+        assert "No retained key record" in resp.text
+
+        _record, plain_key = await ApiKeyRepository(db_pool).create(
+            user_id=UUID(str(user["id"])),
+            organization_id=UUID(str(org["id"])),
+            name=f"script-tool-{task['id']}-feed1234",
+            scopes=["script-tool-access"],
+        )
+
+        resp = await client.get(f"/activity/{req['id']}")
+        assert "No retained key record" not in resp.text
+        assert plain_key not in resp.text
+        assert _record["key_prefix"] not in resp.text
 
     async def test_detail_names_the_workflow_that_created_the_request(
         self, client, db_pool, web_user

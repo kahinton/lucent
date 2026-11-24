@@ -1281,6 +1281,207 @@ class TestUpdateMemory:
 
 
 # ============================================================================
+# user-scoped keys owned by the daemon account
+# ============================================================================
+
+
+class TestScopedDaemonKeyOwnership:
+    """A ``memory_scope='user'`` key acts as the scoped user, not as daemon-wide.
+
+    Scoped keys are owned by the per-org daemon-service account, whose user row
+    carries ``role == 'daemon'``. That role is a property of the *account*; a
+    user-scoped key is a session on behalf of exactly one user and must not
+    inherit the role's cross-user write authority. Otherwise any scoped token
+    could rewrite a memory another user chose to share with the org.
+    """
+
+    @staticmethod
+    async def _set_scoped_daemon(db_pool, organization, scoped_user):
+        """Authenticate as the daemon account but scoped to ``scoped_user``."""
+        daemon_row = await db_pool.fetchrow(
+            "SELECT * FROM users WHERE external_id = $1",
+            f"daemon-service:{organization['id']}",
+        )
+        assert daemon_row is not None
+        set_current_user(
+            {
+                "id": daemon_row["id"],
+                "organization_id": str(daemon_row["organization_id"]),
+                "role": "daemon",
+                "memory_scope": "user",
+                "memory_scope_user_id": str(scoped_user["id"]),
+            }
+        )
+
+    @staticmethod
+    async def _create_user(db_pool, organization, prefix, suffix):
+        return await UserRepository(db_pool).create(
+            external_id=f"{prefix}{suffix}",
+            provider="local",
+            organization_id=organization["id"],
+            email=f"{prefix}{suffix}@test.com",
+            display_name=f"{prefix}{suffix}",
+        )
+
+    async def test_scoped_key_cannot_update_another_users_memory(
+        self, mcp_tools, db_pool, test_organization, clean_test_data
+    ):
+        """Role 'daemon' on the owning account must not widen a scoped key."""
+        prefix = clean_test_data
+        owner = await self._create_user(db_pool, test_organization, prefix, "scope-owner")
+        scoped = await self._create_user(db_pool, test_organization, prefix, "scope-user")
+        repo = MemoryRepository(db_pool)
+        original = f"{prefix}owned by another user"
+        memory = await repo.create(
+            username=f"{prefix}scope-owner",
+            type="experience",
+            content=original,
+            user_id=owner["id"],
+            organization_id=test_organization["id"],
+            shared=True,
+        )
+        await self._set_scoped_daemon(db_pool, test_organization, scoped)
+        try:
+            result = await _call(
+                mcp_tools,
+                "update_memory",
+                {"memory_id": str(memory["id"]), "content": f"{prefix}hijacked"},
+            )
+            assert "error" in result
+            assert "permission denied" in result["error"].lower()
+
+            fresh = await repo.get(memory["id"], organization_id=test_organization["id"])
+            assert fresh["content"] == original
+        finally:
+            set_current_user(None)
+
+    async def test_scoped_key_can_update_its_own_memory(
+        self, mcp_tools, db_pool, test_organization, clean_test_data
+    ):
+        """The effective scoped user keeps write authority over their own memory."""
+        prefix = clean_test_data
+        scoped = await self._create_user(db_pool, test_organization, prefix, "scope-self")
+        repo = MemoryRepository(db_pool)
+        memory = await repo.create(
+            username=f"{prefix}scope-self",
+            type="experience",
+            content=f"{prefix}my own memory",
+            user_id=scoped["id"],
+            organization_id=test_organization["id"],
+        )
+        await self._set_scoped_daemon(db_pool, test_organization, scoped)
+        try:
+            result = await _call(
+                mcp_tools,
+                "update_memory",
+                {"memory_id": str(memory["id"]), "content": f"{prefix}updated by scope"},
+            )
+            assert result["content"] == f"{prefix}updated by scope"
+        finally:
+            set_current_user(None)
+
+    async def test_unscoped_daemon_can_still_update_another_users_memory(
+        self, mcp_tools, db_pool, test_organization, clean_test_data
+    ):
+        """The genuine daemon-wide path (no 'user' scope) keeps its authority."""
+        prefix = clean_test_data
+        owner = await self._create_user(db_pool, test_organization, prefix, "wide-owner")
+        repo = MemoryRepository(db_pool)
+        memory = await repo.create(
+            username=f"{prefix}wide-owner",
+            type="experience",
+            content=f"{prefix}maintained by daemon",
+            user_id=owner["id"],
+            organization_id=test_organization["id"],
+            shared=True,
+        )
+        daemon_row = await db_pool.fetchrow(
+            "SELECT * FROM users WHERE external_id = $1",
+            f"daemon-service:{test_organization['id']}",
+        )
+        set_current_user(
+            {
+                "id": daemon_row["id"],
+                "organization_id": str(daemon_row["organization_id"]),
+                "role": "daemon",
+            }
+        )
+        try:
+            result = await _call(
+                mcp_tools,
+                "update_memory",
+                {"memory_id": str(memory["id"]), "content": f"{prefix}daemon maintains"},
+            )
+            assert result["content"] == f"{prefix}daemon maintains"
+        finally:
+            set_current_user(None)
+
+    async def test_scoped_key_cannot_update_another_users_goal(
+        self, mcp_tools, db_pool, test_organization, clean_test_data
+    ):
+        """update_goal_milestone shares update_memory's ownership rule."""
+        prefix = clean_test_data
+        owner = await self._create_user(db_pool, test_organization, prefix, "goal-owner")
+        scoped = await self._create_user(db_pool, test_organization, prefix, "goal-scope")
+        memory = await MemoryRepository(db_pool).create(
+            username=f"{prefix}goal-owner",
+            type="goal",
+            content=f"{prefix}another user's goal",
+            metadata={
+                "status": "active",
+                "milestones": [{"description": "First", "status": "active"}],
+            },
+            user_id=owner["id"],
+            organization_id=test_organization["id"],
+            shared=True,
+        )
+        await self._set_scoped_daemon(db_pool, test_organization, scoped)
+        try:
+            result = await _call(
+                mcp_tools,
+                "update_goal_milestone",
+                {
+                    "memory_id": str(memory["id"]),
+                    "milestone_index": 0,
+                    "status": "completed",
+                },
+            )
+            assert "error" in result
+            assert "permission denied" in result["error"].lower()
+        finally:
+            set_current_user(None)
+
+    async def test_scoped_key_cannot_pin_another_users_memory(
+        self, mcp_tools, db_pool, test_organization, clean_test_data
+    ):
+        """pin_memory shares update_memory's ownership rule."""
+        prefix = clean_test_data
+        owner = await self._create_user(db_pool, test_organization, prefix, "pin-owner")
+        scoped = await self._create_user(db_pool, test_organization, prefix, "pin-scope")
+        repo = MemoryRepository(db_pool)
+        memory = await repo.create(
+            username=f"{prefix}pin-owner",
+            type="experience",
+            content=f"{prefix}another user's pinnable memory",
+            user_id=owner["id"],
+            organization_id=test_organization["id"],
+            shared=True,
+        )
+        await self._set_scoped_daemon(db_pool, test_organization, scoped)
+        try:
+            result = await _call(
+                mcp_tools, "pin_memory", {"memory_id": str(memory["id"])}
+            )
+            assert "error" in result
+            assert "permission denied" in result["error"].lower()
+
+            fresh = await repo.get(memory["id"], organization_id=test_organization["id"])
+            assert "pinned" not in (fresh.get("tags") or [])
+        finally:
+            set_current_user(None)
+
+
+# ============================================================================
 # pin_memory / unpin_memory
 # ============================================================================
 

@@ -1061,10 +1061,15 @@ Returns:
             if old_memory is None:
                 return _error_response(f"Memory not found or not accessible: {memory_id}")
 
-            # Scoped daemon agents retain their existing update authority.
-            # Unscoped admins/owners may maintain daemon-authored memories,
-            # but not ordinary memories belonging to another human.
-            can_maintain_daemon_memory = user_role == "daemon" or (
+            # A user-scoped key runs on behalf of exactly one user: it acts
+            # as that user even though its owning account has the daemon
+            # role. Daemon-wide maintenance therefore requires an unscoped
+            # (or org_shared_only) key, never the role alone. Unscoped
+            # admins/owners may maintain daemon-authored memories, but not
+            # ordinary memories belonging to another human.
+            can_maintain_daemon_memory = (
+                user_role == "daemon" and memory_scope != "user"
+            ) or (
                 user_role in {"admin", "owner"}
                 and memory_scope is None
                 and await repo.is_daemon_authored(old_memory)
@@ -1284,7 +1289,12 @@ Returns:
             )
             if old_memory is None:
                 return _error_response(f"Memory not found or not accessible: {memory_id}")
-            can_maintain_daemon_memory = user_role == "daemon" or (
+            # Same rule as update_memory: the daemon role grants cross-user
+            # authority only to a genuinely daemon-wide (unscoped or
+            # org_shared_only) key, not to a user-scoped one.
+            can_maintain_daemon_memory = (
+                user_role == "daemon" and memory_scope != "user"
+            ) or (
                 user_role in {"admin", "owner"}
                 and memory_scope is None
                 and await repo.is_daemon_authored(old_memory)
@@ -1350,8 +1360,17 @@ Returns:
             if old_memory is None:
                 return _error_response(f"Memory not found or not accessible: {memory_id}")
 
-            # Same ACL as update_memory: owner (or daemon role in same org) only.
-            if old_memory.get("user_id") != user_id and user_role != "daemon":
+            # Same ACL as update_memory: owner, or a genuinely daemon-wide
+            # (unscoped / org_shared_only) daemon key. A user-scoped key is
+            # owned by the daemon account but acts as the scoped user, so the
+            # role alone must not widen its reach.
+            can_maintain_daemon_memory = (
+                user_role == "daemon" and memory_scope != "user"
+            )
+            if (
+                old_memory.get("user_id") != user_id
+                and not can_maintain_daemon_memory
+            ):
                 return _error_response(
                     f"Permission denied: only the owner can {action} this memory"
                 )

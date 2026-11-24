@@ -419,6 +419,28 @@
                     </div>
                     {% endif %}
 
+                    {% if task.tool_access_summary %}
+                    {% set ta = task.tool_access_summary %}
+                    <div class="border-t border-gray-200 pt-2">
+                        <h4 class="mb-1 text-[11px] font-semibold uppercase tracking-wider text-gray-400">Tool access</h4>
+                        {% if ta.declared %}
+                        <dl class="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-xs text-gray-700">
+                            <dt class="text-gray-400">Declared tools</dt>
+                            <dd class="flex flex-wrap gap-1">
+                                {% for tool in ta.tools %}<span class="rounded bg-gray-100 px-1.5 py-0.5 font-mono text-[11px] text-gray-700">{{ tool }}</span>{% endfor %}
+                            </dd>
+                            <dt class="text-gray-400">Write tools</dt>
+                            <dd>{{ "Allowed" if ta.allow_writes else "Not allowed" }}</dd>
+                            <dt class="text-gray-400">Key minted</dt>
+                            <dd>{% if ta.key_minted %}Yes{% else %}No retained key record{% endif %}</dd>
+                        </dl>
+                        <p class="mt-1 text-[11px] text-gray-500">Lucent mints the key when the task starts and revokes it when the run ends, so this is evidence from the run, not a credential. Each call is checked against this declaration at call time, and Lucent always refuses a fixed deny set of control-plane tools even when one is declared.</p>
+                        {% else %}
+                        <p class="text-xs text-gray-500">No Lucent tool access declared — this script cannot call Lucent tools.</p>
+                        {% endif %}
+                    </div>
+                    {% endif %}
+
                     {% if task.validation_errors %}
                     <div class="border-t border-gray-200 pt-2">
                         <h4 class="mb-1 text-[11px] font-semibold uppercase tracking-wider text-red-400">Validation errors</h4>

@@ -11,6 +11,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from lucent.auth_providers import CSRF_COOKIE_NAME
 from lucent.db import get_pool
 from lucent.rbac import Role
+from lucent.script_tasks import summarize_tool_access
 from lucent.settings import auto_selection_enabled
 
 from ._shared import _check_csrf, _parse_env_vars, get_user_context, templates
@@ -80,6 +81,17 @@ def _annotate_workflow_execution(sched: dict[str, Any]) -> None:
     sched["server_actions"] = server_actions
     sched["interaction_actions"] = interaction_actions
     sched["is_server_workflow"] = bool(server_actions)
+
+    # What a script action may reach when it runs. A schedule has not run yet,
+    # so there is no minted key to report; the declaration (tools and
+    # allow_writes) is shown before the first run.
+    for action in actions:
+        if isinstance(action, dict) and action.get("task_kind") == "script":
+            config = action.get("execution_config")
+            declaration = (
+                config.get("tool_access") if isinstance(config, dict) else None
+            )
+            action["tool_access_summary"] = summarize_tool_access(declaration)
     if server_actions:
         action = server_actions[0]
         sched["executor_label"] = "Server function"

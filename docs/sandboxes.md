@@ -364,6 +364,44 @@ always private and has no public IP, but ACI cannot attach a network policy to
 a group, so actual reachability is whatever the delegated subnet's NSG permits.
 Do not rely on `none` for egress isolation on ACI.
 
+### Reaching Lucent from a sandbox (`lucent-api-client`)
+
+A script that declares `tool_access` calls Lucent's MCP endpoint from inside
+its sandbox. The endpoint it is given is
+`http://host.docker.internal:8766/mcp` (injected as `LUCENT_MCP_URL`), so the
+sandbox needs a route to the Docker host gateway, and the server's
+DNS-rebinding allowlist must accept that `Host` header
+(`LUCENT_MCP_ALLOWED_HOSTS`, default `lucent,host.docker.internal`).
+
+The reusable `lucent-api-client` template encodes the working configuration:
+
+| Field | Value |
+|---|---|
+| `image` | `lucent-sandbox:base` |
+| `network_mode` | `allowlist` |
+| `allowed_hosts` | `["host.docker.internal"]` |
+| `extra_hosts` | `{"host.docker.internal": "host-gateway"}` |
+| `memory_limit` / `cpu_limit` | `1g` / `1.0` |
+| `timeout_seconds` | `1800` (the minted key's TTL is capped at 3600 s) |
+| `setup_commands`, `env_vars` | none |
+
+`extra_hosts` is required on Linux hosts: without the `host-gateway` mapping a
+container cannot resolve `host.docker.internal`. The template is created as a
+proposal (`status = proposed`); approve it before assigning it to a task.
+
+What each network mode means for reaching Lucent:
+
+| Mode | Reachability |
+|---|---|
+| `none` | No route to Lucent. A declared tool access still mints a key, but every call fails; use `none` only for scripts that need no tools. |
+| `bridge` | Reaches the host gateway once `host.docker.internal` resolves (`extra_hosts` on Linux, automatic on Docker Desktop). Egress to every other destination is open too. |
+| `allowlist` | Reaches Lucent when `allowed_hosts` names `host.docker.internal` **and** the `extra_hosts` mapping exists. The in-container iptables policy accepts only the gateway on Lucent's port (8766) — other host services such as Postgres on 5433 and Ollama on 11434 stay unreachable — plus DNS. An allowlist of public hosts only does not reach Lucent. |
+
+On Kubernetes there is no `host.docker.internal`; allowlist the in-cluster
+service (`lucent:8766`) and add that name to `LUCENT_MCP_ALLOWED_HOSTS`. On ACI
+the allowlist is not enforced per sandbox, so reachability is whatever the
+delegated subnet's NSG permits.
+
 ## MCP Bridge Runtime
 
 Task sandboxes run the Lucent MCP bridge in a separate, isolated sidecar. The

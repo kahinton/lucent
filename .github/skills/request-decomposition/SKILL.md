@@ -157,7 +157,7 @@ do the job:
 
 | Tier | Kind | Take it when |
 |---|---|---|
-| 1 Code | `script` | The commands are known and deterministic, and an approved `sandbox_template_id` exists; no DB access. |
+| 1 Code | `script` | The commands are known and deterministic, and an approved `sandbox_template_id` exists; no data access unless it declares `tool_access` (then only the declared tools minus a hard deny set). |
 | 2 Small decision | `decision` | One bounded judgment (noul/choice/score) over text you supply, and a decision model is enabled; no `output_contract`. |
 | 3 Agent | `agent` (default) | The path is genuinely unknown until a session reads, reasons, and acts with tools. |
 | 4 Fusion | `fusion` | Several models' answers must be arbitrated or synthesized — a deliberate escalation, never a default. |

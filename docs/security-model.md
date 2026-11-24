@@ -737,6 +737,79 @@ header values, builtin options) is scanned for injection alongside `source_code`
 the description, because an instruction hidden in a header value is read by the same
 context that reads the description.
 
+## Script Task Tool Access (MCP)
+
+By default a script task has no Lucent data access: it runs a program in a
+sandbox with no database connection, no agent session, and no MCP credential. A
+script may instead **declare** narrowly scoped tool access in
+`execution_config.tool_access` (`tools`, plus an optional `allow_writes` that
+defaults to `false`). The declaration is the whole grant — there is no other
+path to a script tool credential.
+
+**Minting.** When the declaration is present, dispatch mints an ordinary `hs_`
+key before the sandbox is provisioned; a script whose access cannot be minted
+does not start. The key is:
+
+- owned by the daemon-service account and bound to the task's organization;
+- scoped to `script-tool-access` and nothing else, and carried at the declaring
+  user's memory scope;
+- named `script-tool-<task_id>-<hex>`, so the server recovers the declaring
+  task from the *verified* key record rather than from a request header;
+- injected only into the script's exec environment (`LUCENT_TOOL_ACCESS` and
+  `LUCENT_MCP_URL`), never into `execution_config`, the sandbox row, task
+  output, or rendered HTML;
+- revoked when the run ends, with a TTL of
+  `min(timeout + 300 s, 3600 s)` as the fallback if the worker dies first.
+
+The plaintext key is held only in memory — returned to the executor at mint,
+passed into the script's exec environment — and is never persisted or returned
+by a request or task read.
+
+**Enforcement.** `ScriptToolAccessMiddleware` — in
+`src/lucent/llm/script_tool_access.py`, registered outermost at the MCP
+`tools/call` boundary in `src/lucent/server.py` — is the policy point. It acts
+only on callers whose *verified* key scopes contain `script-tool-access`:
+
+1. a hard deny set is refused unconditionally, even when the declaration names
+   the tool: `create_request`, `create_task`, `create_schedule`,
+   `create_workflow`, `create_daemon_task`, `exec_sandbox_command`,
+   `run_managed_tool`, the five `create_*_definition` tools,
+   `decide_capability_consent`, and every `grant_*` tool;
+2. every other tool is default-deny against the task's declaration. An
+   undeclared name, an unresolvable task, or a malformed declaration is refused.
+
+Every allowed and refused script call is written to `tool_call_audit_log` on a
+best-effort basis, carrying the task and API-key ids. The same key is refused on
+every REST route (`403`) — `/mcp` is its only surface.
+
+### Residual risks (accepted by the red team)
+
+- **DNS egress is open to any resolver.** The allowlist must permit DNS or name
+  resolution stops working inside the sandbox, so a script can query any
+  resolver and exfiltrate through DNS. The allowlist constrains TCP
+  destinations, not UDP/53 payloads.
+- **The allowlist constrains IPs, not endpoints.** An allowed hostname is
+  resolved once in the backend and its addresses are accepted, so any service
+  on those addresses is reachable. At the Docker host gateway this is narrowed
+  to Lucent's API port (8766), but a public host remains address-scoped rather
+  than path-, protocol-, or SNI-scoped.
+- **IPv4 only.** Allowlist rules are built from IPv4 addresses
+  (`getaddrinfo(AF_INET)` and `iptables`). A dual-stack destination is enforced
+  only on its IPv4 address.
+- **Setup commands run before the policy is installed.** Clone, devcontainer
+  lifecycle commands, and `setup_commands` run first — so package installation
+  works — and the allowlist is applied afterward, just before the sandbox is
+  marked ready. During that window egress is not constrained by the mode.
+- **The token cap is one hour.** A script that legitimately runs longer than 60
+  minutes loses tool access at the cap while the run continues. The cap bounds
+  credential lifetime, not the run.
+
+The MCP call is plain HTTP: `LUCENT_MCP_URL` defaults to
+`http://host.docker.internal:8766/mcp`, so the minted key crosses the Docker
+bridge unencrypted. In the Docker backend that stays on the host's bridge
+network; the transport assumes that network is trusted. Deployments on other
+backends should treat the endpoint's transport the same way.
+
 ## Secret Storage Architecture
 
 Lucent provides encrypted secret storage with a pluggable provider architecture.

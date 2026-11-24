@@ -214,6 +214,115 @@ class TestApplyNetworkAllowlist:
         assert any("--dport 53" in c for c in exec_calls)
 
     @pytest.mark.asyncio
+    async def test_host_gateway_accept_is_scoped_to_lucent_ports(self, backend):
+        """The sandbox network gateway is the Docker host.
+
+        Accepting the whole destination there also exposes every port published
+        on the host — Postgres on 5433, Ollama on 11434, socket proxies — so the
+        gateway accept must name the single port a sandbox legitimately needs.
+        """
+        backend._network_gateway_ips = {"172.20.0.1"}
+        config = SandboxConfig(
+            network_mode="allowlist",
+            allowed_hosts=["172.20.0.1", "140.82.112.3"],
+        )
+        exec_calls: list[str] = []
+        original = self._make_exec_factory()
+
+        async def tracking_exec(sandbox_id, cmd, **kwargs):
+            exec_calls.append(cmd)
+            return await original(sandbox_id, cmd, **kwargs)
+
+        backend.exec = tracking_exec
+        await backend._apply_network_allowlist("sb-test", config)
+
+        dest_rules = [
+            line
+            for call in exec_calls
+            for line in call.splitlines()
+            if line.startswith("iptables -A OUTPUT -d ")
+        ]
+        gateway_rules = [r for r in dest_rules if "-d 172.20.0.1 " in r]
+        assert gateway_rules, "the gateway destination should produce rules"
+        assert all("-p tcp --dport 8766" in r for r in gateway_rules)
+        # The unscoped gateway accept is exactly the defect being fixed.
+        assert "iptables -A OUTPUT -d 172.20.0.1 -j ACCEPT" not in dest_rules
+        # External allowlisted destinations keep their existing behaviour.
+        assert "iptables -A OUTPUT -d 140.82.112.3 -j ACCEPT" in dest_rules
+        assert not any("140.82.112.3" in r and "--dport" in r for r in dest_rules)
+
+    @pytest.mark.asyncio
+    async def test_non_gateway_destination_is_not_port_scoped(self, backend):
+        """Port scoping is for the host gateway only; scoping every allowed
+        destination would break ordinary 443 allowlists (github.com, pypi)."""
+        backend._network_gateway_ips = set()
+        config = SandboxConfig(
+            network_mode="allowlist",
+            allowed_hosts=["140.82.112.3"],
+        )
+        exec_calls: list[str] = []
+        original = self._make_exec_factory()
+
+        async def tracking_exec(sandbox_id, cmd, **kwargs):
+            exec_calls.append(cmd)
+            return await original(sandbox_id, cmd, **kwargs)
+
+        backend.exec = tracking_exec
+        await backend._apply_network_allowlist("sb-test", config)
+
+        assert not any("--dport 8766" in c for c in exec_calls)
+
+    def test_gateway_ips_from_network_parses_ipam_config(self):
+        class _Network:
+            attrs = {
+                "IPAM": {
+                    "Config": [
+                        {"Subnet": "172.20.0.0/16", "Gateway": "172.20.0.1"},
+                        {"Gateway": "10.9.0.1"},
+                        {"Subnet": "10.9.0.0/24"},
+                    ]
+                }
+            }
+
+        assert DockerBackend._gateway_ips_from_network(_Network()) == {
+            "172.20.0.1",
+            "10.9.0.1",
+        }
+
+    def test_gateway_ips_from_network_tolerates_missing_ipam(self):
+        class _Network:
+            attrs = {}
+
+        assert DockerBackend._gateway_ips_from_network(_Network()) == set()
+
+    def test_ensure_network_records_gateway(self, backend):
+        """The gateway is captured from the network the sandbox joins."""
+
+        class _Network:
+            attrs = {
+                "Internal": False,
+                "IPAM": {"Config": [{"Gateway": "172.30.0.1"}]},
+            }
+
+            def disconnect(self, *args, **kwargs):  # pragma: no cover - not used
+                raise AssertionError("network should not be recreated")
+
+            def remove(self):  # pragma: no cover - not used
+                raise AssertionError("network should not be removed")
+
+        class _Networks:
+            def get(self, name):
+                assert name == backend._network_name
+                return _Network()
+
+        class _Client:
+            networks = _Networks()
+
+        backend._client = _Client()
+        backend._ensure_network(internal=False)
+        assert backend._network_gateway_ips == {"172.30.0.1"}
+
+    @pytest.mark.asyncio
     async def test_failed_iptables_rule_raises_runtime_error(self, backend):
         """A failing iptables rule is a hard failure — partial policies leave
         the sandbox in an undefined security state."""

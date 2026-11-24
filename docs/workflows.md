@@ -143,6 +143,40 @@ curl -s -X POST "http://localhost:8766/api/workflows/$WF/webhook" \
 A successful trigger returns the created request and its task ids; the run then
 appears in the workflow's **Run History** and the work in **Activity**.
 
+## Script actions and `tool_access`
+
+A workflow action can be a `script` (`task_kind: "script"`): a program in an
+approved sandbox instead of an agent session. Its `execution_config` may declare
+MCP tool access:
+
+| Key | Default | Notes |
+|---|---|---|
+| `tool_access` | absent | Absent means the script has no Lucent tool access. |
+| `tool_access.tools` | — (required with `tool_access`) | 1–64 unique registered MCP tool names. |
+| `tool_access.allow_writes` | `false` | Declares expected write use for reviewers; the runtime enforces the tool list and the hard deny set. |
+
+```json
+{
+  "title": "Check the queue",
+  "task_kind": "script",
+  "sandbox_template_id": "<approved template>",
+  "execution_config": {
+    "source": "inline",
+    "script": "...",
+    "tool_access": {"tools": ["search_memories"], "allow_writes": false}
+  }
+}
+```
+
+A script action needs a sandbox template whose network mode can reach Lucent
+(`bridge`, or `allowlist` including `host.docker.internal` — see
+[Sandboxes](sandboxes.md#reaching-lucent-from-a-sandbox-lucent-api-client)).
+The workflow detail page shows each script action's declared tools and
+`allow_writes` before the workflow runs. A key is minted per run, injected into
+the script's environment only, and revoked when the run ends. The declaration
+is checked at call time: undeclared tools are refused, and a fixed deny set of
+control-plane tools is refused even when declared.
+
 ## Tests
 
 ```bash

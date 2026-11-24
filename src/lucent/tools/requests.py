@@ -113,11 +113,17 @@ def _can_access_sandbox(
 
 
 def _can_mutate_request(
-    request: dict[str, Any], user_id: UUID | None, role: str | None
+    request: dict[str, Any],
+    user_id: UUID | None,
+    role: str | None,
+    memory_scope: str | None = None,
 ) -> bool:
-    return role in {"admin", "owner", "daemon"} or (
-        user_id is not None and str(request.get("created_by")) == str(user_id)
-    )
+    if user_id is not None and str(request.get("created_by")) == str(user_id):
+        return True
+    # Org-wide mutation authority belongs to a genuinely daemon-wide key.
+    # A user-scoped key is owned by the daemon account (role == "daemon") but
+    # acts as the scoped user, so the account role alone must not widen it.
+    return memory_scope != "user" and role in {"admin", "owner", "daemon"}
 
 
 async def _get_mutable_request(
@@ -136,7 +142,9 @@ async def _get_mutable_request(
         str(org_id),
         **_request_visibility_args(user_id, role, memory_scope),
     )
-    if not request or not _can_mutate_request(request, user_id, role):
+    if not request or not _can_mutate_request(
+        request, user_id, role, memory_scope
+    ):
         return None
     return request
 

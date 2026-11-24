@@ -4,11 +4,16 @@ Tests server configuration, tool registration, prompt registration,
 ASGI app creation, and auth middleware behavior.
 """
 
+import json
 import os
-from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock, patch
+from uuid import uuid4
 
 import pytest
 from mcp.server import MCPServer as FastMCP
+from mcp.server.context import ServerRequestContext
+from mcp.types import CallToolResult, TextContent
 
 # ============================================================================
 # Server Configuration
@@ -410,3 +415,701 @@ class TestMCPAuthMiddleware:
 
         assert inner_app._calls == []
         assert responses[0]["status"] == 403
+
+
+class TestMCPAuthScopePolicy:
+    """`/mcp` accepts a key only when none of its scopes are REST-only.
+
+    These are unit tests: the API-key repository, user lookup, org gate, and
+    rate limiter are stubbed, so the middleware's scope policy is proven in
+    isolation from REST and without the test database.
+    """
+
+    def _make_scope(self, path="/mcp", headers=None):
+        raw_headers = []
+        if headers:
+            for k, v in headers.items():
+                raw_headers.append((k.encode(), v.encode()))
+        return {"type": "http", "path": path, "headers": raw_headers}
+
+    @pytest.fixture
+    def inner_app(self):
+        """Inner app that records whether the request reached it."""
+        calls = []
+
+        async def app(scope, receive, send):
+            calls.append(scope)
+
+        app._calls = calls
+        return app
+
+    async def _invoke(self, inner_app, scopes):
+        """Run the middleware with a verified key carrying ``scopes``."""
+        key_info = {
+            "id": uuid4(),
+            "user_id": uuid4(),
+            "scopes": scopes,
+            "memory_scope": None,
+            "memory_scope_user_id": None,
+        }
+        user = {
+            "id": key_info["user_id"],
+            "organization_id": uuid4(),
+            "role": "member",
+        }
+        api_key_repo = MagicMock()
+        api_key_repo.verify = AsyncMock(return_value=key_info)
+        user_repo = MagicMock()
+        user_repo.get_by_id = AsyncMock(return_value=user)
+        limiter = MagicMock()
+        limiter.check_rate_limit.return_value = SimpleNamespace(
+            allowed=True, headers={}
+        )
+
+        responses = []
+
+        async def send(message):
+            responses.append(message)
+
+        with (
+            patch("lucent.db.get_pool", AsyncMock(return_value=object())),
+            patch("lucent.db.ApiKeyRepository", return_value=api_key_repo),
+            patch("lucent.db.UserRepository", return_value=user_repo),
+            patch(
+                "lucent.server.organization_allows_access",
+                AsyncMock(return_value=True),
+            ),
+            patch("lucent.server.get_rate_limiter", return_value=limiter),
+        ):
+            from lucent.server import MCPAuthMiddleware
+
+            await MCPAuthMiddleware(inner_app)(
+                self._make_scope(headers={"authorization": "Bearer hs_test_key"}),
+                AsyncMock(),
+                send,
+            )
+
+        return responses
+
+    async def test_sandbox_bridge_key_refused_naming_the_scope(self, inner_app):
+        """The REST-only sandbox bridge key must never reach MCP."""
+        responses = await self._invoke(
+            inner_app, ["sandbox-memory", "sandbox-task-events"]
+        )
+
+        assert inner_app._calls == []
+        assert responses[0]["status"] == 403
+        body = responses[1]["body"]
+        assert b"sandbox-memory" in body, body
+        assert b"REST-only" in body, body
+
+    async def test_sandbox_scope_mixed_with_other_scopes_is_refused(self, inner_app):
+        """A key carrying a REST-only scope is refused even with other scopes."""
+        responses = await self._invoke(
+            inner_app, ["remote-session", "sandbox-memory"]
+        )
+
+        assert inner_app._calls == []
+        assert responses[0]["status"] == 403
+        assert b"sandbox-memory" in responses[1]["body"]
+
+    async def test_remote_session_key_still_reaches_mcp(self, inner_app):
+        """Remote engine session keys authenticate /mcp — that is their job."""
+        responses = await self._invoke(inner_app, ["remote-session"])
+
+        assert len(inner_app._calls) == 1
+        assert responses == []
+
+    async def test_plain_user_key_still_reaches_mcp(self, inner_app):
+        """A default user key (read/write) is not a REST-only credential."""
+        responses = await self._invoke(inner_app, ["read", "write"])
+
+        assert len(inner_app._calls) == 1
+        assert responses == []
+
+    async def test_key_with_no_scopes_still_reaches_mcp(self, inner_app):
+        """A key with an empty scope list is a plain user key; it stays valid."""
+        responses = await self._invoke(inner_app, [])
+
+        assert len(inner_app._calls) == 1
+        assert responses == []
+
+    async def test_admin_orgs_key_is_still_refused(self, inner_app):
+        """Existing control-plane refusal is unchanged."""
+        from lucent.db.api_key import ADMIN_ORGS_SCOPE
+
+        responses = await self._invoke(inner_app, [ADMIN_ORGS_SCOPE])
+
+        assert inner_app._calls == []
+        assert responses[0]["status"] == 403
+        assert b"instance admin API" in responses[1]["body"]
+
+    def test_allowed_and_rest_only_scope_sets_are_disjoint(self):
+        """A scope deliberately allowed on MCP must not be REST-only.
+
+        Guards the `remote-session` invariant against a future edit that adds
+        it to the deny set "for symmetry" and silently breaks remote dev.
+        """
+        from lucent.db.api_key import MCP_ALLOWED_SCOPES, MCP_REST_ONLY_SCOPES
+
+        assert MCP_ALLOWED_SCOPES.isdisjoint(MCP_REST_ONLY_SCOPES)
+
+
+def _script_hard_deny_probe_names():
+    """Every hard-deny tool name, for the parametrized refusal test."""
+    from lucent.llm.script_tool_access import SCRIPT_TOOL_HARD_DENY_TOOLS
+
+    return sorted(SCRIPT_TOOL_HARD_DENY_TOOLS)
+
+
+class TestScriptToolAccessMiddleware:
+    """A `script-tool-access` key may call only its task's declared tools.
+
+    Unit tests: the task lookup and the audit writer are stubbed, so the
+    middleware's decision, refusal text, and audit payload are proven without
+    a database. The key record comes from request context, mirroring what
+    `MCPAuthMiddleware` threads in from the verified API-key row.
+    """
+
+    def _key_info(self, task_id, *, scopes=("script-tool-access",)):
+        return {
+            "id": uuid4(),
+            "user_id": uuid4(),
+            "organization_id": uuid4(),
+            "name": f"script-tool-{task_id}-deadbeef",
+            "scopes": list(scopes),
+            "memory_scope": "user",
+            "memory_scope_user_id": uuid4(),
+        }
+
+    def _ctx(self, tool_name=None, arguments=None, method="tools/call"):
+        if method == "tools/call":
+            params = {"name": tool_name, "arguments": arguments or {}}
+        else:
+            params = {}
+        return ServerRequestContext(
+            session=None,
+            lifespan_context=None,
+            protocol_version="2025-06-18",
+            method=method,
+            params=params,
+        )
+
+    def _task(self, task_id, tools, **extra):
+        config = {"source": "inline"}
+        if tools is not None:
+            config["tool_access"] = {"tools": list(tools)}
+        return {
+            "id": task_id,
+            "organization_id": uuid4(),
+            "request_id": uuid4(),
+            "execution_config": config,
+            **extra,
+        }
+
+    def _task_with_raw_config(self, task_id, config):
+        """A task carrying ``execution_config`` exactly as the row holds it.
+
+        Script task rows read back from the database with ``execution_config``
+        as a JSON *string* (the insert passes ``json.dumps(...)`` into a jsonb
+        column), so the declaration tests must hand the middleware the raw
+        value the repository returns.
+        """
+        return {
+            "id": task_id,
+            "organization_id": uuid4(),
+            "request_id": uuid4(),
+            "execution_config": config,
+        }
+
+    async def _invoke(
+        self,
+        *,
+        key_info,
+        task,
+        tool_name=None,
+        method="tools/call",
+        arguments=None,
+        call_result=None,
+        call_raises=None,
+        audit_raises=None,
+    ):
+        calls = []
+
+        async def call_next(ctx):
+            calls.append(ctx)
+            if call_raises is not None:
+                raise call_raises
+            if call_result is not None:
+                return call_result
+            return CallToolResult(
+                content=[TextContent(type="text", text='{"ok": true}')],
+                is_error=False,
+            )
+
+        repo = MagicMock()
+        repo.get_task = AsyncMock(return_value=task)
+        audit = MagicMock()
+        audit.log_tool_call = AsyncMock(side_effect=audit_raises, return_value={})
+
+        from lucent.auth import set_current_api_key_info
+        from lucent.llm.script_tool_access import ScriptToolAccessMiddleware
+
+        result = None
+        raised = None
+        set_current_api_key_info(key_info)
+        try:
+            with (
+                patch("lucent.db.get_pool", AsyncMock(return_value=object())),
+                patch("lucent.db.requests.RequestRepository", return_value=repo),
+                patch("lucent.db.tool_audit.ToolAuditRepository", return_value=audit),
+            ):
+                result = await ScriptToolAccessMiddleware()(
+                    self._ctx(tool_name, arguments=arguments, method=method), call_next
+                )
+        except Exception as exc:  # captured so callers can assert propagation
+            raised = exc
+        finally:
+            set_current_api_key_info(None)
+
+        return SimpleNamespace(
+            result=result, raised=raised, calls=calls, repo=repo, audit=audit
+        )
+
+    @staticmethod
+    def _is_error(result):
+        return bool(getattr(result, "isError", getattr(result, "is_error", False)))
+
+    @staticmethod
+    def _text(result):
+        return result.content[0].text
+
+    async def test_declared_tool_succeeds(self):
+        task_id = uuid4()
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task(task_id, ["search_memories"]),
+            tool_name="search_memories",
+        )
+
+        assert len(out.calls) == 1
+        assert not self._is_error(out.result)
+        out.audit.log_tool_call.assert_awaited_once()
+        assert out.audit.log_tool_call.await_args.kwargs["status"] == "success"
+
+    async def test_string_encoded_config_declaration_is_parsed(self):
+        """A declaration in a string-encoded ``execution_config`` is honoured.
+
+        Every script task row reads back this way, so the declared tool must be
+        allowed rather than default-denied as if the task declared nothing.
+        """
+        task_id = uuid4()
+        config = json.dumps(
+            {"source": "inline", "tool_access": {"tools": ["search_memories"]}}
+        )
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task_with_raw_config(task_id, config),
+            tool_name="search_memories",
+        )
+
+        assert len(out.calls) == 1
+        assert not self._is_error(out.result)
+        out.audit.log_tool_call.assert_awaited_once()
+        assert out.audit.log_tool_call.await_args.kwargs["status"] == "success"
+
+    async def test_string_encoded_config_undeclared_tool_still_refused(self):
+        """Unwrapping the string must not turn the declaration into a blanket allow."""
+        task_id = uuid4()
+        config = json.dumps(
+            {"source": "inline", "tool_access": {"tools": ["search_memories"]}}
+        )
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task_with_raw_config(task_id, config),
+            tool_name="delete_memory",
+        )
+
+        assert out.calls == []
+        assert self._is_error(out.result)
+        text = self._text(out.result)
+        assert "delete_memory" in text
+        assert "search_memories" in text
+
+    async def test_dict_config_declaration_is_still_parsed(self):
+        """A dict ``execution_config`` keeps working, so the fix is not string-only."""
+        task_id = uuid4()
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task_with_raw_config(
+                task_id,
+                {"source": "inline", "tool_access": {"tools": ["search_memories"]}},
+            ),
+            tool_name="search_memories",
+        )
+
+        assert len(out.calls) == 1
+        assert not self._is_error(out.result)
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            "{not json",
+            "",
+            "   ",
+            '{"tool_access": {"tools": ["search_memories"]}',
+        ],
+    )
+    async def test_malformed_string_config_is_default_denied(self, config):
+        """Malformed JSON must default-deny with the existing refusal wording."""
+        task_id = uuid4()
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task_with_raw_config(task_id, config),
+            tool_name="search_memories",
+        )
+
+        assert out.calls == []
+        assert self._is_error(out.result)
+        assert "has no tool_access declaration" in self._text(out.result)
+        assert out.audit.log_tool_call.await_args.kwargs["status"] == "blocked"
+
+    @pytest.mark.parametrize(
+        "config",
+        [
+            '["search_memories"]',
+            '"search_memories"',
+            "null",
+            "42",
+            "true",
+        ],
+    )
+    async def test_string_config_decoding_to_non_dict_is_default_denyed(self, config):
+        """A string that decodes to a non-object must not widen access either."""
+        task_id = uuid4()
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task_with_raw_config(task_id, config),
+            tool_name="search_memories",
+        )
+
+        assert out.calls == []
+        assert self._is_error(out.result)
+        assert "has no tool_access declaration" in self._text(out.result)
+        assert out.audit.log_tool_call.await_args.kwargs["status"] == "blocked"
+
+    async def test_string_config_cannot_name_past_hard_deny(self):
+        """A hard-denied tool is refused even when a string declaration names it."""
+        task_id = uuid4()
+        config = json.dumps({"tool_access": {"tools": ["create_task"]}})
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task_with_raw_config(task_id, config),
+            tool_name="create_task",
+        )
+
+        assert out.calls == []
+        assert self._is_error(out.result)
+        assert "unconditionally denied" in self._text(out.result)
+
+    async def test_undeclared_tool_refused_naming_declaration_and_tool(self):
+        from lucent.db.tool_audit import classify_tool_result
+
+        task_id = uuid4()
+        key = self._key_info(task_id)
+
+        out = await self._invoke(
+            key_info=key,
+            task=self._task(task_id, ["search_memories"]),
+            tool_name="delete_memory",
+        )
+
+        assert out.calls == []
+        assert self._is_error(out.result)
+        text = self._text(out.result)
+        assert "delete_memory" in text
+        assert "tool_access declaration" in text
+        assert str(task_id) in text
+        assert "search_memories" in text
+
+        # The refusal text must land as `blocked`, not the fallback `failed`.
+        assert classify_tool_result(text, is_error=True)[0] == "blocked"
+        kwargs = out.audit.log_tool_call.await_args.kwargs
+        assert kwargs["status"] == "blocked"
+        assert kwargs["failure_class"] == "blocked"
+        assert kwargs["context"]["task_id"] == str(task_id)
+        assert kwargs["context"]["api_key_id"] == key["id"]
+
+    @pytest.mark.parametrize(
+        "tool_name",
+        [*_script_hard_deny_probe_names(), "grant_tool_to_agent"],
+    )
+    async def test_hard_deny_tool_refused_even_when_declared(self, tool_name):
+        task_id = uuid4()
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task(task_id, [tool_name]),
+            tool_name=tool_name,
+        )
+
+        assert out.calls == []
+        assert self._is_error(out.result)
+        text = self._text(out.result)
+        assert tool_name in text
+        assert "declaration" in text
+        assert out.audit.log_tool_call.await_args.kwargs["status"] == "blocked"
+
+    async def test_non_script_caller_is_entirely_unaffected(self):
+        """No scope, no policy, no audit — the previous behaviour exactly."""
+        task_id = uuid4()
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id, scopes=["read", "write"]),
+            task=self._task(task_id, ["search_memories"]),
+            tool_name="delete_memory",  # would be refused for a script key
+        )
+
+        assert len(out.calls) == 1
+        assert not self._is_error(out.result)
+        assert out.repo.get_task.await_count == 0
+        assert out.audit.log_tool_call.await_count == 0
+
+    async def test_audit_row_carries_task_id_and_key_id(self):
+        task_id = uuid4()
+        key = self._key_info(task_id)
+
+        out = await self._invoke(
+            key_info=key,
+            task=self._task(task_id, ["search_memories"]),
+            tool_name="search_memories",
+            arguments={"query": "hello"},
+        )
+
+        out.audit.log_tool_call.assert_awaited_once()
+        kwargs = out.audit.log_tool_call.await_args.kwargs
+        assert kwargs["context"]["task_id"] == str(task_id)
+        assert kwargs["context"]["api_key_id"] == key["id"]
+        assert kwargs["context"]["request_id"] is not None
+        assert kwargs["input_payload"] == {"query": "hello"}
+        assert kwargs["source"] == "mcp.script_tool_access"
+        assert kwargs["metadata"]["script_task_id"] == str(task_id)
+
+    async def test_audit_write_failure_does_not_fail_the_call(self):
+        task_id = uuid4()
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task(task_id, ["search_memories"]),
+            tool_name="search_memories",
+            audit_raises=RuntimeError("audit store unavailable"),
+        )
+
+        assert len(out.calls) == 1
+        assert not self._is_error(out.result)
+        out.audit.log_tool_call.assert_awaited_once()
+
+    async def test_audit_write_failure_does_not_fail_a_refusal(self):
+        task_id = uuid4()
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task(task_id, ["search_memories"]),
+            tool_name="delete_memory",
+            audit_raises=RuntimeError("audit store unavailable"),
+        )
+
+        assert out.calls == []
+        assert self._is_error(out.result)
+        out.audit.log_tool_call.assert_awaited_once()
+
+    async def test_task_without_declaration_is_default_denied(self):
+        task_id = uuid4()
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task(task_id, tools=None),
+            tool_name="search_memories",
+        )
+
+        assert out.calls == []
+        assert self._is_error(out.result)
+        assert "no tool_access declaration" in self._text(out.result)
+
+    async def test_unresolvable_task_is_default_denied(self):
+        task_id = uuid4()
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=None,
+            tool_name="search_memories",
+        )
+
+        assert out.calls == []
+        assert self._is_error(out.result)
+        assert out.audit.log_tool_call.await_args.kwargs["status"] == "blocked"
+
+    async def test_task_lookup_exception_is_default_denied(self):
+        task_id = uuid4()
+        key = self._key_info(task_id)
+
+        calls = []
+
+        async def call_next(ctx):
+            calls.append(ctx)
+
+        repo = MagicMock()
+        repo.get_task = AsyncMock(side_effect=RuntimeError("db down"))
+        audit = MagicMock()
+        audit.log_tool_call = AsyncMock(return_value={})
+
+        from lucent.auth import set_current_api_key_info
+        from lucent.llm.script_tool_access import ScriptToolAccessMiddleware
+
+        set_current_api_key_info(key)
+        try:
+            with (
+                patch("lucent.db.get_pool", AsyncMock(return_value=object())),
+                patch("lucent.db.requests.RequestRepository", return_value=repo),
+                patch("lucent.db.tool_audit.ToolAuditRepository", return_value=audit),
+            ):
+                result = await ScriptToolAccessMiddleware()(
+                    self._ctx("search_memories"), call_next
+                )
+        finally:
+            set_current_api_key_info(None)
+
+        assert calls == []
+        assert self._is_error(result)
+
+    async def test_non_tools_call_is_untouched_for_script_key(self):
+        task_id = uuid4()
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task(task_id, ["search_memories"]),
+            method="tools/list",
+        )
+
+        assert len(out.calls) == 1
+        assert out.repo.get_task.await_count == 0
+        assert out.audit.log_tool_call.await_count == 0
+
+    async def test_tool_exception_is_audited_failed_then_propagates(self):
+        task_id = uuid4()
+
+        out = await self._invoke(
+            key_info=self._key_info(task_id),
+            task=self._task(task_id, ["search_memories"]),
+            tool_name="search_memories",
+            call_raises=RuntimeError("boom"),
+        )
+
+        assert isinstance(out.raised, RuntimeError)
+        assert str(out.raised) == "boom"
+        kwargs = out.audit.log_tool_call.await_args.kwargs
+        assert kwargs["status"] == "failed"
+        assert kwargs["failure_class"] == "RuntimeError"
+
+
+class TestScriptToolAccessAuditIntegration:
+    """The middleware's audit call really lands a row, in the test database.
+
+    The unit tests above prove the payload handed to `log_tool_call`; this one
+    exercises the repository insert too, because the product claim is about
+    rows that exist — the `api_key_id` column has never been populated in
+    production, so a payload-only assertion is not enough.
+    """
+
+    async def test_audit_row_carries_task_id_and_api_key_id(
+        self, db_pool, test_user
+    ):
+        from lucent.auth import set_current_api_key_info
+        from lucent.db import ApiKeyRepository
+        from lucent.llm.script_tool_access import ScriptToolAccessMiddleware
+
+        org = str(test_user["organization_id"])
+        user = str(test_user["id"])
+        async with db_pool.acquire() as conn:
+            # `created_by` is deliberately NULL: the shared `clean_test_data`
+            # fixture deletes users before organizations, and a request that
+            # references the test user would block that delete. The key and
+            # task still carry the tenant binding the test exercises.
+            request_id = await conn.fetchval(
+                """INSERT INTO requests (title, organization_id)
+                   VALUES ($1, $2::uuid) RETURNING id""",
+                "script tool access audit test",
+                org,
+            )
+            task_id = await conn.fetchval(
+                """INSERT INTO tasks
+                       (request_id, title, organization_id, task_kind,
+                        execution_config)
+                   VALUES ($1, $2, $3::uuid, 'script', $4) RETURNING id""",
+                request_id,
+                "declared script task",
+                org,
+                {
+                    "source": "inline",
+                    "tool_access": {"tools": ["search_memories"]},
+                },
+            )
+
+        key, _plain = await ApiKeyRepository(db_pool).create(
+            user_id=test_user["id"],
+            organization_id=test_user["organization_id"],
+            name=f"script-tool-{task_id}-itest",
+            scopes=["script-tool-access"],
+            memory_scope_user_id=test_user["id"],
+            memory_scope="user",
+        )
+        key_info = {
+            "id": key["id"],
+            "user_id": user,
+            "organization_id": org,
+            "name": f"script-tool-{task_id}-itest",
+            "scopes": ["script-tool-access"],
+            "memory_scope": "user",
+            "memory_scope_user_id": user,
+        }
+
+        async def call_next(ctx):
+            return CallToolResult(
+                content=[TextContent(type="text", text='{"ok": true}')],
+                is_error=False,
+            )
+
+        ctx = ServerRequestContext(
+            session=None,
+            lifespan_context=None,
+            protocol_version="2025-06-18",
+            method="tools/call",
+            params={"name": "search_memories", "arguments": {"query": "x"}},
+        )
+
+        set_current_api_key_info(key_info)
+        try:
+            await ScriptToolAccessMiddleware()(ctx, call_next)
+        finally:
+            set_current_api_key_info(None)
+
+        async with db_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                """SELECT task_id, api_key_id, status, source
+                   FROM tool_call_audit_log
+                   WHERE api_key_id = $1::uuid""",
+                key["id"],
+            )
+
+        assert row is not None, "no audit row was written for the script call"
+        assert row["task_id"] == task_id
+        assert row["api_key_id"] == key["id"]
+        assert row["status"] == "success"
+        assert row["source"] == "mcp.script_tool_access"

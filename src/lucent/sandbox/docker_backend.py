@@ -53,6 +53,14 @@ _EXEC_PIDFILE_PREFIX = "/tmp/.lucent-exec-"
 _EXEC_DRAIN_GRACE_SECONDS = 5.0
 # How long to wait for the wrapper to publish its pid before giving up on a kill.
 _EXEC_PIDFILE_WAIT_SECONDS = 1.0
+# Ports a sandbox may reach on the Docker *host* itself, i.e. on the gateway of
+# the sandbox bridge network. An unrestricted ACCEPT for that address also
+# exposes every port published on the host — Postgres on 5433, Ollama on
+# 11434, socket proxies — so a direct `psql` from sandbox code would bypass the
+# tool-authorization model entirely. Only Lucent's REST/MCP port is a
+# legitimate destination for sandbox egress; DNS to the container resolver is
+# accepted separately and is not affected by this list.
+_HOST_GATEWAY_ALLOWED_PORTS: tuple[int, ...] = (8766,)
 
 
 def _memory_limit_bytes(value: str) -> int | None:
@@ -172,6 +180,10 @@ class DockerBackend(SandboxBackend):
         self._client: docker.DockerClient | None = None
         self._network_name = network_name
         self._allowlist_resolutions: dict[str, dict[str, list[str]]] = {}
+        # Gateway addresses of the sandbox network, i.e. the host's own address
+        # as seen from a sandbox. Populated when the network is created or
+        # looked up; used to port-scope egress to the host in allowlist mode.
+        self._network_gateway_ips: set[str] = set()
 
     def _workspace_volume_name(self, sandbox_id: str) -> str:
         """Return the named volume used to persist /workspace across rebuilds."""
@@ -218,6 +230,9 @@ class DockerBackend(SandboxBackend):
         client = self._docker()
         try:
             existing = client.networks.get(self._network_name)
+            # Remember the gateway: it is the host's address on this network and
+            # therefore the destination whose ports the allowlist must scope.
+            self._network_gateway_ips = self._gateway_ips_from_network(existing)
             # Check if the existing network matches the requested internal flag.
             # Docker stores this in attrs as "Internal" (capitalized).
             current_internal = bool(existing.attrs.get("Internal", False))
@@ -239,12 +254,30 @@ class DockerBackend(SandboxBackend):
                     logger.warning("Could not remove stale network %s: %s",
                                    self._network_name, exc)
                     return
-                client.networks.create(self._network_name, driver="bridge", internal=internal)
+                recreated = client.networks.create(
+                    self._network_name, driver="bridge", internal=internal,
+                )
+                self._network_gateway_ips = self._gateway_ips_from_network(recreated)
                 logger.info("Recreated sandbox network: %s (internal=%s)",
                             self._network_name, internal)
         except docker.errors.NotFound:
-            client.networks.create(self._network_name, driver="bridge", internal=internal)
+            created = client.networks.create(
+                self._network_name, driver="bridge", internal=internal,
+            )
+            self._network_gateway_ips = self._gateway_ips_from_network(created)
             logger.info("Created sandbox network: %s (internal=%s)", self._network_name, internal)
+
+    @staticmethod
+    def _gateway_ips_from_network(network) -> set[str]:
+        """Return the IPv4 gateway addresses configured on a Docker network."""
+        attrs = getattr(network, "attrs", None) or {}
+        ipam = attrs.get("IPAM") or {}
+        gateways: set[str] = set()
+        for config in ipam.get("Config") or []:
+            gateway = (config or {}).get("Gateway")
+            if gateway:
+                gateways.add(str(gateway))
+        return gateways
 
     def _effective_resource_limits(self, config: SandboxConfig) -> tuple[str | int, float]:
         """Return requested limits capped by the Docker host's advertised capacity."""
@@ -843,8 +876,20 @@ class DockerBackend(SandboxBackend):
             "iptables -A OUTPUT -p udp --dport 53 -j ACCEPT",
             "iptables -A OUTPUT -p tcp --dport 53 -j ACCEPT",
         ]
+        host_gateway_ips = set(self._network_gateway_ips)
         for ip in unique_ips:
-            rules.append(f"iptables -A OUTPUT -d {shlex.quote(ip)} -j ACCEPT")
+            if ip in host_gateway_ips:
+                # This destination is the Docker host itself. Accepting the
+                # whole destination would expose every service published on
+                # the host (Postgres 5433, Ollama 11434, ...), so allow only
+                # the ports a sandbox legitimately needs.
+                for port in _HOST_GATEWAY_ALLOWED_PORTS:
+                    rules.append(
+                        f"iptables -A OUTPUT -d {shlex.quote(ip)} "
+                        f"-p tcp --dport {port} -j ACCEPT"
+                    )
+            else:
+                rules.append(f"iptables -A OUTPUT -d {shlex.quote(ip)} -j ACCEPT")
         rules.append("iptables -P OUTPUT DROP")
 
         # Probe the capability explicitly. Previously this lived only inside
@@ -884,9 +929,15 @@ class DockerBackend(SandboxBackend):
                 "Sandbox security policy could not be applied."
             )
 
+        scoped_gateways = sorted(set(unique_ips) & host_gateway_ips)
         logger.info(
-            "Applied network allowlist in sandbox %s (%d allowed IPs from %d hosts)",
+            "Applied network allowlist in sandbox %s (%d allowed IPs from %d hosts"
+            "%s)",
             sandbox_id[:12], len(unique_ips), len(config.allowed_hosts),
+            (
+                f"; host gateway {', '.join(scoped_gateways)} restricted to "
+                f"ports {list(_HOST_GATEWAY_ALLOWED_PORTS)}"
+            ) if scoped_gateways else "",
         )
 
     async def _resolve_allowlist_hosts(

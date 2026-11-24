@@ -165,8 +165,10 @@ services:
       LUCENT_MCP_URL_ALLOWLIST: ${LUCENT_MCP_URL_ALLOWLIST:-}
       # MCP DNS-rebinding allowlist. The MCP SDK rejects non-loopback Host
       # headers with HTTP 421; the daemon reaches the server as http://lucent:8766/mcp,
-      # so the in-network service name must be allowed. Override for custom hostnames/ingress.
-      LUCENT_MCP_ALLOWED_HOSTS: ${LUCENT_MCP_ALLOWED_HOSTS:-lucent}
+      # so the in-network service name must be allowed. Sandboxes reach the API
+      # from the host gateway as http://host.docker.internal:8766/mcp, so that
+      # alias must be allowed too. Override for custom hostnames/ingress.
+      LUCENT_MCP_ALLOWED_HOSTS: ${LUCENT_MCP_ALLOWED_HOSTS:-lucent,host.docker.internal}
       # LLM Engine: "langchain" (default), "copilot", "claude_code", or "codex"
       LUCENT_LLM_ENGINE: ${LUCENT_LLM_ENGINE:-langchain}
       # Provider API keys (only needed when LUCENT_LLM_ENGINE=langchain)

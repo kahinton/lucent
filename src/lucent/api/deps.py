@@ -486,6 +486,23 @@ async def get_current_user(
                     ),
                 )
 
+            # Script tool-access keys back a declared ``tool_access`` on a
+            # script task. They exist only to call the declared MCP tools, so,
+            # like remote-session keys, they must be useless on REST: a REST
+            # credential would act as the daemon-service owner with the
+            # script's user memory scope and bypass the MCP policy entirely.
+            if (
+                user.auth_method == "api_key"
+                and "script-tool-access" in user.api_key_scopes
+            ):
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail=(
+                        "A script tool-access key is only valid on the MCP "
+                        "endpoint"
+                    ),
+                )
+
             set_user_id(str(user.id))
             return user
 

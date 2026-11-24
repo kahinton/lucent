@@ -15,9 +15,14 @@ from mcp.server import MCPServer as FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 from starlette.types import ASGIApp, Receive, Scope, Send
 
-from lucent.auth import set_current_api_key_id, set_current_user
+from lucent.auth import (
+    set_current_api_key_id,
+    set_current_api_key_info,
+    set_current_user,
+)
 from lucent.auth_providers import organization_allows_access
 from lucent.llm.context import clear_llm_context, set_llm_context
+from lucent.llm.script_tool_access import ScriptToolAccessMiddleware
 from lucent.llm.tool_approval_gate import ToolApprovalMiddleware
 from lucent.logging import configure_logging, get_logger
 from lucent.prompts.memory_usage import (
@@ -106,7 +111,15 @@ def _build_mcp_transport_security() -> TransportSecuritySettings:
 # server, so deciding whether a state-changing tool may run without asking the
 # person is one check here rather than four engine-specific paths. It is inert
 # unless the chat turn carried ``ask`` mode, so daemon work is unaffected.
-mcp = FastMCP("Lucent", middleware=[ToolApprovalMiddleware()])
+#
+# The script-access middleware runs outermost: a script task's key may call only
+# the tools its declaration names, and a refused call must not reach the approval
+# gate (which could ask a person to authorize what policy already denied) or the
+# handler. Every other caller passes through it unchanged.
+mcp = FastMCP(
+    "Lucent",
+    middleware=[ScriptToolAccessMiddleware(), ToolApprovalMiddleware()],
+)
 
 # Register all memory tools
 register_tools(mcp)
@@ -190,7 +203,7 @@ class MCPAuthMiddleware:
         from starlette.responses import JSONResponse
 
         from lucent.db import ApiKeyRepository, UserRepository, get_pool, init_db
-        from lucent.db.api_key import ADMIN_ORGS_SCOPE
+        from lucent.db.api_key import ADMIN_ORGS_SCOPE, MCP_REST_ONLY_SCOPES
 
         # Get authorization header from scope
         headers = dict(scope.get("headers", []))
@@ -248,6 +261,44 @@ class MCPAuthMiddleware:
                                 await response(scope, receive, send)
                                 return
 
+                            # Keys minted for REST-only scopes must not cross
+                            # into MCP. The sandbox bridge key is issued such
+                            # scopes and is confined to a fixed REST allowlist
+                            # in `api/deps.py`; here it would reach every tool,
+                            # because discovery is "*". Refuse on scope
+                            # membership so a key carrying an extra scope
+                            # alongside the bridge scopes cannot slip through.
+                            rest_only_scopes = MCP_REST_ONLY_SCOPES.intersection(
+                                key_info.get("scopes") or ()
+                            )
+                            if rest_only_scopes:
+                                offending_scope = sorted(rest_only_scopes)[0]
+                                logger.warning(
+                                    "MCP auth rejected: REST-only scope %s cannot "
+                                    "use MCP (api_key_id=%s)",
+                                    offending_scope,
+                                    key_info["id"],
+                                )
+                                response = JSONResponse(
+                                    status_code=403,
+                                    content={
+                                        "jsonrpc": "2.0",
+                                        "error": {
+                                            "code": -32001,
+                                            "message": (
+                                                "Forbidden: API key scope "
+                                                f"'{offending_scope}' is REST-only "
+                                                "and cannot be used on the MCP "
+                                                "endpoint"
+                                            ),
+                                        },
+                                        "id": None,
+                                    },
+                                    headers={"WWW-Authenticate": "Bearer"},
+                                )
+                                await response(scope, receive, send)
+                                return
+
                             # Check rate limit before proceeding
                             rate_limiter = get_rate_limiter()
                             # Pass the key's scopes so per-scope limits (e.g. the
@@ -290,6 +341,9 @@ class MCPAuthMiddleware:
                                 user["memory_scope"] = key_info.get("memory_scope")
                                 set_current_user(user)
                                 set_current_api_key_id(key_info["id"])
+                                # The verified record, for server-side policy
+                                # middleware that classifies by key scope.
+                                set_current_api_key_info(key_info)
                                 set_llm_context(**self._extract_llm_context(headers))
 
                                 # Wrap send to inject rate limit headers
@@ -308,6 +362,7 @@ class MCPAuthMiddleware:
                                 finally:
                                     set_current_user(None)
                                     set_current_api_key_id(None)
+                                    set_current_api_key_info(None)
                                     clear_llm_context()
                                 return
                 except Exception as e:

@@ -71,5 +71,5 @@ After creation, summarize the workflow, where it appears in the UI, and how to t
 - Do not invent agent types that are not active in `list_agent_definitions`.
 - Do not create weak webhook secrets or expose stored secret hashes.
 - Do not use direct database, shell, or filesystem operations from chat; use the MCP workflow tools.
-- Do not default every action to an agent step, and do not propose a script gate that would need database access.
+- Do not default every action to an agent step, and do not propose a script gate that would need direct database access — a script has no data access unless it declares `tool_access`, and even then only the declared tools minus a hard deny set.
 - Do not represent server-function workflows as something users can create casually; they are source-defined platform maintenance behavior.

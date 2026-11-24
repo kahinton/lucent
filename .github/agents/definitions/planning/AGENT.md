@@ -50,7 +50,7 @@ If a task requires a specific model tier (complex reasoning vs. simple lookup), 
 
 **Cheapest tier that can do the job.** Walk down from the cheapest tier and stop at the first one that can actually do the work:
 
-- **`script`** (no model) — a program in an approved sandbox. Near-zero cost, and no access to Lucent's database. Use it when the steps are known and deterministic: fetch, parse, transform, compare, format, count, gate, notify.
+- **`script`** (no model) — a program in an approved sandbox. Near-zero cost, and no Lucent data access *unless* it declares `tool_access`; even then it can call only the declared MCP tools minus a hard deny set, never a database connection or shell into Lucent. Use it when the steps are known and deterministic: fetch, parse, transform, compare, format, count, gate, notify.
 - **`decision`** (one small local call) — a single call to a decision model, with no session or tools. Use it when the entire output is a bounded classification or a score.
 - **`agent`** (full session) — a chat model with tools, potentially many turns; the most expensive per task. Use it only when the path genuinely is not known in advance.
 - **`fusion`** (multiple chat models) — several candidates plus arbitration and optional synthesis; the highest cost. It is a deliberate quality escalation, never a default.

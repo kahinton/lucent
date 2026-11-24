@@ -60,6 +60,42 @@ the legacy column. The dispatcher reads `task_kind` first and falls back to the
 legacy columns for rows written before migration 141. Unknown kinds fail
 closed with a `dispatch_denied` event rather than silently running as an agent.
 
+### Script tool access (`tool_access`)
+
+A `script` task may declare MCP tool access in its `execution_config`:
+
+```json
+{
+  "task_kind": "script",
+  "execution_config": {
+    "source": "inline",
+    "script": "...",
+    "tool_access": {
+      "tools": ["search_memories", "get_memory"],
+      "allow_writes": false
+    }
+  }
+}
+```
+
+| Key | Required | Default | Meaning |
+|---|---|---|---|
+| `tools` | yes, when `tool_access` is present | — | 1–64 unique MCP tool names that are currently registered. Names are canonicalized for comparison; duplicates and unknown names are rejected at authoring. |
+| `allow_writes` | no | `false` | Declares that the script is expected to call tools that write. Surfaced to reviewers; it is declaration metadata, while the runtime policy enforces the tool-name list and the hard deny set. |
+
+- **An absent `tool_access` means no Lucent tool access.** That is the default
+  for every script task and the behaviour scripts had before the key existed.
+- The object is closed: unknown keys and non-string or empty tool names are
+  rejected, so a later field cannot be smuggled in through JSONB.
+- The declaration is persisted in `execution_config`, returned on task reads,
+  and rendered on the request and workflow detail pages *before* a run. It
+  never contains key material: dispatch mints a short-lived
+  `script-tool-access` key at run time and injects it into the exec
+  environment only.
+- Enforcement is deny-by-default at the MCP `tools/call` boundary, with a hard
+  deny set that a declaration cannot override. See
+  [Security Model](security-model.md#script-task-tool-access-mcp).
+
 ## Execution lifecycle
 
 The daemon keeps these invariants centralized, regardless of kind:

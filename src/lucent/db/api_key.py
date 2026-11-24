@@ -43,6 +43,30 @@ API_KEY_PREFIXES = ("hs_", "lr_")
 ADMIN_ORGS_SCOPE = "admin-orgs"
 
 
+# Scopes that authenticate the REST API only. Each is minted for a caller whose
+# reach is defined by the REST allowlist in ``lucent.api.deps`` — a fixed set of
+# endpoints, enforced per request. They must never authenticate ``/mcp``:
+# MCP exposes every tool (``tool_policy`` discovery is ``"*"``), so accepting a
+# REST-only key here would upgrade it into a full tenant data-plane credential.
+#   - ``sandbox-memory`` / ``sandbox-task-events``: minted for the in-sandbox
+#     bridge key (``lucent.sandbox.manager``), proxied to the bridge's REST
+#     endpoints only.
+MCP_REST_ONLY_SCOPES = frozenset({"sandbox-memory", "sandbox-task-events"})
+
+
+# Scopes deliberately granted MCP reach. This records the decision; it is not a
+# strict allowlist. A plain user key carries the default scopes (or none) and
+# stays valid on ``/mcp``, and a new scope is accepted unless it is added to
+# ``MCP_REST_ONLY_SCOPES``. Add a scope here when its MCP access is intentional,
+# so the next reader can tell it was a decision rather than an omission.
+#   - ``remote-session``: minted per remote engine task. ``/mcp`` is the only
+#     surface it exists for; every REST route refuses it (``api/deps.py``).
+#   - ``script-tool-access``: minted per script task that declares
+#     ``execution_config.tool_access``. ``/mcp`` is the only surface it exists
+#     for; every REST route refuses it (``api/deps.py``).
+MCP_ALLOWED_SCOPES = frozenset({"remote-session", "script-tool-access"})
+
+
 def _affected(status: str | None) -> int:
     """Extract the row count from an asyncpg command tag (e.g. ``DELETE 42``)."""
     if not status:

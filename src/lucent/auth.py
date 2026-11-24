@@ -35,6 +35,15 @@ _current_user: ContextVar[dict[str, Any] | None] = ContextVar("current_user", de
 # Context variable to store the current API key ID (when authenticated via API key)
 _current_api_key_id: ContextVar[UUID | None] = ContextVar("current_api_key_id", default=None)
 
+# Context variable to store the *verified* API key record for the request.
+# This is the row ``ApiKeyRepository.verify`` returned — scopes, name, owner,
+# and tenant binding — never anything a caller supplied in a header or body.
+# Server-side policy middleware (e.g. script tool access) classifies the caller
+# from ``scopes`` here; a request-supplied scope must never be able to reach it.
+_current_api_key_info: ContextVar[dict[str, Any] | None] = ContextVar(
+    "current_api_key_info", default=None
+)
+
 # Context variable to store impersonation info (original user when impersonating)
 _impersonating_user: ContextVar[dict[str, Any] | None] = ContextVar(
     "impersonating_user", default=None
@@ -87,6 +96,26 @@ def set_current_api_key_id(api_key_id: UUID | None) -> None:
         api_key_id: The API key UUID, or None to clear.
     """
     _current_api_key_id.set(api_key_id)
+
+
+def get_current_api_key_info() -> dict[str, Any] | None:
+    """Get the verified API key record for the current request.
+
+    Returns:
+        The record ``ApiKeyRepository.verify`` returned (``id``, ``scopes``,
+        ``name``, tenant binding, memory scope), or None when the request was
+        not authenticated by an API key.
+    """
+    return _current_api_key_info.get()
+
+
+def set_current_api_key_info(key_info: dict[str, Any] | None) -> None:
+    """Set the verified API key record in context.
+
+    Args:
+        key_info: The verified key record, or None to clear.
+    """
+    _current_api_key_info.set(key_info)
 
 
 def get_impersonating_user() -> dict[str, Any] | None:

@@ -22,6 +22,7 @@ Keys can be created with restricted scopes:
 |--------|--------|
 | `["read", "write"]` | Full access to all endpoints (default) |
 | `["daemon-tasks"]` | Only daemon task and message endpoints |
+| `["script-tool-access"]` | `/mcp` only, and only the tools the script task's `tool_access` declaration names (minus a hard deny set). Every REST route returns `403`. Minted by Lucent for a single script run; not a key users create. |
 
 ## Rate Limiting
 

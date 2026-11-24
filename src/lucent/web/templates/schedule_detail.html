@@ -243,6 +243,18 @@
                 {% endif %}
                 {% endif %}
             </div>
+            {% if action.tool_access_summary %}
+            {% set ta = action.tool_access_summary %}
+            <div class="mt-2 flex flex-wrap items-center gap-1 text-[11px] text-gray-500">
+                {% if ta.declared %}
+                <span>Lucent tools:</span>
+                {% for tool in ta.tools %}<span class="rounded bg-gray-100 px-1.5 py-0.5 font-mono text-gray-700">{{ tool }}</span>{% endfor %}
+                <span class="rounded bg-gray-100 px-1.5 py-0.5">{{ "write tools allowed" if ta.allow_writes else "write tools not allowed" }}</span>
+                {% else %}
+                <span>No Lucent tool access — this script runs without Lucent tools.</span>
+                {% endif %}
+            </div>
+            {% endif %}
             {% if action.description %}<p class="mt-2 whitespace-pre-wrap text-sm text-gray-600">{{ action.description }}</p>{% endif %}
         </div>
         {% if action.action_type == 'task' %}{% set stage_state.previous = action_stage %}{% endif %}

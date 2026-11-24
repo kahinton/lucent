@@ -16,7 +16,18 @@ Config shape (``execution_config``)::
       "credential": "secret://git.token",  # optional; a reference, never a token
       "stdin": "...",                      # optional payload on stdin
       "env": {"NAME": "secret://..."},     # optional process environment
+      "tool_access": {                     # optional; absent = no Lucent tools
+        "tools": ["search_memories"],
+        "allow_writes": False,
+      },
     }
+
+``tool_access`` declares the Lucent MCP tools a script may call. Dispatch
+mints a short-lived, user-scoped key for a task that declares it and injects
+the key into the script's process environment at exec time; the declaration is
+validated here so an unknown tool fails at authoring instead of silently doing
+nothing at run time. Absence of the key means the script has no Lucent tool
+access, which is the existing behaviour.
 
 Trigger-payload delivery (implicit input, no config key). When the task's
 request was created by an external trigger, the payload persisted on the
@@ -44,6 +55,7 @@ import json
 import posixpath
 import re
 import shlex
+from functools import lru_cache
 from typing import Any
 from urllib.parse import urlparse
 
@@ -122,14 +134,171 @@ SCRIPT_CONFIG_SCHEMA: dict[str, Any] = {
             "type": "object",
             "additionalProperties": {"type": "string"},
         },
+        "tool_access": {
+            "type": "object",
+            "description": (
+                "Lucent MCP tools this script may call. When present, dispatch "
+                "mints a short-lived key scoped to the declaring user and "
+                "injects it into the script's environment. Absent means no "
+                "Lucent tool access."
+            ),
+            "additionalProperties": False,
+            "required": ["tools"],
+            "properties": {
+                "tools": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "maxItems": 64,
+                    "uniqueItems": True,
+                },
+                "allow_writes": {
+                    "type": "boolean",
+                    "default": False,
+                    "description": "Whether the declaration may include write tools",
+                },
+            },
+        },
     },
 }
 
 _KNOWN_CONFIG_KEYS = frozenset(SCRIPT_CONFIG_SCHEMA["properties"])
 
+# The declaration is deliberately small and closed: a tool name list and one
+# boolean. Anything else is rejected so the persisted declaration stays
+# auditable and a later field cannot be smuggled in through JSONB.
+_TOOL_ACCESS_KEYS = frozenset({"tools", "allow_writes"})
+SCRIPT_TOOL_ACCESS_MAX_TOOLS = 64
+
 
 class ScriptConfigError(ValueError):
     """Raised when a script task's execution_config is malformed."""
+
+
+@lru_cache(maxsize=1)
+def _registered_mcp_tool_names() -> frozenset[str]:
+    """The names of every tool currently registered on Lucent's MCP server.
+
+    The server app is the authoritative registry (a name that is not on it
+    cannot be called), and it is imported lazily so authoring a script without
+    ``tool_access`` never pays for building the catalog. Cached after the
+    first declared script is validated.
+    """
+    from lucent.server import mcp
+
+    return frozenset(mcp._tool_manager._tools)
+
+
+def validate_tool_access(value: Any) -> None:
+    """Validate an ``execution_config.tool_access`` declaration.
+
+    Strict by design: the declaration is persisted, returned on every task
+    read, and later enforced server-side. A typo in a tool name must fail at
+    authoring rather than silently grant nothing (or, worse, be accepted by a
+    future loose check). Names are compared in canonical form so a namespaced
+    alias cannot declare the same tool twice, and a name that is not currently
+    registered on the MCP server is rejected.
+    """
+    if not isinstance(value, dict):
+        raise ScriptConfigError(
+            "execution_config.tool_access must be an object with 'tools' and "
+            "an optional 'allow_writes' boolean"
+        )
+
+    unknown = set(value) - _TOOL_ACCESS_KEYS
+    if unknown:
+        raise ScriptConfigError(
+            f"execution_config.tool_access has unsupported keys {sorted(unknown)}; "
+            f"allowed: {sorted(_TOOL_ACCESS_KEYS)}"
+        )
+
+    tools = value.get("tools")
+    if not isinstance(tools, list) or not tools:
+        raise ScriptConfigError(
+            "execution_config.tool_access.tools must be a non-empty array of "
+            "Lucent MCP tool names"
+        )
+    if len(tools) > SCRIPT_TOOL_ACCESS_MAX_TOOLS:
+        raise ScriptConfigError(
+            f"execution_config.tool_access.tools accepts at most "
+            f"{SCRIPT_TOOL_ACCESS_MAX_TOOLS} names (got {len(tools)})"
+        )
+
+    from lucent.llm.tool_approval import canonical_tool_name
+
+    canonical: list[str] = []
+    for raw in tools:
+        if not isinstance(raw, str) or not raw.strip():
+            raise ScriptConfigError(
+                "execution_config.tool_access.tools must contain non-empty "
+                "strings"
+            )
+        name = canonical_tool_name(raw)
+        if not name:
+            raise ScriptConfigError(
+                f"execution_config.tool_access.tools contains an unusable tool "
+                f"name {raw!r}"
+            )
+        canonical.append(name)
+
+    duplicates = sorted({name for name in canonical if canonical.count(name) > 1})
+    if duplicates:
+        raise ScriptConfigError(
+            f"execution_config.tool_access.tools names {duplicates} more than "
+            "once after canonicalization; each tool may be declared only once"
+        )
+
+    try:
+        registered = _registered_mcp_tool_names()
+    except Exception as exc:  # noqa: BLE001 — fail closed on a broken catalog
+        raise ScriptConfigError(
+            "could not load the MCP tool catalog to validate "
+            f"execution_config.tool_access: {exc}"
+        ) from exc
+    unknown_tools = sorted({name for name in canonical if name not in registered})
+    if unknown_tools:
+        raise ScriptConfigError(
+            f"execution_config.tool_access.tools contains unknown Lucent tool "
+            f"name(s) {unknown_tools}; use list_task_kinds() or the MCP tool "
+            "catalog for valid names"
+        )
+
+    allow_writes = value.get("allow_writes", False)
+    if not isinstance(allow_writes, bool):
+        raise ScriptConfigError(
+            "execution_config.tool_access.allow_writes must be a boolean"
+        )
+
+
+def summarize_tool_access(value: Any) -> dict[str, Any]:
+    """Project a persisted ``tool_access`` declaration for display.
+
+    Returns only what a reviewer needs to judge reach *before* a run: whether
+    access was declared at all, the declared tool names in author order, and
+    the ``allow_writes`` flag (default ``False``). A declaration that is absent
+    or malformed reads as "not declared", because enforcement treats it the
+    same way (deny-by-default) — the display must never invent access the
+    runtime would refuse.
+
+    The projection never contains key material. The declaration stores none:
+    dispatch mints a short-lived key and injects it into the exec environment
+    only, so there is nothing here to leak into HTML or a client bundle.
+    """
+    if not isinstance(value, dict):
+        return {"declared": False, "tools": [], "allow_writes": False}
+    tools = value.get("tools")
+    if not isinstance(tools, list):
+        return {"declared": False, "tools": [], "allow_writes": False}
+    names = [item for item in tools if isinstance(item, str) and item.strip()]
+    if not names:
+        return {"declared": False, "tools": [], "allow_writes": False}
+    return {
+        "declared": True,
+        "tools": names,
+        # Fail closed: anything other than a literal ``True`` reads as "not
+        # allowed", matching the schema default.
+        "allow_writes": value.get("allow_writes") is True,
+    }
 
 
 def validate_repo_url(repo_url: str) -> str:
@@ -342,6 +511,9 @@ def validate_script_config(config: dict[str, Any] | None) -> None:
         from lucent.secrets.utils import validate_env_var_references
 
         validate_env_var_references(env)
+
+    if "tool_access" in config:
+        validate_tool_access(config["tool_access"])
 
     if source == "inline":
         script = config.get("script")

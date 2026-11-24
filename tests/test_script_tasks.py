@@ -25,6 +25,7 @@ from lucent.script_tasks import (
     parse_script_stdout,
     ref_pinning,
     repo_host,
+    summarize_tool_access,
     validate_credential_reference,
     validate_git_ref,
     validate_repo_url,
@@ -284,6 +285,110 @@ def test_repository_accepts_valid_script_payload():
     assert resolved["fusion_config"] is None
 
 
+# ── tool_access declaration ─────────────────────────────────────────────
+
+
+def _declared(**tool_access):
+    return _inline("print(1)", tool_access=tool_access)
+
+
+def test_tool_access_declaration_is_accepted_and_survives_normalization():
+    """A valid declaration is authoring-valid and persisted as authored."""
+    config = _declared(tools=["search_memories", "get_memories"], allow_writes=False)
+
+    validate_script_config(config)
+    _kind, resolved = _normalize(execution_config=config)
+
+    assert resolved["execution_config"]["tool_access"] == {
+        "tools": ["search_memories", "get_memories"],
+        "allow_writes": False,
+    }
+    assert config["tool_access"] == {
+        "tools": ["search_memories", "get_memories"],
+        "allow_writes": False,
+    }
+
+
+def test_tool_access_absent_means_no_declaration():
+    """The existing 75 script tasks carry no key and must validate unchanged."""
+    config = _inline()
+    assert "tool_access" not in config
+    validate_script_config(config)
+
+
+def test_tool_access_allow_writes_defaults_to_false():
+    """An omitted ``allow_writes`` is read-only, whether or not it is stored."""
+    config = _declared(tools=["search_memories"])
+    validate_script_config(config)
+    # The validator never injects the default into the persisted dict.
+    assert "allow_writes" not in config["tool_access"]
+
+
+def test_tool_access_rejects_unknown_tool_name_with_a_useful_message():
+    with pytest.raises(ValueError, match=r"unknown Lucent tool name\(s\) \['not_a_tool'\]"):
+        validate_script_config(_declared(tools=["search_memories", "not_a_tool"]))
+
+
+def test_tool_access_rejects_namespaced_duplicate():
+    """An alias must not smuggle a second copy of the same tool."""
+    with pytest.raises(ValueError, match="more than once after canonicalization"):
+        validate_script_config(
+            _declared(tools=["search_memories", "mcp__lucent__search_memories"])
+        )
+
+
+def test_tool_access_rejects_empty_or_non_string_tools():
+    for tools in ([], ["   "], "search_memories", ["search_memories", 7]):
+        with pytest.raises(ValueError, match="non-empty"):
+            validate_script_config(_declared(tools=tools))
+
+
+def test_tool_access_rejects_unknown_keys_and_non_bool_allow_writes():
+    with pytest.raises(ValueError, match="unsupported keys"):
+        validate_script_config(_declared(tools=["search_memories"], extra=True))
+    with pytest.raises(ValueError, match="allow_writes must be a boolean"):
+        validate_script_config(_declared(tools=["search_memories"], allow_writes="no"))
+    with pytest.raises(ValueError, match="must be an object"):
+        validate_script_config(_inline(tool_access=["search_memories"]))
+
+
+def test_tool_access_rejected_through_the_repository_authoring_path():
+    """The authoring path, not just the schema helper, enforces the rule."""
+    with pytest.raises(ValueError, match="unknown Lucent tool name"):
+        _normalize(execution_config=_declared(tools=["not_a_real_tool"]))
+
+
+# ── tool_access display summary ─────────────────────────────────────────
+
+
+def test_summarize_tool_access_reports_declared_tools_in_author_order():
+    summary = summarize_tool_access(
+        {"tools": ["search_memories", "get_memories"], "allow_writes": True}
+    )
+    assert summary == {
+        "declared": True,
+        "tools": ["search_memories", "get_memories"],
+        "allow_writes": True,
+    }
+
+
+def test_summarize_tool_access_defaults_allow_writes_to_false():
+    assert summarize_tool_access({"tools": ["search_memories"]})["allow_writes"] is False
+    # Only a literal True reads as allowed; a malformed value fails closed.
+    assert summarize_tool_access({"tools": ["x"], "allow_writes": "yes"})[
+        "allow_writes"
+    ] is False
+
+
+def test_summarize_tool_access_reads_absent_and_malformed_as_not_declared():
+    for value in (None, [], "search_memories", {}, {"tools": []}, {"tools": [7]}):
+        assert summarize_tool_access(value) == {
+            "declared": False,
+            "tools": [],
+            "allow_writes": False,
+        }
+
+
 # ── stdout parsing ──────────────────────────────────────────────────────
 
 
@@ -450,6 +555,260 @@ async def test_inline_execution_completes_with_structured_output(monkeypatch):
     assert run.daemon.sessions == []
     event_types = [etype for etype, _d, _m in run.events]
     assert "script_completed" in event_types
+
+
+# ── declared tool access: mint, inject, revoke ──────────────────────────
+
+
+def _patch_tool_key(monkeypatch, *, key="hs_test_tool_key", key_id="key-id-1"):
+    calls = {"mint": [], "revoke": []}
+
+    async def _mint(**kwargs):
+        calls["mint"].append(kwargs)
+        return key, key_id
+
+    async def _revoke(revoked_key_id, org_id):
+        calls["revoke"].append((revoked_key_id, org_id))
+
+    monkeypatch.setattr(script_executor, "_mint_script_tool_key", _mint)
+    monkeypatch.setattr(script_executor, "_revoke_script_tool_key", _revoke)
+    return calls
+
+
+@pytest.mark.asyncio
+async def test_declared_tool_access_mints_injects_and_revokes(monkeypatch):
+    calls = _patch_tool_key(monkeypatch)
+    config = _inline("print('ok')", tool_access={"tools": ["search_memories"]})
+
+    run = await _run(
+        monkeypatch,
+        results=[ExecResult(exit_code=0, stdout="ok", stderr="")],
+        config=config,
+        sandbox_config=_sandbox_config(timeout_seconds=300),
+    )
+
+    assert run.callbacks.failed == []
+    assert calls["mint"] == [
+        {
+            "org_id": ORG_ID,
+            "requesting_user_id": USER_ID,
+            "task_id": TASK_ID,
+            "timeout_seconds": 300,
+        }
+    ]
+    # The key and endpoint exist only in the exec environment.
+    exec_env = run.manager.execs[0]["env"]
+    assert exec_env["LUCENT_TOOL_ACCESS"] == "hs_test_tool_key"
+    assert exec_env["LUCENT_MCP_URL"].endswith("/mcp")
+    # Never written to the sandbox config passed to provisioning, and never
+    # echoed back into execution_config.
+    _task_id, created_config, _kwargs = run.daemon.created[0]
+    assert "hs_test_tool_key" not in json.dumps(created_config)
+    assert "LUCENT_TOOL_ACCESS" not in created_config.get("env_vars", {})
+    assert config["tool_access"] == {"tools": ["search_memories"]}
+    # Revoked exactly once, at the end of the run.
+    assert calls["revoke"] == [("key-id-1", ORG_ID)]
+    assert run.daemon.destroyed == ["sb-test-1234"]
+
+
+@pytest.mark.asyncio
+async def test_tool_key_is_revoked_when_the_script_fails(monkeypatch):
+    calls = _patch_tool_key(monkeypatch)
+    config = _inline("raise SystemExit(3)", tool_access={"tools": ["search_memories"]})
+
+    run = await _run(
+        monkeypatch,
+        results=[ExecResult(exit_code=3, stdout="", stderr="boom")],
+        config=config,
+    )
+
+    assert len(run.callbacks.failed) == 1
+    assert calls["revoke"] == [("key-id-1", ORG_ID)]
+    assert run.daemon.destroyed == ["sb-test-1234"]
+
+
+@pytest.mark.asyncio
+async def test_mint_failure_fails_before_provisioning(monkeypatch):
+    async def _mint(**_kwargs):
+        raise RuntimeError("no daemon-service identity")
+
+    monkeypatch.setattr(script_executor, "_mint_script_tool_key", _mint)
+    config = _inline("print('never runs')", tool_access={"tools": ["search_memories"]})
+
+    run = await _run(
+        monkeypatch,
+        results=[ExecResult(exit_code=0, stdout="", stderr="")],
+        config=config,
+    )
+
+    assert len(run.callbacks.failed) == 1
+    assert "could not be granted" in run.callbacks.failed[0][1]
+    assert run.daemon.created == []
+    assert run.manager.execs == []
+    assert "script_tool_access_failed" in [etype for etype, _d, _m in run.events]
+
+
+@pytest.mark.asyncio
+async def test_absent_tool_access_mints_nothing(monkeypatch):
+    calls = _patch_tool_key(monkeypatch)
+
+    run = await _run(
+        monkeypatch,
+        results=[ExecResult(exit_code=0, stdout="ok", stderr="")],
+    )
+
+    assert calls["mint"] == []
+    # The teardown path is still entered, but there is no key to revoke.
+    assert [key_id for key_id, _org in calls["revoke"]] == [None]
+    assert "LUCENT_TOOL_ACCESS" not in (run.manager.execs[0].get("env") or {})
+    assert "LUCENT_TOOL_ACCESS" not in json.dumps(run.daemon.created[0][1])
+
+
+@pytest.mark.asyncio
+async def test_tool_key_is_redacted_from_script_output(monkeypatch):
+    key = "hs_super_secret_tool_key"
+    _patch_tool_key(monkeypatch, key=key)
+    config = _inline("print('ok')", tool_access={"tools": ["search_memories"]})
+
+    run = await _run(
+        monkeypatch,
+        results=[ExecResult(exit_code=0, stdout=f"leak {key}", stderr=f"err {key}")],
+        config=config,
+    )
+
+    result_text = run.callbacks.completed[0][1]
+    assert key not in result_text
+    assert "leak ***" in result_text
+
+
+@pytest.mark.asyncio
+async def test_mint_script_tool_key_binds_scope_ttl_and_owner(monkeypatch):
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timezone
+
+    import lucent.daemon_identity as identity_mod
+    import lucent.db as db_mod
+    import lucent.db.pool as pool_mod
+
+    captured = {}
+
+    class _Repo:
+        def __init__(self, pool):
+            captured["pool"] = pool
+
+        async def create(self, **kwargs):
+            captured["create"] = kwargs
+            return {"id": "key-id-1"}, "hs_plain"
+
+    @asynccontextmanager
+    async def _acquire(pool, **_kwargs):
+        yield object()
+
+    async def _owner(_conn, _org_id):
+        return {"id": USER_ID}
+
+    async def _get_pool():
+        return "pool"
+
+    monkeypatch.setattr(db_mod, "ApiKeyRepository", _Repo)
+    monkeypatch.setattr(db_mod, "get_pool", _get_pool)
+    monkeypatch.setattr(pool_mod, "scoped_acquire_on", _acquire)
+    monkeypatch.setattr(identity_mod, "resolve_daemon_service_user", _owner)
+
+    plain, key_id = await script_executor._mint_script_tool_key(
+        org_id=ORG_ID,
+        requesting_user_id=USER_ID,
+        task_id=TASK_ID,
+        timeout_seconds=300,
+    )
+
+    assert (plain, key_id) == ("hs_plain", "key-id-1")
+    create = captured["create"]
+    assert create["scopes"] == ["script-tool-access"]
+    assert create["memory_scope"] == "user"
+    assert str(create["memory_scope_user_id"]) == USER_ID
+    assert str(create["organization_id"]) == ORG_ID
+    assert str(create["user_id"]) == USER_ID
+    assert create["name"].startswith(f"script-tool-{TASK_ID}-")
+    remaining = (create["expires_at"] - datetime.now(timezone.utc)).total_seconds()
+    assert 570 <= remaining <= 600  # timeout + 300s grace
+
+
+@pytest.mark.asyncio
+async def test_mint_script_tool_key_ttl_is_capped_at_one_hour(monkeypatch):
+    from contextlib import asynccontextmanager
+    from datetime import datetime, timezone
+
+    import lucent.daemon_identity as identity_mod
+    import lucent.db as db_mod
+    import lucent.db.pool as pool_mod
+
+    captured = {}
+
+    class _Repo:
+        def __init__(self, _pool):
+            pass
+
+        async def create(self, **kwargs):
+            captured["create"] = kwargs
+            return {"id": "key-id-1"}, "hs_plain"
+
+    @asynccontextmanager
+    async def _acquire(_pool, **_kwargs):
+        yield object()
+
+    async def _owner(_conn, _org_id):
+        return {"id": USER_ID}
+
+    async def _get_pool():
+        return "pool"
+
+    monkeypatch.setattr(db_mod, "ApiKeyRepository", _Repo)
+    monkeypatch.setattr(db_mod, "get_pool", _get_pool)
+    monkeypatch.setattr(pool_mod, "scoped_acquire_on", _acquire)
+    monkeypatch.setattr(identity_mod, "resolve_daemon_service_user", _owner)
+
+    await script_executor._mint_script_tool_key(
+        org_id=ORG_ID,
+        requesting_user_id=USER_ID,
+        task_id=TASK_ID,
+        timeout_seconds=7200,
+    )
+
+    remaining = (
+        captured["create"]["expires_at"] - datetime.now(timezone.utc)
+    ).total_seconds()
+    assert 3570 <= remaining <= 3600
+
+
+# ── REST denial ─────────────────────────────────────────────────────────
+
+
+@pytest.mark.asyncio
+async def test_script_tool_access_key_is_refused_on_rest(monkeypatch):
+    from lucent.api import deps as deps_mod
+
+    async def _fake_auth(_authorization):
+        return deps_mod.CurrentUser(
+            id=UUID(USER_ID),
+            organization_id=UUID(ORG_ID),
+            role="daemon",
+            email=None,
+            display_name="daemon-service",
+            auth_method="api_key",
+            api_key_scopes=["script-tool-access"],
+        )
+
+    monkeypatch.setattr(deps_mod, "_authenticate_with_api_key", _fake_auth)
+    request = SimpleNamespace(
+        url=SimpleNamespace(path="/api/memories"), method="GET"
+    )
+
+    with pytest.raises(Exception) as excinfo:
+        await deps_mod.get_current_user(request, authorization="Bearer hs_x")
+
+    assert getattr(excinfo.value, "status_code", None) == 403
+    assert "only valid on the MCP endpoint" in excinfo.value.detail
 
 
 _ENVELOPE = {

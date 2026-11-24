@@ -450,7 +450,14 @@ async def test_generic_task_kind_and_execution_config(db_pool):
         execution_config=config,
     )
     assert task["task_kind"] == "decision"
-    assert json.loads(task["execution_config"]) == config
+    # New rows store `execution_config` as a jsonb object (a dict after the
+    # pool codec); rows written before the write-site fix hold a JSON string.
+    # The assertion must hold for either shape. `decision_config` is still
+    # written through json.dumps, so it stays a string.
+    stored_config = task["execution_config"]
+    if isinstance(stored_config, str):
+        stored_config = json.loads(stored_config)
+    assert stored_config == config
     assert json.loads(task["decision_config"]) == config
 
     normal = await repo.create_task(

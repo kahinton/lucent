@@ -1929,3 +1929,47 @@ class TestWorkflowListFilters:
 
         assert "No workflows match those filters" in resp.text
         assert "No workflows yet" not in resp.text
+
+
+# ============================================================================
+# _annotate_workflow_execution — script tool access
+# ============================================================================
+
+
+class TestAnnotateWorkflowExecution:
+    def test_script_action_exposes_tool_access_summary(self):
+        from lucent.web.routes.schedules import _annotate_workflow_execution
+
+        sched = {
+            "actions": [
+                {
+                    "action_type": "task",
+                    "task_kind": "script",
+                    "execution_config": {
+                        "source": "inline",
+                        "script": "print(1)",
+                        "tool_access": {
+                            "tools": ["search_memories"],
+                            "allow_writes": False,
+                        },
+                    },
+                }
+            ]
+        }
+
+        _annotate_workflow_execution(sched)
+
+        assert sched["actions"][0]["tool_access_summary"] == {
+            "declared": True,
+            "tools": ["search_memories"],
+            "allow_writes": False,
+        }
+
+    def test_agent_action_has_no_tool_access_summary(self):
+        from lucent.web.routes.schedules import _annotate_workflow_execution
+
+        sched = {"actions": [{"action_type": "task", "agent_type": "code"}]}
+
+        _annotate_workflow_execution(sched)
+
+        assert "tool_access_summary" not in sched["actions"][0]
