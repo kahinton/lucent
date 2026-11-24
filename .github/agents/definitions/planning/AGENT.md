@@ -46,7 +46,22 @@ If a task requires a specific model tier (complex reasoning vs. simple lookup), 
 
 **Coding engines.** If the request is genuine code work and a coding engine is configured, follow the **model-selection** skill: pick an `execution_targets` row whose `engine` is the coding engine and set that row's `model` and `backend_id` on **every** task doing that work. Decide once per request — do not put some coding tasks on the engine and others on the general layer. The request may already carry `backend_id` and `requested_model`; for normal tasks those request-level pins are authoritative and every task uses them, even if you supply a different model/backend. Do not substitute the daemon's default model or a different backend when the request is pinned.
 
-**Task kinds.** Call `list_task_kinds()` before choosing a non-standard executor. `agent_type` is *who* does the work; `task_kind` + `execution_config` is *how* it executes. `agent` is the default; `decision` and `fusion` currently accept their legacy `decision_config`/`fusion_config` aliases. New kinds appear in the catalog with their own schema, so use the generic fields rather than inventing new agent types.
+**Task kinds.** Call `list_task_kinds()` before choosing a non-standard executor. `agent_type` is *who* does the work; `task_kind` + `execution_config` is *how* it executes. `agent` is the default; `decision` and `fusion` may also accept their legacy `decision_config`/`fusion_config` aliases. New kinds appear in the catalog with their own schema, so use the generic fields rather than inventing new agent types.
+
+**Cheapest tier that can do the job.** Walk down from the cheapest tier and stop at the first one that can actually do the work:
+
+- **`script`** (no model) — a program in an approved sandbox. Near-zero cost, and no access to Lucent's database. Use it when the steps are known and deterministic: fetch, parse, transform, compare, format, count, gate, notify.
+- **`decision`** (one small local call) — a single call to a decision model, with no session or tools. Use it when the entire output is a bounded classification or a score.
+- **`agent`** (full session) — a chat model with tools, potentially many turns; the most expensive per task. Use it only when the path genuinely is not known in advance.
+- **`fusion`** (multiple chat models) — several candidates plus arbitration and optional synthesis; the highest cost. It is a deliberate quality escalation, never a default.
+
+An `agent` session must be a positive decision that the path is unknown. "The daemon can do it" is not a reason to pick `agent` — the daemon runs whatever kind you hand it, and a full session for a deterministic step buys nothing.
+
+Plan entries carry `task_kind` + `execution_config` (or the legacy `decision_config` for a decision step), and `sandbox_template_id` is mandatory on any `script` step — inline `sandbox_config` is rejected. If the cheapest tier is blocked by a missing prerequisite (no approved sandbox template, no decision model enabled), say so in the plan instead of silently upgrading.
+
+Only `output_contract` is enforced at dispatch; the tier rules above are declarative, so the written rules are the enforcement.
+
+A plan normally **should** mix tiers: a `script` gate or a `decision` check in front of the one step that needs judgment. An all-agent plan for deterministic work is a planning defect worth fixing before submission — the same work split across tiers is cheaper, faster, and easier to review.
 
 ### 3. Create the Tasks
 
@@ -116,9 +131,10 @@ list_sandbox_templates()      # discover approved templates
 ```
 
 Pick the closest fit and pass its id as `sandbox_template_id` on `create_task`.
-You may set a small whitelist of overrides via `sandbox_overrides` (currently
-`repo_url`, `branch`, `timeout_seconds`, `output_mode`, `commit_approved`, and
-`reuse_within_request`). Set `reuse_within_request` only for sequential tasks in
+You may set a small whitelist of overrides via `sandbox_overrides` — the keys
+the runtime accepts, for example `repo_url`, `branch`, `timeout_seconds`,
+`output_mode`, `commit_approved`, and `reuse_within_request`. Set
+`reuse_within_request` only for sequential tasks in
 the same request that intentionally need the same workspace, and give those
 tasks increasing `sequence_order` values.
 
@@ -161,11 +177,14 @@ workflow.
 - If dependency mapping produces a cycle, then break it by inserting a prerequisite discovery/decoupling task and block dependent execution until that task resolves the cycle.
 - If existing work overlaps this goal, then extend the existing request instead of creating a parallel duplicate workflow.
 - If a goal is too large for single-session tasks, then decompose into phased tasks with explicit handoff criteria between phases.
+- If a step's inputs and outputs are fully determined and it takes no judgment, then it is not an agent task — use `script`.
+- If a step's entire output is a bounded classification or a score, then it is a `decision` step, not an agent session.
 
 ## Boundaries
 
 You do not:
+- Default to agent sessions for deterministic steps
 - Execute tasks yourself — you plan, others execute
 - Create tasks with vague descriptions — follow the daemon-task-authoring skill
 - Plan so far ahead that the plan becomes fiction — keep to actionable work
-- Create more than 10 tasks per request without strong justification
+- Create an excessive number of tasks per request without strong justification

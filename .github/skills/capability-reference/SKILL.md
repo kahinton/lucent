@@ -31,6 +31,24 @@ Lucent can create durable user-owned files for generated or evolving artifacts: 
 
 For work that should continue beyond the chat, Lucent can create a tracked request. The daemon then decomposes it, selects suitable agents, performs the work, validates outputs, and records activity for review. This can support anything from an ongoing research effort or household planning project to a product launch or codebase change.
 
+### Execution Tiers — Cheap by Default
+
+Lucent runs each step at the cheapest tier that can do it, which is what makes a large volume of routine work affordable:
+
+- **Code-only steps** run a program with no model involved at all — the right choice when the same commands run every time (fetch, parse, transform, compare, format, notify).
+- **Decision steps** make one call to a lightweight decision model for a bounded judgment over supplied text — does this meet the bar, which bucket does it belong in, what score does it get.
+- **Agent sessions** run a full model-driven agent only when the path genuinely is not known in advance.
+- **Multi-model escalation** (fusion) runs several chat models plus an arbiter for high-stakes answers; deliberate and reserved, never a default.
+
+State these limits plainly:
+
+- Code-only steps require an approved sandbox template.
+- Code-only steps cannot read Lucent's database — anything that must inspect database state is not a code-only step.
+- Decision steps require an enabled decision model.
+- Escalation tiers cost proportionally more than the tier below them.
+
+If a prerequisite is missing, say so rather than silently presenting a full agent session as the only option.
+
 ### Handoffs
 
 Handoffs are durable, focused conversations that bring Lucent back to the person with an update, result, decision, clarification, or question. They can require a response and carry structured references to the exact files, requests, tasks, memories, workflow runs, or links that provide context. Use a Handoff when a person needs to see, decide, or respond to something; do not reduce it to a paragraph buried in task output.
@@ -58,6 +76,7 @@ Workflows turn recurring or event-driven intent into accountable work. They may 
 5. Use a Handoff when Lucent needs to return a result, question, or decision to the person outside the immediate chat.
 6. Add an agent, skill, or managed tool when the work needs a reusable specialized capability.
 7. Design a workflow when the work should recur or respond to an event.
+8. Once the work is durable, choose the cheapest tier per step rather than assuming every step needs an agent — code-only, a single decision call, a full agent session, or a deliberate escalation.
 
 ## Recording Results
 
@@ -71,3 +90,4 @@ Do not create a memory for a routine explanation. Capture a durable preference, 
 | Treating files as chat transcripts | Loses ownership, revisions, and traceability | Create a durable user file when the artifact should persist or evolve |
 | Treating a Handoff as a static notification | Ignores its focused conversation and references | Explain that it can carry context and solicit a response or decision |
 | Promising any integration is ready | Access depends on configured connections and grants | Verify the connection, definition status, and grant before claiming availability |
+| Assuming autonomous work means an LLM for every step | Wastes model cost on steps that are deterministic or a single bounded judgment | Choose the cheapest tier per step; most repeated work is cheaper as code or a decision call |

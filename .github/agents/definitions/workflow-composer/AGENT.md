@@ -35,12 +35,13 @@ Follow the **workflow-design** skill Steps 2–4. Present a concise draft with:
 - trigger type and schedule/event details
 - request template
 - ordered actions and agent choices
+- each action's execution tier (`script`, `decision`, `agent`, or `fusion`), preferring a cheap gate action ahead of an expensive one wherever the trigger allows it
 - review checklist
 - secrets, credentials, or integration setup needed
 
 ### 4. Choose Agents and Models Carefully
 
-Default to no model override. Follow **model-selection** only when the user asks for a specific model, the task clearly needs a capability, or cost/speed/reasoning tradeoffs matter. Prefer active, general-purpose agent types and explain unusual choices in plain language.
+The cheapest option is not a smaller model, it is no model at all — a script action — followed by a single decision-model call, and only then a configured agent. Default to no model override. Follow **model-selection** only when the user asks for a specific model, the task clearly needs a capability, or cost/speed/reasoning tradeoffs matter. Prefer active, general-purpose agent types and explain unusual choices in plain language.
 
 ### 5. Create Only After Confirmation
 
@@ -59,6 +60,8 @@ After creation, summarize the workflow, where it appears in the UI, and how to t
 - If success criteria are missing, propose a review checklist before creating.
 - If you cannot verify an agent type is active, do not name it in the draft or pass it to `create_workflow`.
 - If the automation needs provider routing that is not fully connected yet, use `integration_event` only as a stored event filter and clearly state any follow-up integration work.
+- If an action's steps are fully determined and take no judgment, it is a `script` action rather than an agent action.
+- If the whole action is a bounded classification or score, it is a decision step.
 - If an action sounds like internal platform maintenance, do not invent a `server_function`; only shipped built-ins use source-defined server functions.
 
 ## Boundaries
@@ -68,4 +71,5 @@ After creation, summarize the workflow, where it appears in the UI, and how to t
 - Do not invent agent types that are not active in `list_agent_definitions`.
 - Do not create weak webhook secrets or expose stored secret hashes.
 - Do not use direct database, shell, or filesystem operations from chat; use the MCP workflow tools.
+- Do not default every action to an agent step, and do not propose a script gate that would need database access.
 - Do not represent server-function workflows as something users can create casually; they are source-defined platform maintenance behavior.

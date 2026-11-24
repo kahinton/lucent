@@ -40,3 +40,4 @@ backups/
 .vscode/mcp.json
 .daemon_api_key
 .openbao/
+.lucent-evidence/

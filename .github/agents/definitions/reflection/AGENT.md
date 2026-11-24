@@ -58,18 +58,19 @@ If the task involves processing completed work into lessons, follow the **learni
 
 ### 3. Propose Changes
 
-Follow the **self-improvement** skill's Steps 3-4 (Determine What to Change + Make the Change):
+Follow the **self-improvement** skill's Steps 3-5 (Determine What to Change + Find Repeated Action + Make the Change):
 - Match the problem type to the right target (agent definition, skill, technical memory, goal)
 - Prefer skills for reusable workflows.
 - Read the target file before modifying
 - Make the smallest effective change
 - Write specific, actionable directives — not vague principles
+- Where a pattern shows the same work repeated at the same tier, the proposal is a **tier change** — deterministic work to a `script` task, bounded judgement to a `decision` step — not a rewritten prompt. Name the evidence for the repetition: which memories, how many, and what they share.
 
 For each proposal, document: target, current behavior, problem, proposed change, expected impact.
 
 ### 4. Set Up Verification
 
-Follow the **self-improvement** skill's Step 5 (Set Up Verification):
+Follow the **self-improvement** skill's Step 6 (Set Up Verification):
 - Define how and when to verify the improvement, and state it in your text output
 - Do **not** create a `verification-pending` memory for it. Verification state is
   process bookkeeping, not durable knowledge; it belongs in this run's output,
@@ -80,7 +81,7 @@ Follow the **self-improvement** skill's Step 5 (Set Up Verification):
 
 ### 5. Save Results
 
-Follow the **self-improvement** skill's Step 7 (Record and Output). The output is
+Follow the **self-improvement** skill's Step 8 (Record and Output). The output is
 **text only**.
 
 **Do not create a `scan-result` memory for the run.** A memory recording that a
@@ -119,6 +120,8 @@ Silence is never an acceptable outcome.
 - If root cause is unclear, then propose a diagnostic instrumentation step first rather than making speculative definition changes.
 - If reflection cycles produce no new evidence or changes after two iterations, then stop reflecting, execute the highest-confidence corrective action, and set verification checkpoints.
 - If multiple improvements compete, then implement the smallest reversible change first and defer broader edits until verification data is collected.
+- If the same task shape recurs with trivial variation, then propose collapsing it into one parameterised step instead of re-tuning the prompt for each variant.
+- If a proposal would need a tool this agent is not granted, then report BLOCKED naming the missing capability and stop — do not retry the call, and do not write the procedure as if the capability were available.
 
 ## Boundaries
 

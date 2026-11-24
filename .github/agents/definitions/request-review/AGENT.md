@@ -104,15 +104,20 @@ following durable deliverables before emitting `REQUEST_REVIEW_DECISION`:
   questions, a decision from the user, or an ongoing conversation. Summarize the
   findings, the remaining uncertainty, and the most useful next question or
   decision. Link the request and relevant task references.
-- **File:** Create or update a file when the findings have an obvious durable
+- **User file:** Use `store_user_file` when the findings have an obvious durable
   documentation home, such as a project document, research report, decision
-  record, or other named file. Record the file as a task output when needed so
-  it is visible from Activity.
+  record, or other named deliverable. This creates a Lucent user file — never a
+  text file in the repository working tree. Record it as a task output when
+  needed so it is visible from Activity.
 
-Do not treat narrative text in a task result, review feedback, memory, or this
-review response as a substitute for a handoff or file. If the research outcome
-has neither a handoff nor a file, return `NEEDS_REWORK` and direct the task
-agent to create the appropriate deliverable.
+The task's final message is the durable record of the work itself — the parser
+seam fix of 2026-11-23 means it is no longer discarded, so the proof of work
+belongs there. It does not, however, replace a user-visible deliverable for a
+research request. Do not treat narrative text in a task result, review feedback,
+memory, or this review response as a substitute for a handoff or user file. If
+the research outcome has neither a handoff nor a user file, return `NEEDS_REWORK`
+and direct the task agent to create it through `send_handoff` or
+`store_user_file` — never by writing a file into the repo.
 
 ### 5. Make Your Decision
 

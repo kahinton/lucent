@@ -35,7 +35,7 @@ search_memories(tags=["verification-pending"], limit=10)
    - Bad: "Be better at memory"
    - Good: "I skip memory search before code changes, leading to repeated mistakes in 3 of the last 5 sessions"
 
-If no pattern emerges, skip to Step 7 with outcome "no action needed."
+If no pattern emerges, skip to Step 8 with outcome "no action needed."
 
 ## Step 3: Determine the Change Type
 
@@ -46,8 +46,40 @@ If no pattern emerges, skip to Step 7 with outcome "no action needed."
 | Missing guardrail in a reusable workflow | Skill — update steps, prerequisites, or pitfalls |
 | Domain-specific gap | Generate a new skill via capability-generation |
 | Recurring scope issue | Goal memory — create or update to track improvement |
+| Same commands, same parse, same output shape every run; no judgement | Convert to a `script` task |
+| Reads supplied text and returns a bounded answer (pass/fail, bucket, score) | Convert to a `decision` step |
 
-## Step 4: Make the Change
+## Step 4: Find Repeated Action That Should Be Code
+
+Corrections are one lens on what is wrong. The other is structural: work being done repeatedly at a tier more expensive than the work requires. Before deciding *how* to change something, check whether it should exist as a model-driven step at all.
+
+| Observed work shape | Cheapest tier |
+|---|---|
+| Same commands, same parse, same output shape, every run; no judgement | `script` |
+| Reads supplied text and returns a bounded answer (pass/fail, bucket, score) | `decision` |
+| Substantial prompt and a full session spent on what is really a fixed transformation | `script` or a reviewed managed tool |
+| The same agent reasoning repeated with trivial variation across many runs | collapse into one parameterised step |
+| Path genuinely diverges per input, needs tools and mid-course decisions | `agent` — leave it alone |
+
+**Evidence to consult.** This depends on what the agent running this skill is actually granted:
+
+- **Reachable:** memories — `daemon-result` and experience memories that describe the same procedure more than once, memory content recording the same step sequence recurring across runs, and recurring tool-call shapes as described in those memories. If `propose_definition_improvement` and `list_proposals` are granted, prior proposals are also evidence of a tier already being questioned.
+- **Not reachable from a read-only reflection agent:** raw completed request records, task records, live logs, and the filesystem. Do **not** invent a data source you cannot query. If a shape is visible only in raw task records, say that the evidence is out of reach and report the missing capability — do not reconstruct it from assumption.
+
+**Do not create work you cannot create.** You cannot grant yourself a tool, define a managed tool, dispatch a request, or run a shell command to demonstrate the repetition. Do not write a procedure that assumes any of those, and do not retry a call that already failed on authorization. If the cheaper tier does not exist yet, the finding is a recommendation plus evidence — not an invented capability.
+
+**Where the finding goes.** A tier change to a built-in definition cannot be filed as a definition improvement under that definition's existing name — that is a duplicate-key rejection, not a channel. Use the channels that work: report the proposed content in this run's text output for the owner to apply. `propose_definition_improvement` is reserved for genuinely new definitions or an improvement filed against on-disk source.
+
+**Output requirement.** Every repeated-action finding names all four:
+
+1. the specific repeated work — not "some tasks are repetitive"
+2. the tier it runs at today
+3. the cheaper tier that should replace it
+4. the evidence that proves it repeats — which memories, how many, and what they share
+
+A finding missing any of the four is a guess. If none of the shapes above is evidenced, change nothing on this axis: a run may legitimately conclude that no repetition exists.
+
+## Step 5: Make the Change
 
 **Always read the target file before modifying it.** Understand what's there and why before changing anything.
 
@@ -58,7 +90,7 @@ Good change: Adding "Before starting any code task, search memory for known issu
 
 Bad change: Rewriting an entire skill because one step was missing.
 
-## Step 5: Set Up Verification
+## Step 6: Set Up Verification
 
 State the verification plan in your **text output**. Do not create a memory for
 it.
@@ -72,7 +104,7 @@ If a check needs to be findable later, name it clearly in the run's output
 (`Verify after: <N days> — <specific check>`); the session log and task record
 are the place to look, not memory.
 
-## Step 6: Check Pending Verifications
+## Step 7: Check Pending Verifications
 
 Before finishing, review any improvements whose verification window has elapsed
 and judge whether the expected outcome materialized. Report findings in text.
@@ -80,7 +112,7 @@ and judge whether the expected outcome materialized. Report findings in text.
 There is no `verification-pending` memory to search for. Judge from the evidence
 you gather in Step 1 and state the result.
 
-## Step 7: Record and Output
+## Step 8: Record and Output
 
 The output is **text only**. Do **not** create a `scan-result` memory for the
 cycle.
@@ -92,6 +124,13 @@ the full record.
 
 Write a memory only when the cycle produced a genuinely reusable fact about a
 specific system, file, or failure — small and scoped to that one subject.
+
+### Proof of work is the final message, not a file
+
+- State the evidence and conclusion in this run's final message. The parser seam fix of 2026-11-23 means a final message is no longer discarded, so it is the durable record.
+- If the output is long, put a compact summary block at the very top, so a crash mid-report cannot erase the conclusion.
+- A deliverable meant for a human to read in Lucent goes through `store_user_file`; a durable operational fact goes to memory.
+- Never create a text file in the working tree for evidence — no `.lucent-evidence/`, no `*-report.txt` beside the code, no `/tmp` report file referenced from inside a repo task. Migrations, source, tests, and config the code requires are work products, not evidence, and are unaffected.
 
 ### Outcome A: Change Made
 ```
@@ -122,3 +161,4 @@ Finding: <why no change needed>
 - Don't write improvement instructions that are too vague to act on because a directive like "be better at memory" changes nothing — every instruction must be specific enough to change observable behavior.
 - Don't save a memory about the cycle itself because a record of "what I scanned and what I decided" is a log entry, not knowledge; the task result already holds it, and one per cycle grows the store without ever being read again.
 - Don't write a verification-checkpoint memory because pending-check state resolves once and is never durable knowledge — state it in the run output instead.
+- Don't optimise a prompt for work that should not use a model at all because rewording a session that performs a fixed transformation makes the mistake clearer but no cheaper — the fix is to change the task kind, not the wording. Route deterministic work to a `script` task and bounded judgement to a `decision` step (see Step 4).

@@ -9,6 +9,17 @@ How to pick the right model for a given task. The goal is matching task demands
 to model strengths — not always using the most powerful option, and not
 hardcoding model IDs that may not be enabled in a deployment.
 
+## The Cheapest Model Is No Model
+
+Before choosing a model at all, ask whether the step needs one:
+
+- **No model** — deterministic, repeatable steps are `script` tasks: a program running in an approved sandbox, with no model, no session, and no tokens.
+- **One small model call** — a bounded judgment over supplied text is a `decision` task: a single lightweight decision-model call, with no chat session.
+- **A chat model** — only genuine open-ended work, where the path is not known in advance, needs an `agent` session.
+- **Several models** — `fusion` multiplies cost and is a deliberate escalation for high-stakes answers, never a default.
+
+Model selection only begins once the task kind is `agent` or `fusion`. For the full task-kind contract, see the `daemon-task-authoring` skill rather than restating it here.
+
 ## When to Use
 
 - Creating a task via `create_task` and deciding whether to set the `model` field
@@ -20,6 +31,8 @@ hardcoding model IDs that may not be enabled in a deployment.
 - Optimizing cost by avoiding premium models where the default is sufficient
 
 ## Selection Principle
+
+The first selection decision is the task kind, not the model: model choice only applies once the kind is `agent` or `fusion` (see [The Cheapest Model Is No Model](#the-cheapest-model-is-no-model)).
 
 Default first. Use the configured/enabled default model whenever there is no
 clear reason to specialize. Model catalogs are provider- and user-specific, so
@@ -58,8 +71,8 @@ The controlled provider→engine map is:
 
 **Default engine.** Naming a model with no `backend_id` runs it on that model's
 `default_engine`. The default is `langchain` for Ollama; for other providers it
-is the deployment's configured default engine (`LUCENT_LLM_ENGINE`, currently
-`copilot`) when compatible, otherwise `langchain`, otherwise the first compatible
+is the deployment's configured default engine (`LUCENT_LLM_ENGINE`) when
+compatible, otherwise `langchain`, otherwise the first compatible
 engine. A model's own stored `engine` (when set) is its default engine. The
 `default` flag on an execution target marks the default target.
 
@@ -252,4 +265,5 @@ baseline recommendations. Override when:
 - **Specifying a model without a reason** — Let the default selector handle standard tasks.
 - **Treating a model's engine as a restriction** — The stored `engine` is only the default. Any compatible engine is valid when you pass that target's `backend_id`.
 - **Chasing new models** — A model being newer doesn't make it better for your specific task. Stick with what works until you have evidence otherwise.
+- **Choosing a model for work that needs no model** — Deterministic steps belong in a `script` task and bounded judgments in a single `decision` call; reach for a chat model only when the task kind is `agent` or `fusion`.
 

@@ -149,6 +149,33 @@ Plus `parent_task_index` — the 0-based position of the parent **within this sa
 plan** — when a step is genuinely a sub-task. Parents must appear earlier in the
 list than their children.
 
+### Choosing the kind for each step
+
+Each entry also picks **how** it executes — `task_kind` + `execution_config` sit
+alongside `agent_type` in the same dict. Take the cheapest tier that can actually
+do the job:
+
+| Tier | Kind | Take it when |
+|---|---|---|
+| 1 Code | `script` | The commands are known and deterministic, and an approved `sandbox_template_id` exists; no DB access. |
+| 2 Small decision | `decision` | One bounded judgment (noul/choice/score) over text you supply, and a decision model is enabled; no `output_contract`. |
+| 3 Agent | `agent` (default) | The path is genuinely unknown until a session reads, reasons, and acts with tools. |
+| 4 Fusion | `fusion` | Several models' answers must be arbitrated or synthesized — a deliberate escalation, never a default. |
+
+A missing prerequisite (no approved sandbox template, no decision model enabled)
+is something to state plainly in the plan — never a reason to silently upgrade to
+an agent session. The full hard rules live in the **daemon-task-authoring** skill,
+section "Choosing How Work Runs (cost ladder)"; call `list_task_kinds()` before
+using a non-standard kind.
+
+Only `output_contract` is enforced at dispatch; the tier rules above are
+declarative, so the written rules are the enforcement.
+
+**A plan mixing tiers is normal and expected.** A typical request is a `script`
+gate at order 0, a `decision` check at order 1, and an `agent` only for the one
+step that genuinely needs judgment. Do not flatten a mixed plan into all-agent
+steps.
+
 ## Step 3b: Choose Where the Work Runs
 
 Three execution placements exist and they are mutually exclusive:
@@ -260,7 +287,7 @@ this conversation.
 
 **Good:**
 
-> Add a `requests.decomposition_mode` column (migration after 142) with values
+> Add a `requests.decomposition_mode` column (a new migration) with values
 > `planner`/`author`. Gate both composer predicates in `src/lucent/db/daemon.py`
 > on `decomposition_mode = 'planner'`. Add tests proving an `author` request with
 > no tasks is never decomposed. Done when `pytest tests/test_decomposition_mode.py`
@@ -370,13 +397,18 @@ are about to extend. Switching a request that already has tasks back to
   into accountable deliverables.
 - **Narrating instead of delegating.** Creating a request for work you could have
   finished in the conversation.
-- **Chat-only deliverables.** Asking for research or a report but not requiring a
-  durable artifact (`record_task_output` or a file) — the result then exists only
-  in a transcript nobody will find later.
+- **Chat-only deliverables.** Asking for research or a report and leaving it only
+  in a transcript nobody will find later. The fix is **not** to require a file in
+  the working tree: proof of work belongs in the task's final message
+  (`record_task_output`), and a human-readable deliverable goes through
+  `store_user_file`, not the repo.
 - **Invented agent or model names.** Names not returned by
   `list_agent_definitions` / `list_available_models` are rejected at dispatch.
 - **Skipping discovery.** Naming an agent type, sandbox template, or remote you
   did not look up.
 - **Inventing a remote.** A made-up `remote_target_id` is rejected at authoring
   time; an omitted one silently sends the work local instead of remote.
+- **Every step is an agent session.** A plan of all `agent` steps pays full
+  session cost for work a `script` gate or a `decision` check could do. Mix tiers
+  down to the cheapest that can do each step.
 - **Plans that cannot finish.** A single task asking for a multi-day refactor.

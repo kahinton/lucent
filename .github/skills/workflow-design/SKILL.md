@@ -53,6 +53,75 @@ Create one to five actions. Each action must include:
 
 Use multiple actions only when order or accountability matters. Do not create multiple actions just to look thorough. If you cannot verify an agent type is active, use `code` for implementation/verification work, `documentation` for docs/changelog work, `research` for investigation, `memory` for memory maintenance, `api-testing` for endpoint checks, or `lucent` for coordination — but only when those names appear in the active-agent list.
 
+### Cost ordering across actions
+
+Each action independently picks its own execution tier, cheapest first:
+
+`script` (no model) < `decision` (one small local call) < `agent` (full
+session) < `fusion` (multiple chat models).
+
+Always choose the cheapest tier that can actually do the job. Most workflows
+should put a cheap gate action first, so a run that has nothing to do never
+reaches an agent. A workflow made entirely of agent actions for mechanical
+work is a design defect worth fixing before creation.
+
+### Script Action (gate before spending)
+
+Use a `script` action as order 0 to decide cheaply whether the run has
+anything to do at all — then let later actions be skipped or short-circuit
+instead of paying for them unconditionally. Deterministic work belongs here
+and never in an agent prompt: fetch, parse, compare, count, format, and notify
+are all script steps. "Fetch the file, count the rows, and stop if the count
+is zero" written as an agent prompt is an expensive way to run a script.
+
+A script action is still `action_type: "task"`. It carries:
+
+- `task_kind: "script"` and an `execution_config` whose `source` is either
+  `"inline"` (plus the `script` body) or `"git"` (plus `repo_url`, `path`, and
+  `ref`).
+- `sandbox_template_id` from `list_sandbox_templates()`. Only approved
+  templates are accepted; inline sandbox configuration is rejected.
+
+The sandbox has **no access to Lucent's database**. A gate script must work
+from the trigger payload and its allowed network hosts, never from DB reads.
+This limitation is the reason most naive gates cannot be scripts — if the
+decision needs a row Lucent already stores, the gate is not a script.
+
+The trigger payload arrives on stdin as a JSON envelope
+(`{kind, content_type, byte_size, payload}`), and the raw payload is also
+written to a file whose path is exported as `LUCENT_TRIGGER_PAYLOAD_FILE`,
+unless the action authors an explicit `stdin`.
+
+To actually short-circuit the run, put a `gate` in the action's
+`output_contract`: the runtime reads `gate.path` from the parsed result and,
+when it equals `gate.stop_value`, stops the remaining actions
+(`action: "stop_flow"`, the default).
+
+Illustrative order-0 action:
+
+```json
+{
+  "action_type": "task",
+  "task_kind": "script",
+  "title": "Gate: is there anything to do?",
+  "sequence_order": 0,
+  "sandbox_template_id": "<approved template id>",
+  "execution_config": {
+    "source": "inline",
+    "script": "#!/usr/bin/env python3\nimport json, sys\npayload = json.load(sys.stdin).get(\"payload\") or {}\nprint(json.dumps({\"has_work\": bool(payload.get(\"items\"))}))\n"
+  },
+  "output_contract": {
+    "json_schema": {
+      "type": "object",
+      "required": ["has_work"],
+      "properties": {"has_work": {"type": "boolean"}}
+    },
+    "gate": {"path": "has_work", "stop_value": false, "action": "stop_flow"},
+    "on_failure": "fail"
+  }
+}
+```
+
 ### Decision Steps (`decision-step`)
 
 When an action should be an automated judgment rather than agent work — "did
@@ -128,3 +197,5 @@ After creating a meaningful workflow, create or update a shared technical memory
 | Overusing model overrides | Makes workflows brittle and costly | Prefer daemon defaults unless a model capability is required |
 | Webhook without a secret | External trigger is unauthenticated | Require a strong shared secret |
 | Duplicate workflows | Causes repeated work and noisy requests | Check existing workflows before creating similar automation |
+| Every action is an agent step | Pays for a full session on deterministic work and has no cheap gate | Make mechanical fetch/parse/compare/count/format work a `script` action, and put it first |
+| Script gate that needs database state | The sandbox has no database access, so the gate cannot evaluate and the run fails closed | Decide gates from the trigger payload or a reachable host; use a `decision` step, not a script, when stored state is required |

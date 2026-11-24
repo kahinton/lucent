@@ -139,8 +139,21 @@ The description is the sub-agent's **entire understanding of what to do** (combi
 - [ ] States the objective clearly (what to produce, not just what area)
 - [ ] Names specific files or directories when relevant
 - [ ] Defines "done" (what does the output look like?)
+- [ ] Says where proof of work goes — in the task's final message, never a text file in the tree (see [Where Proof of Work Goes](#where-proof-of-work-goes))
 - [ ] Includes constraints (don't modify X, only look at Y)
 - [ ] Self-contained — no references to "the thing we discussed"
+
+### Where Proof of Work Goes
+
+Proof of work belongs in the task's **final message**, never in a text file in the
+working tree.
+
+- The parser seam fix of 2026-11-23 means a task's final message is no longer discarded — it is the durable record. State the evidence and the conclusion there, plainly.
+- If the output is long, put a compact summary block at the **very top**, so a crash mid-report cannot erase the conclusion.
+- A deliverable meant for a human to read in Lucent goes through `store_user_file`, which is not the repo.
+- A durable operational fact goes to memory.
+- Never ask an agent to create a text file for evidence: no `.lucent-evidence/`, no `*-report.txt` beside the code, no `/tmp` report file referenced from inside a repo task.
+- This is distinct from legitimate work products: migrations, source, tests, and config the code requires are **not** evidence files and are unaffected.
 
 ## Task Kinds
 
@@ -157,6 +170,39 @@ flags. Pass `task_kind` and `execution_config` to `create_task`; `decision_confi
 and `fusion_config` remain accepted aliases for the `decision` and `fusion` kinds.
 `agent` is the default kind. Do not send fields from one kind in another kind's
 payload.
+
+### Choosing How Work Runs (cost ladder)
+
+Lucent runs work at four increasingly expensive tiers. Always take the cheapest tier that can actually do the job.
+
+| Tier | task_kind | What runs | Cost shape | Use when |
+|---|---|---|---|---|
+| 1. Code | `script` | A program inside an approved sandbox template. No model, no session, no tokens. Requires `sandbox_template_id`. | ~0 tokens | The steps are known and deterministic: fetch, parse, transform, compare, format, count, gate, notify. Same commands every time. |
+| 2. Small decision | `decision` (`agent_type: decision-step` + `decision_config`) | A single System One call to a decision model. No chat session, tools, sandbox, or backend. Questions are noul / choice / score. | One small local call | A bounded judgment over provided text: does this meet the bar, which bucket does this belong in, score against a rubric. |
+| 3. Agent | `agent` (default) | A full session: chat model plus tools, potentially many turns. | Most expensive per task | The path is not known in advance; the agent must read, reason, choose what to do next, and act with tools. |
+| 4. Fusion | `fusion` | Several candidate chat models plus a decision-model arbiter, optional synthesis and refine. | Highest | Deliberate quality escalation where one model's answer is not trustworthy enough. Never a default. |
+
+The ladder is the point of the platform: cheap automation for repeated work, a small model for cheap analysis, and a full model only where real intelligence is required.
+
+**Hard rules — the ladder is dishonest without them:**
+
+- `script` requires a non-empty, approved `sandbox_template_id` from `list_sandbox_templates()`. Inline `sandbox_config` is rejected, and `remote_target_id` cannot be combined with a script's sandbox. It cannot carry an agent_type, a chat model, a backend, or an engine.
+- `script` runs inside a sandbox with NO access to Lucent's database. It can reach only what its template's network policy allows, plus whatever the trigger payload provides on stdin (also written to `LUCENT_TRIGGER_PAYLOAD_FILE`). Never plan a script that needs to read DB state.
+- `decision` requires an available decision model (`list_available_models(category='decision')`); omitting `model` lets the daemon select one at dispatch. It cannot carry `output_contract` — the questions are the schema. Question names must be unique; 1–64 questions per step.
+- `fusion` multiplies chat-model cost. It is an escalation, not a default, and it is not a substitute for a task whose steps are already known.
+- If the cheapest viable tier is unavailable because a prerequisite is missing (no approved sandbox template, no decision model enabled), SAY SO in the plan. Never silently upgrade to a full agent session and present it as the only option.
+- Choosing `agent` is a positive decision that the path is genuinely unknown in advance, not a fallback for convenience.
+
+**Only `output_contract` is enforced at dispatch.** The rest of the ladder — which tier you choose, whether its prerequisite exists, and whether an escalation was warranted — is declarative; the runtime cannot tell that an agent session was unnecessary. The written rules are the enforcement, so state the tier and its prerequisite honestly rather than relying on a downstream check.
+
+### Which kind for this task?
+
+1. Are the steps the same every time and expressible as commands? → `script`, provided an approved sandbox template exists.
+2. Is it a single bounded judgment over text you can supply? → `decision`.
+3. Is the path unknown until someone investigates and acts with tools? → `agent`.
+4. Does one model's answer need to be arbitrated against others? → `fusion`, as a deliberate escalation only.
+
+For decision-step config detail — question types, `state`, and `threshold_policy` — see [Decision Steps](#decision-steps) below rather than repeating it here.
 
 ## Agent Type Selection
 
@@ -203,7 +249,7 @@ create_task(
   request_id="<request-id>",
   title="Decide whether the release is ready",
   agent_type="decision-step",
-  model="nimble:latest",
+  model="<decision id>",
   decision_config={
     "questions": [
       {"name": "ready", "type": "noul",
@@ -231,7 +277,7 @@ selection list.
 | `medium` | Normal development work (default) |
 | `low` | Cleanup, exploration, nice-to-have |
 
-The daemon dispatches up to 2 tasks per cycle, highest priority first.
+The daemon dispatches a bounded number of tasks per cycle, highest priority first.
 
 ## Task Size
 
@@ -278,3 +324,8 @@ After completion, the daemon validates task results:
 - **Approval-dependent chains:** Task B needs Task A approved, but approval is async → B stalls
 - **Overly ambitious scope:** "Refactor the entire auth system" → timeout, partial results, validation failure
 - **Vague instructions:** "Make it better" → agent has no way to determine success
+- **Agent session to run three fixed commands:** A deterministic sequence that always runs the same way belongs in a `script` task on an approved sandbox template, not a full session.
+- **Decision step given tools or a chat model:** A `decision` kind is one System One call with no session, sandbox, or backend. If the step must read files or act, it is an agent task.
+- **Fusion for a routine task:** Fusion multiplies chat-model cost. Reserve it for genuine quality escalation, never as a default.
+- **Script task that expects database access:** Scripts run in a sandbox with no access to Lucent's database. Anything that must read DB state is not a script.
+- **Silently upgrading tiers because a prerequisite was missing:** If no approved sandbox template or decision model exists, say so in the plan instead of presenting a full agent session as the only option.
