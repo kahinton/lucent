@@ -5741,7 +5741,14 @@ class LucentDaemon(
                 continue
 
             schedule_title = _request_title.replace("[Scheduled] ", "")
-            if schedule_title in {"Learning Extraction", "Experience Compression"}:
+            # Same invariant as the Cognitive Planning branch above: only the
+            # original scheduled task fans out. The auto-created post-completion
+            # review task lives on the same request, so without this guard it
+            # would run the fan-out instead of performing its review.
+            if (
+                schedule_title in {"Learning Extraction", "Experience Compression"}
+                and not self._is_request_review_task(task)
+            ):
                 try:
                     fanout_result = await self._run_memory_maintenance_fanout(
                         task_id=task_id,
