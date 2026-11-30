@@ -27,6 +27,7 @@ from . import (
     schedules,
     secrets,
     settings,
+    setup_wizard,
     token_limits,
     usage,
     user_interactions,
@@ -40,6 +41,9 @@ router = APIRouter()
 
 # Mount all sub-routers (order matters for route matching)
 router.include_router(auth.router)
+# Guided provider onboarding: /setup/wizard/*. Mounted with auth because it is
+# an owner/admin flow that follows account creation.
+router.include_router(setup_wizard.router)
 # Identity provisioning: /signup, /invite/{token}, /sso/*. Public (no session),
 # so it is mounted alongside auth rather than under /settings.
 router.include_router(identity_routes.router)

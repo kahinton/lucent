@@ -117,6 +117,16 @@ python3 lucent_remote_agent.py
 Use `--once` to claim at most one task and exit (useful for cron or smoke
 tests). Use `--executor noop` to verify connectivity without running anything.
 
+On a host that already has this repository checked out, use the wrapper
+instead of exporting everything by hand. It reads the credentials from
+`~/.lucent-remote.env` (mode `600`, never committed), refuses to start a second
+agent on the same host, and can detach:
+
+```bash
+scripts/start_remote_agent.sh            # foreground
+scripts/start_remote_agent.sh --detach   # background, logs to /tmp/lucent-remote-agent.log
+```
+
 ### Executors
 
 | Executor | Behaviour |
@@ -333,6 +343,47 @@ If a remote dies mid-task, its `daemon_instances` row goes stale and the Stale
 Task Reaper releases the claim within the normal stale window (default 30
 minutes of inactivity). The task returns to `pending` **with its pin intact**,
 so it is reclaimed when that remote reconnects, or you can requeue it manually.
+
+#### Expired token
+
+Agent tokens are minted with a 30-day lifetime (`REMOTE_KEY_TTL_DAYS`). When one
+lapses, the agent exits with code `3` on its first request and logs:
+
+```
+authentication failed: Controller rejected the agent token (HTTP 401): Invalid or expired API key
+```
+
+Nothing else breaks: the remote row stays `active` and every task pinned to it
+stays pinned, so the queue simply stops draining. The remote **does not** need
+to be re-registered — rotating the token keeps the same remote id, which means
+existing `remote_target_id` pins keep resolving.
+
+The agent cannot recover on its own: an auth failure is terminal for the whole
+process, and it has no way to obtain a new token. Recovery is rotate + restart:
+
+1. **Rotate** — Sandboxes → Remotes → **Rotate token**, or:
+
+   ```bash
+   curl -X POST https://lucent.example.com/api/remotes/$REMOTE_ID/rotate-token \
+     -H "Authorization: Bearer $OWNER_API_KEY" -H 'Content-Type: application/json' -d '{}'
+   ```
+
+   Rotation revokes the previous key in the same transaction and returns the
+   new plaintext token **once**.
+
+2. **Update the host's credential file** (never the repo):
+
+   ```bash
+   # ~/.lucent-remote.env, chmod 600
+   LUCENT_REMOTE_TOKEN=lr_...
+   ```
+
+3. **Restart the agent** — `scripts/start_remote_agent.sh --detach`.
+
+Heartbeats resume updating the remote's existing `daemon_instances` row and it
+claims its pinned tasks within one poll interval. To avoid the next expiry,
+rotate on a cadence shorter than 30 days, or pass an explicit `expires_at` when
+rotating.
 
 #### Leases cover work, not liveness
 

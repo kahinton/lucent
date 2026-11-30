@@ -1,0 +1,374 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="dark">
+    <meta name="csrf-token" content="{{ csrf_token }}">
+    <title>Provider Setup - Lucent</title>
+    <link rel="icon" type="image/svg+xml" sizes="any" href="/static/lucent_logo_v2.svg">
+    <script src="/static/vendor/tailwindcss-3.4.17.js"></script>
+    <script nonce="{{ request.state.csp_nonce }}">
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        primary: {
+                            50: '#eef2ff', 100: '#e0e7ff', 200: '#c7d2fe', 300: '#a5b4fc',
+                            400: '#818cf8', 500: '#6366f1', 600: '#4f46e5', 700: '#4338ca',
+                            800: '#3730a3', 900: '#312e81', 950: '#1e1b4b',
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+    <style>
+        :root { color-scheme: dark; }
+        @media all {
+            input[type="text"], input[type="password"], input[type="url"], input[type="search"] {
+                background-color: #1a2233 !important; color: #e2e8f0 !important; border-color: #334155 !important;
+            }
+            input::placeholder { color: #4b5e78 !important; }
+            input:focus { border-color: #6366f1 !important; box-shadow: 0 0 0 2px rgba(99, 102, 241, 0.2) !important; }
+        }
+        .wizard-step-dot { transition: background-color 120ms ease, color 120ms ease; }
+        .wizard-panel[hidden] { display: none !important; }
+        .model-row[hidden] { display: none !important; }
+    </style>
+</head>
+<body class="min-h-screen bg-gray-50 dark:bg-gray-950 flex items-start justify-center">
+    <div class="w-full max-w-2xl px-4 py-8">
+        <div class="flex flex-col items-center mb-6">
+            <img src="/static/lucent_logo_v2.svg" alt="Lucent" class="h-14 mb-3">
+            <h1 class="text-2xl font-bold text-gray-900 dark:text-gray-100">Set up a model provider</h1>
+            <p class="text-sm text-gray-500 dark:text-gray-400 mt-1 text-center">
+                Choose where your models run. Nothing is written until you confirm the last step.
+            </p>
+        </div>
+
+        {# ── Progress ─────────────────────────────────────────────────────── #}
+        <ol id="wizard-stepper" class="mb-5 flex items-center gap-1 text-xs" aria-label="Setup progress">
+            {% set steps = [
+                ('provider', 'Provider'),
+                ('credentials', 'Credentials'),
+                ('discover', 'Find models'),
+                ('model', 'Choose model'),
+                ('finish', 'Activate'),
+            ] %}
+            {% for key, label in steps %}
+            {% set idx = loop.index0 %}
+            <li data-step-item="{{ key }}" {% if key == 'credentials' and state.auth_kind != 'api_key' %}hidden{% endif %}
+                class="flex-1">
+                <div class="flex items-center gap-2">
+                    <span data-step-dot
+                          class="wizard-step-dot flex h-6 w-6 shrink-0 items-center justify-center rounded-full border text-[11px] font-semibold
+                          {% if key == state.step %}border-primary-500 bg-primary-50 text-primary-700
+                          {% else %}border-gray-300 bg-white text-gray-400 dark:border-gray-700 dark:bg-gray-900 dark:text-gray-500{% endif %}">
+                        {{ idx + 1 }}
+                    </span>
+                    <span data-step-label class="truncate text-gray-500 dark:text-gray-400
+                        {% if key == state.step %}font-medium text-gray-900 dark:text-gray-100{% endif %}">
+                        {{ label }}
+                    </span>
+                </div>
+            </li>
+            {% endfor %}
+        </ol>
+
+        <div class="bg-white dark:bg-gray-900 rounded-xl shadow-sm border border-gray-200 dark:border-gray-800 p-8">
+
+            {# ── Step 1: provider ─────────────────────────────────────────── #}
+            <section class="wizard-panel" data-panel="provider" {% if state.step != 'provider' %}hidden{% endif %}>
+                <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">Choose a provider</h2>
+                <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                    Pick the service that will run your models. Ollama's availability is checked live; if it is
+                    not running, the page says what to do. It is never assumed.
+                </p>
+
+                <div data-provider-error class="hidden mt-3 p-3 bg-red-50 border border-red-200 text-red-700 rounded-lg text-sm" role="alert"></div>
+
+                <div class="mt-4 max-h-[26rem] overflow-y-auto rounded-lg border border-gray-200 dark:border-gray-700 divide-y divide-gray-200 dark:divide-gray-700">
+                    {% for provider in state.providers %}
+                    <div class="provider-row p-3" data-provider-row="{{ provider.id }}">
+                        <div class="flex items-start gap-3">
+                            <button type="button"
+                                    data-provider="{{ provider.id }}"
+                                    data-auth-kind="{{ provider.auth_kind }}"
+                                    data-label="{{ provider.label }}"
+                                    {% if provider.id == 'custom' %}data-needs-base-url="1"{% endif %}
+                                    class="min-w-0 flex-1 text-left">
+                                <span class="flex flex-wrap items-center gap-2">
+                                    <span class="text-sm font-medium text-gray-900 dark:text-gray-100">{{ provider.label }}</span>
+                                    {% if provider.availability.available %}
+                                    <span class="rounded-full bg-green-100 dark:bg-green-900/30 px-2 py-0.5 text-[11px] text-green-700 dark:text-green-400">Available</span>
+                                    {% endif %}
+                                    {% if provider.auth_kind == 'api_key' %}
+                                    <span class="rounded-full bg-gray-100 dark:bg-gray-800 px-2 py-0.5 text-[11px] text-gray-600 dark:text-gray-300">API key</span>
+                                    {% elif provider.auth_kind == 'oauth' %}
+                                    <span class="rounded-full bg-gray-100 dark:bg-gray-800 px-2 py-0.5 text-[11px] text-gray-600 dark:text-gray-300">Sign-in</span>
+                                    {% else %}
+                                    <span class="rounded-full bg-gray-100 dark:bg-gray-800 px-2 py-0.5 text-[11px] text-gray-600 dark:text-gray-300">No key</span>
+                                    {% endif %}
+                                    {% if provider.credential_configured and provider.auth_kind == 'api_key' %}
+                                    <span class="rounded-full bg-primary-50 dark:bg-primary-900/30 px-2 py-0.5 text-[11px] text-primary-700 dark:text-primary-300">Key configured</span>
+                                    {% endif %}
+                                </span>
+
+                                {# Availability, stated plainly. Ollama is probed live, never assumed. #}
+                                {% if provider.id == 'ollama' %}
+                                    {% if provider.availability.available %}
+                                    <span class="mt-1 block text-xs text-green-700 dark:text-green-400">
+                                        Available{% if provider.availability.version %} &mdash; Ollama v{{ provider.availability.version }}{% endif %}
+                                    </span>
+                                    {% else %}
+                                    <span class="mt-1 block text-xs text-amber-700 dark:text-amber-400">
+                                        Not detected{% if provider.availability.status == 'not_running' %} at {{ state.base_url or 'the configured endpoint' }}{% endif %}
+                                    </span>
+                                    <span class="mt-0.5 block text-[11px] text-gray-500 dark:text-gray-400">
+                                        {% if provider.availability.status == 'not_running' %}
+                                        Start Ollama, then refresh this page &mdash; or choose a hosted provider.
+                                        {% else %}
+                                        Install Ollama and start it, then refresh &mdash; or choose a hosted provider.
+                                        {% endif %}
+                                        {% if provider.availability.detail %}<span class="block mt-0.5">{{ provider.availability.detail }}</span>{% endif %}
+                                    </span>
+                                    {% endif %}
+                                {% elif provider.auth_kind == 'oauth' %}
+                                    <span class="mt-1 block text-xs {% if provider.availability.available %}text-green-700 dark:text-green-400{% else %}text-amber-700 dark:text-amber-400{% endif %}">
+                                        {{ 'Available' if provider.availability.available else 'Not available' }}
+                                        {% if provider.availability.detail %}&mdash; {{ provider.availability.detail }}{% endif %}
+                                    </span>
+                                {% else %}
+                                    <span class="mt-1 block text-xs text-gray-500 dark:text-gray-400">
+                                        {% if provider.availability.available %}
+                                        Ready{% if provider.availability.detail %} &mdash; {{ provider.availability.detail }}{% endif %}
+                                        {% elif provider.availability.status == 'not_configured' %}
+                                        Needs an API key in the next step.
+                                        {% else %}
+                                        {{ provider.availability.detail or 'Availability will be checked when you continue.' }}
+                                        {% endif %}
+                                    </span>
+                                {% endif %}
+                                <span class="mt-0.5 block text-[11px] text-gray-400 dark:text-gray-500">
+                                    Runs on {{ provider.engines | join(', ') if provider.engines else 'no installed engine' }}
+                                </span>
+                            </button>
+                        </div>
+                        {% if provider.id == 'custom' %}
+                        <div class="mt-2 pl-0">
+                            <label class="block text-xs text-gray-500 dark:text-gray-400 mb-1" for="provider-base-url-{{ provider.id }}">
+                                Endpoint base URL
+                            </label>
+                            <input type="url" id="provider-base-url-{{ provider.id }}" data-base-url="{{ provider.id }}"
+                                   placeholder="https://host.example/v1"
+                                   value="{{ state.base_url or '' }}"
+                                   class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent">
+                        </div>
+                        {% endif %}
+                    </div>
+                    {% endfor %}
+                </div>
+            </section>
+
+            {# ── Step 2: credentials (only when the provider needs a key) ─── #}
+            <section class="wizard-panel" data-panel="credentials" {% if state.step != 'credentials' %}hidden{% endif %}>
+                <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">
+                    Enter your <span data-provider-name>{{ state.provider or 'provider' }}</span> API key
+                </h2>
+                <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                    We verify the key with a read-only model-list call. It is stored encrypted and never shown again.
+                </p>
+
+                <div data-credentials-error class="hidden mt-3 p-3 bg-red-50 border border-red-200 text-red-700 rounded-lg text-sm" role="alert"></div>
+
+                <form data-credentials-form class="mt-5 space-y-4">
+                    <div>
+                        <label for="api_key" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">API key</label>
+                        <input type="password" id="api_key" name="api_key" autocomplete="off" spellcheck="false"
+                               placeholder="Paste the key"
+                               class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent">
+                        <p class="mt-1 text-[11px] text-gray-400 dark:text-gray-500">
+                            The key is not echoed back. A rejected key stays in this field so you can correct it.
+                        </p>
+                    </div>
+                    <div data-cred-base-url-wrap class="{% if state.base_url %}block{% else %}hidden{% endif %}">
+                        <label for="cred-base-url" class="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">Endpoint base URL</label>
+                        <input type="url" id="cred-base-url" name="base_url" value="{{ state.base_url or '' }}"
+                               class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent">
+                    </div>
+                    <div class="flex items-center gap-3">
+                        <button type="submit" class="px-4 py-2 bg-primary-600 text-white font-medium text-sm rounded-lg hover:bg-primary-700 transition-colors">
+                            Verify and continue
+                        </button>
+                        <button type="button" data-back class="px-3 py-2 text-sm text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-gray-100">
+                            Back
+                        </button>
+                    </div>
+                </form>
+            </section>
+
+            {# ── Step 3: discovery, with a manual fallback ────────────────── #}
+            <section class="wizard-panel" data-panel="discover" {% if state.step != 'discover' %}hidden{% endif %}>
+                <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">Find available models</h2>
+                <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                    We ask <span data-provider-name>{{ state.provider or 'the provider' }}</span> which models it offers.
+                    This reads its model list; it does not run a completion.
+                </p>
+
+                <div data-discover-status class="mt-4 text-sm text-gray-500 dark:text-gray-400"></div>
+
+                <div data-discover-error class="{% if state.discovery_error %}mt-3 p-3 bg-amber-50 border border-amber-200 text-amber-800 rounded-lg text-sm{% else %}hidden{% endif %}" role="alert">
+                    {% if state.discovery_error %}{{ state.discovery_error.message }}{% endif %}
+                </div>
+
+                <form data-discover-form class="mt-4 flex items-center gap-3">
+                    <button type="submit" class="px-4 py-2 bg-primary-600 text-white font-medium text-sm rounded-lg hover:bg-primary-700 transition-colors">
+                        Find models
+                    </button>
+                    <button type="button" data-back class="px-3 py-2 text-sm text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-gray-100">
+                        Back
+                    </button>
+                </form>
+
+                <div data-manual-wrap class="{% if state.manual_entry_allowed %}mt-5 border-t border-gray-200 dark:border-gray-700 pt-4{% else %}hidden{% endif %}">
+                    <h3 class="text-sm font-medium text-gray-900 dark:text-gray-100">Enter a model id manually</h3>
+                    <p class="mt-1 text-xs text-gray-500 dark:text-gray-400">
+                        Discovery could not list models for this provider. If you know the id it serves, enter it here.
+                    </p>
+                    <form data-manual-form class="mt-2 flex flex-col sm:flex-row gap-2">
+                        <input type="text" name="model_id" data-manual-input
+                               placeholder="e.g. llama3.1:8b or gpt-4o-mini"
+                               class="flex-1 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent">
+                        <button type="submit" class="px-4 py-2 bg-gray-700 text-white font-medium text-sm rounded-lg hover:bg-gray-600 transition-colors">
+                            Use this id
+                        </button>
+                    </form>
+                    <div data-manual-error class="hidden mt-2 text-sm text-red-600 dark:text-red-400" role="alert"></div>
+                </div>
+            </section>
+
+            {# ── Step 4: model picker ─────────────────────────────────────── #}
+            <section class="wizard-panel" data-panel="model" {% if state.step != 'model' %}hidden{% endif %}>
+                <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">Choose a default model</h2>
+                <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                    <span data-model-count>{{ state.discovered_models | length }}</span> model{{ '' if (state.discovered_models | length) == 1 else 's' }} discovered. Pick the one new work should use by default.
+                </p>
+
+                <div data-model-error class="hidden mt-3 p-3 bg-red-50 border border-red-200 text-red-700 rounded-lg text-sm" role="alert"></div>
+
+                <div class="mt-4">
+                    <label for="model-search" class="sr-only">Filter models</label>
+                    <input type="search" id="model-search" data-model-search
+                           placeholder="Filter models by name or id"
+                           class="w-full px-3 py-2 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-primary-500 focus:border-transparent">
+                </div>
+
+                {% set recommended_id = state.discovered_models[0].id if state.discovered_models else None %}
+                <form data-model-form class="mt-3">
+                    <div data-model-list class="max-h-72 overflow-y-auto rounded-lg border border-gray-200 dark:border-gray-700 divide-y divide-gray-200 dark:divide-gray-700">
+                        {% for model in state.discovered_models %}
+                        <label class="model-row flex items-start gap-3 p-3 cursor-pointer hover:bg-gray-50 dark:hover:bg-gray-800 transition-colors"
+                               data-model-row data-model-id="{{ model.id }}" data-model-label="{{ model.label }}">
+                            <input type="radio" name="model_id" value="{{ model.id }}"
+                                   {% if state.selected_model and state.selected_model.id == model.id %}checked{% endif %}
+                                   class="mt-0.5 h-4 w-4 border-gray-300 text-primary-600 focus:ring-primary-500">
+                            <span class="min-w-0 flex-1">
+                                <span class="flex flex-wrap items-center gap-2">
+                                    <span class="text-sm font-medium text-gray-900 dark:text-gray-100">{{ model.label }}</span>
+                                    {% if model.id == recommended_id %}
+                                    <span class="rounded-full bg-primary-50 dark:bg-primary-900/30 px-2 py-0.5 text-[11px] text-primary-700 dark:text-primary-300">Recommended</span>
+                                    {% endif %}
+                                </span>
+                                <span class="mt-0.5 block truncate text-xs text-gray-500 dark:text-gray-400">{{ model.id }}</span>
+                                {% if model.context_window %}
+                                <span class="mt-0.5 block text-[11px] text-gray-400 dark:text-gray-500">{{ model.context_window }} token context</span>
+                                {% endif %}
+                            </span>
+                        </label>
+                        {% endfor %}
+                    </div>
+                    <p data-model-empty class="hidden mt-3 text-sm text-gray-500 dark:text-gray-400">No models match that filter.</p>
+
+                    <div class="mt-4 flex items-center gap-3">
+                        <button type="submit" class="px-4 py-2 bg-primary-600 text-white font-medium text-sm rounded-lg hover:bg-primary-700 transition-colors">
+                            Use this model
+                        </button>
+                        <button type="button" data-back class="px-3 py-2 text-sm text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-gray-100">
+                            Back
+                        </button>
+                    </div>
+                </form>
+            </section>
+
+            {# ── Step 5: review and activate ──────────────────────────────── #}
+            <section class="wizard-panel" data-panel="finish" {% if state.step != 'finish' %}hidden{% endif %}>
+                <h2 class="text-lg font-semibold text-gray-900 dark:text-gray-100">Review and activate</h2>
+                <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                    Activating writes one provider for your organization, enables the model, and sets it as the default.
+                </p>
+
+                <div data-finish-error class="hidden mt-3 p-3 bg-red-50 border border-red-200 text-red-700 rounded-lg text-sm" role="alert"></div>
+
+                <dl class="mt-4 divide-y divide-gray-200 dark:divide-gray-700 rounded-lg border border-gray-200 dark:border-gray-700 text-sm">
+                    <div class="flex items-center justify-between gap-4 p-3">
+                        <dt class="text-gray-500 dark:text-gray-400">Provider</dt>
+                        <dd class="font-medium text-gray-900 dark:text-gray-100" data-finish-provider>{{ state.provider or '—' }}</dd>
+                    </div>
+                    <div class="flex items-center justify-between gap-4 p-3">
+                        <dt class="text-gray-500 dark:text-gray-400">Engine</dt>
+                        <dd class="font-medium text-gray-900 dark:text-gray-100">{{ state.engine or '—' }}</dd>
+                    </div>
+                    <div class="flex items-center justify-between gap-4 p-3">
+                        <dt class="text-gray-500 dark:text-gray-400">Model</dt>
+                        <dd class="min-w-0 text-right">
+                            <span class="block font-medium text-gray-900 dark:text-gray-100" data-finish-model-label>{{ state.selected_model.label if state.selected_model else '—' }}</span>
+                            <span class="block truncate text-xs text-gray-500 dark:text-gray-400" data-finish-model-id>{{ state.selected_model.id if state.selected_model else '—' }}</span>
+                        </dd>
+                    </div>
+                    {% if state.base_url %}
+                    <div class="flex items-center justify-between gap-4 p-3">
+                        <dt class="text-gray-500 dark:text-gray-400">Endpoint</dt>
+                        <dd class="truncate font-medium text-gray-900 dark:text-gray-100">{{ state.base_url }}</dd>
+                    </div>
+                    {% endif %}
+                </dl>
+
+                <div class="mt-5 flex items-center gap-3">
+                    <button type="button" data-finish-button class="px-4 py-2 bg-primary-600 text-white font-medium text-sm rounded-lg hover:bg-primary-700 transition-colors">
+                        Activate provider
+                    </button>
+                    <button type="button" data-back class="px-3 py-2 text-sm text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-gray-100">
+                        Back
+                    </button>
+                </div>
+            </section>
+
+            {# ── Done ─────────────────────────────────────────────────────── #}
+            <section class="wizard-panel" data-panel="done" {% if state.step != 'done' %}hidden{% endif %}>
+                <div class="p-4 bg-green-50 dark:bg-green-900/20 border border-green-200 dark:border-green-800 rounded-lg">
+                    <p class="text-sm font-medium text-green-800 dark:text-green-400">Provider configured</p>
+                    <p class="mt-1 text-sm text-green-700 dark:text-green-500" data-done-line>
+                        {{ state.result.provider if state.result else 'Your provider' }} is ready, and
+                        <span class="font-medium">{{ state.result.model_id if state.result else 'the model' }}</span>
+                        is the organization default.
+                    </p>
+                </div>
+                <div class="mt-5 flex items-center gap-3">
+                    <a href="/" class="px-4 py-2 bg-primary-600 text-white font-medium text-sm rounded-lg hover:bg-primary-700 transition-colors">Go to dashboard</a>
+                    <a href="/settings/models" class="px-3 py-2 text-sm text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-gray-100">View models</a>
+                </div>
+            </section>
+
+        </div>
+
+        <p class="mt-4 text-center text-[11px] text-gray-400 dark:text-gray-500">
+            Change your mind at any time before the last step &mdash; nothing is written until you activate.
+        </p>
+    </div>
+
+    <script type="application/json" id="wizard-state">{{ state | tojson }}</script>
+    <script src="/static/setup-wizard.js?v={{ static_version('setup-wizard.js') }}"></script>
+</body>
+</html>

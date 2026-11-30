@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Added
 
+- **`docs/remotes.md` documents recovering an expired remote token.**
+  A lapsed 30-day agent token used to read as a dead end. Nothing was actually
+  broken — the remote stayed `active` with its tasks pinned — but the operator
+  had no stated path forward, because the agent exits `3` on the first 401 and
+  cannot mint its own replacement. The new *Expired token* subsection spells out
+  rotate-and-restart, and that rotation preserves the remote id so existing
+  `remote_target_id` pins keep resolving.
 - **Activity now shows the work chain that created a background request.**
   `requests.source` only says "a person or the machine", so every
   daemon-originated request rendered as a bare "Lucent" — no way to tell a
