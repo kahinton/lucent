@@ -145,7 +145,6 @@ class ScheduleCreate(BaseModel):
     cron_expression: str | None = None
     interval_seconds: int | None = Field(default=None, ge=60)  # min 1 minute
     next_run_at: datetime | None = None
-    priority: str = Field(default="medium", pattern=r"^(low|medium|high|urgent)$")
     timezone: str = "UTC"
     max_runs: int | None = Field(default=None, ge=1)
     expires_at: datetime | None = None
@@ -181,7 +180,6 @@ class ScheduleUpdate(BaseModel):
     cron_expression: str | None = None
     interval_seconds: int | None = Field(default=None, ge=60)
     next_run_at: datetime | None = None
-    priority: str | None = Field(default=None, pattern=r"^(low|medium|high|urgent)$")
     max_runs: int | None = None
     expires_at: datetime | None = None
     trigger_type: str | None = Field(
@@ -206,7 +204,6 @@ class WorkflowAction(BaseModel):
     prompt: str | None = None
     agent_type: str | None = None
     agent_definition_id: str | None = None
-    priority: str | None = Field(default=None, pattern=r"^(low|medium|high|urgent)$")
     sequence_order: int | None = Field(default=None, ge=0)
     model: str | None = Field(default=None, max_length=64)
     reasoning_effort: str | None = Field(default=None, max_length=64)
@@ -247,7 +244,6 @@ class WorkflowCreate(BaseModel):
     interval_seconds: int | None = Field(default=None, ge=60)
     next_run_at: datetime | None = None
     timezone: str = "UTC"
-    priority: str = Field(default="medium", pattern=r"^(low|medium|high|urgent)$")
     max_runs: int | None = Field(default=None, ge=1)
     expires_at: datetime | None = None
     request_template: dict | None = None
@@ -602,7 +598,6 @@ async def _create_workflow_interaction(
         body=body,
         source="workflow",
         interaction_type=interaction_type,
-        priority=action.get("priority") or sched.get("priority") or "medium",
         requires_response=requires_response,
         response_prompt=action.get("response_prompt"),
         metadata=metadata,
@@ -769,7 +764,6 @@ async def _trigger_schedule_execution(
                 org_id=org_id,
                 description=request_description,
                 source=REQUEST_SOURCE_SCHEDULE,
-                priority=sched.get("priority", "medium"),
                 created_by=owner_user_id,
                 dependency_policy=dependency_policy,
                 trigger_payload=trigger_payload,
@@ -982,7 +976,6 @@ async def _trigger_schedule_execution(
                     description=task_description,
                     agent_type=agent_type,
                     agent_definition_id=action.get("agent_definition_id"),
-                    priority=action.get("priority") or sched.get("priority", "medium"),
                     sequence_order=int(
                         idx if action.get("sequence_order") is None else action["sequence_order"]
                     ),
@@ -1266,7 +1259,6 @@ async def create_schedule(
         cron_expression=body.cron_expression,
         interval_seconds=body.interval_seconds,
         next_run_at=body.next_run_at,
-        priority=body.priority,
         timezone_str=body.timezone,
         max_runs=body.max_runs,
         expires_at=body.expires_at,
@@ -1608,7 +1600,6 @@ async def create_workflow(
         cron_expression=body.cron_expression,
         interval_seconds=body.interval_seconds,
         next_run_at=body.next_run_at,
-        priority=body.priority,
         timezone_str=body.timezone,
         max_runs=body.max_runs,
         expires_at=body.expires_at,

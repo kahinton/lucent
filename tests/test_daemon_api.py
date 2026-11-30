@@ -110,7 +110,6 @@ class TestDaemonTaskCreate:
             json={
                 "description": f"{api_prefix}Review auth module",
                 "agent_type": "code",
-                "priority": "high",
                 "context": "Focus on token refresh logic",
                 "tags": ["auth"],
             },
@@ -119,13 +118,12 @@ class TestDaemonTaskCreate:
         data = resp.json()
         assert data["description"] == f"{api_prefix}Review auth module"
         assert data["agent_type"] == "code"
-        assert data["priority"] == "high"
         assert data["status"] == "pending"
         assert "auth" in data["tags"]
         assert data["id"] is not None
 
     async def test_create_task_defaults(self, client, api_prefix):
-        """Defaults to agent_type=code, priority=medium."""
+        """Defaults to agent_type=code."""
         resp = await client.post(
             "/api/daemon/tasks",
             json={
@@ -135,7 +133,6 @@ class TestDaemonTaskCreate:
         assert resp.status_code == 201
         data = resp.json()
         assert data["agent_type"] == "code"
-        assert data["priority"] == "medium"
 
     async def test_create_task_invalid_agent_type(self, client, api_prefix):
         resp = await client.post(
@@ -147,17 +144,6 @@ class TestDaemonTaskCreate:
         )
         assert resp.status_code == 400
         assert "agent_type" in resp.json()["detail"].lower()
-
-    async def test_create_task_invalid_priority(self, client, api_prefix):
-        resp = await client.post(
-            "/api/daemon/tasks",
-            json={
-                "description": f"{api_prefix}Bad priority",
-                "priority": "urgent",
-            },
-        )
-        assert resp.status_code == 400
-        assert "priority" in resp.json()["detail"].lower()
 
     async def test_create_task_empty_description(self, client):
         resp = await client.post(

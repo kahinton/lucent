@@ -832,8 +832,6 @@
                     <dd class="font-mono text-gray-600">{{ req.id }}</dd>
                     <dt class="text-gray-400">Asked by</dt>
                     <dd class="text-gray-600">{{ request_origin.actor if request_origin else (req.source | replace('_', ' ') | title) }}</dd>
-                    <dt class="text-gray-400">Priority</dt>
-                    <dd class="text-gray-600">{{ req.priority | title }}</dd>
                     {% if req.created_at %}
                     <dt class="text-gray-400">Created</dt>
                     <dd class="text-gray-600">{{ req.created_at.strftime('%Y-%m-%d %H:%M:%S') }}</dd>

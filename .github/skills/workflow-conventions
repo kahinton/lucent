@@ -188,7 +188,7 @@ Check if the parent request already has tasks covering this work. If so, update 
 Schedules create requests automatically when they fire:
 - Request source is set to `schedule:<schedule_id>`
 - Original schedule title/description flows to request
-- Task agent_type, model, priority come from schedule definition
+- Task agent_type and model come from the schedule definition
 
 ### Feedback Processing Pipeline
 

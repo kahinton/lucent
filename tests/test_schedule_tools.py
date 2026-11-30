@@ -160,16 +160,6 @@ class TestCreateSchedule:
         assert "error" in result
 
     @pytest.mark.asyncio
-    async def test_invalid_priority(self, mcp, auth_user):
-        result = await _call(
-            mcp,
-            "create_schedule",
-            {"title": "Bad Priority", "schedule_type": "once", "priority": "super"},
-        )
-        assert "error" in result
-        assert "priority" in result["error"]
-
-    @pytest.mark.asyncio
     async def test_invalid_cron_format(self, mcp, auth_user):
         result = await _call(
             mcp,
@@ -730,7 +720,6 @@ async def workflow_id(schedule_repo, test_organization, auth_user):
         schedule_type="cron",
         cron_expression="0 9 * * *",
         description="Original description",
-        priority="high",
         review_instructions="Check output",
         created_by=str(auth_user["id"]),
         actions=[
@@ -762,7 +751,6 @@ class TestGetWorkflowDetails:
 
         assert "error" not in result, result
         assert result["title"] == "Daily digest"
-        assert result["priority"] == "high"
         assert result["schedule_type"] == "cron"
         assert isinstance(result["actions"], list)
         assert result["actions"][0]["title"] == "Summarize"
@@ -804,7 +792,6 @@ class TestUpdateWorkflow:
         assert result["description"] == "Updated description"
         for key in (
             "title",
-            "priority",
             "enabled",
             "review_instructions",
             "schedule_type",

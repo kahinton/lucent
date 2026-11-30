@@ -30,7 +30,6 @@ class DashboardRepository:
                           r.title,
                           r.status,
                           r.approval_status,
-                          r.priority,
                           r.source,
                           r.goal_milestone_index,
                           r.created_at,

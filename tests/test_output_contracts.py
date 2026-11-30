@@ -128,7 +128,6 @@ async def oc_request(oc_repo, oc_org, oc_user):
         org_id=str(oc_org["id"]),
         description="Testing output contracts",
         source="user",
-        priority="medium",
         created_by=str(oc_user["id"]),
     )
 

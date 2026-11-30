@@ -133,7 +133,6 @@ async def main() -> None:
         title="Launch claude against a local Ollama model on the Mac remote",
         description=DESCRIPTION,
         source="user",
-        priority="high",
         created_by=user_id,
         target_paths=[],
         task_specs=[

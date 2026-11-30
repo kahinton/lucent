@@ -914,7 +914,7 @@ class ProjectRepository:
                 user,
             )
             rows = await conn.fetch(
-                """SELECT id, source, interaction_type, status, priority,
+                """SELECT id, source, interaction_type, status,
                           title, body, requires_response, user_id,
                           created_at, updated_at
                    FROM user_interactions
@@ -958,7 +958,7 @@ class ProjectRepository:
                 user,
             )
             rows = await conn.fetch(
-                """SELECT id, source, interaction_type, status, priority,
+                """SELECT id, source, interaction_type, status,
                           title, body, requires_response, user_id,
                           created_at, updated_at
                    FROM user_interactions

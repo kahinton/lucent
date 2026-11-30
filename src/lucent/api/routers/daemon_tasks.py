@@ -30,7 +30,6 @@ router = APIRouter()
 
 # Valid agent types for daemon tasks
 VALID_AGENT_TYPES = {"research", "code", "memory", "reflection", "documentation", "planning"}
-VALID_PRIORITIES = {"low", "medium", "high"}
 
 
 def _memory_to_task(memory: dict[str, Any]) -> DaemonTaskResponse:
@@ -54,13 +53,6 @@ def _memory_to_task(memory: dict[str, Any]) -> DaemonTaskResponse:
             agent_type = t
             break
 
-    # Extract priority from tags
-    priority = "medium"
-    for p in VALID_PRIORITIES:
-        if p in tags:
-            priority = p
-            break
-
     # Extract claimed-by instance
     claimed_by = None
     for t in tags:
@@ -73,16 +65,13 @@ def _memory_to_task(memory: dict[str, Any]) -> DaemonTaskResponse:
     result = metadata.get("result")
 
     # Filter display tags (remove internal tags)
-    internal_tags = (
-        {"daemon-task", "pending", "completed", "daemon"} | VALID_AGENT_TYPES | VALID_PRIORITIES
-    )
+    internal_tags = {"daemon-task", "pending", "completed", "daemon"} | VALID_AGENT_TYPES
     display_tags = [t for t in tags if t not in internal_tags and not t.startswith("claimed-by-")]
 
     return DaemonTaskResponse(
         id=memory["id"],
         description=memory["content"],
         agent_type=agent_type,
-        priority=priority,
         status=task_status,
         tags=display_tags,
         created_at=memory["created_at"],
@@ -113,17 +102,11 @@ async def create_task(
             detail=f"Invalid agent_type. Must be one of: {', '.join(sorted(VALID_AGENT_TYPES))}",
         )
 
-    if data.priority not in VALID_PRIORITIES:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=f"Invalid priority. Must be one of: {', '.join(sorted(VALID_PRIORITIES))}",
-        )
-
     pool = await get_pool()
     repo = MemoryRepository(pool)
 
-    # Build tags: daemon-task + pending + agent_type + priority + user extras
-    tags = ["daemon-task", "daemon", "pending", data.agent_type, data.priority]
+    # Build tags: daemon-task + pending + agent_type + user extras
+    tags = ["daemon-task", "daemon", "pending", data.agent_type]
     if data.tags:
         tags.extend(data.tags)
 
@@ -142,17 +125,16 @@ async def create_task(
         type="technical",
         content=data.description,
         tags=tags,
-        importance={"low": 3, "medium": 5, "high": 8}.get(data.priority, 5),
+        importance=5,
         metadata=metadata,
         user_id=user.id,
         organization_id=user.organization_id,
     )
 
     logger.info(
-        "Daemon task created: id=%s, agent=%s, priority=%s",
+        "Daemon task created: id=%s, agent=%s",
         result["id"],
         data.agent_type,
-        data.priority,
     )
 
     return _memory_to_task(result)

@@ -645,7 +645,6 @@ async def workflow_create_from_wizard(request: Request):
     action_agent_definition_ids = _form_list(form, "action_agent_definition_id")
     action_models = _form_list(form, "action_model")
     action_efforts = _form_list(form, "action_reasoning_effort")
-    action_priorities = _form_list(form, "action_priority")
     action_stages = _form_list(form, "action_stage")
     action_sandbox_templates = _form_list(form, "action_sandbox_template_id")
     action_sandbox_configs = _form_list(form, "action_sandbox_config_json")
@@ -793,12 +792,6 @@ async def workflow_create_from_wizard(request: Request):
                 "sandbox_config": sandbox_config or None,
                 "output_contract": output_contract,
                 "decision_config": decision_cfg,
-                "priority": _form_value(
-                    action_priorities,
-                    idx,
-                    str(form.get("priority", "medium")).strip() or "medium",
-                )
-                or "medium",
                 "sequence_order": stage,
             }
         )
@@ -809,7 +802,6 @@ async def workflow_create_from_wizard(request: Request):
                 "title": title,
                 "description": description or "Run the workflow and record any outputs.",
                 "agent_type": "code",
-                "priority": str(form.get("priority", "medium")).strip() or "medium",
                 "sequence_order": 0,
             }
         ]
@@ -840,7 +832,6 @@ async def workflow_create_from_wizard(request: Request):
         agent_type=actions[0].get("agent_type", "code"),
         cron_expression=cron_expression,
         interval_seconds=interval_seconds,
-        priority=str(form.get("priority", "medium")).strip() or "medium",
         timezone_str=str(form.get("timezone", "UTC")).strip() or "UTC",
         created_by=str(user.id),
         trigger_type=trigger_type,
@@ -891,7 +882,6 @@ async def schedule_detail(
                 "title": (sched.get("task_template") or {}).get("title") or sched["title"],
                 "description": sched.get("prompt") or sched.get("description") or "",
                 "agent_type": sched.get("agent_type") or "code",
-                "priority": sched.get("priority") or "medium",
                 "sequence_order": 0,
             }
         ]
@@ -1186,7 +1176,6 @@ async def schedule_edit(request: Request, schedule_id: str):
         action_agent_definition_ids = _form_list(form, "action_agent_definition_id")
         action_models = _form_list(form, "action_model")
         action_efforts = _form_list(form, "action_reasoning_effort")
-        action_priorities = _form_list(form, "action_priority")
         action_stages = _form_list(form, "action_stage")
         action_sandbox_templates = _form_list(form, "action_sandbox_template_id")
         action_sandbox_configs = _form_list(form, "action_sandbox_config_json")
@@ -1398,10 +1387,6 @@ async def schedule_edit(request: Request, schedule_id: str):
                     "sandbox_config": sandbox_config or None,
                     "output_contract": output_contract,
                     "decision_config": decision_cfg,
-                    "priority": _form_value(
-                        action_priorities, idx, sched.get("priority") or "medium"
-                    )
-                    or "medium",
                     "sequence_order": stage,
                 }
             )

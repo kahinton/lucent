@@ -336,7 +336,6 @@ class TestWorkflowWizard:
                     "action_title": "Handle webhook",
                     "action_prompt": "Process the webhook payload and record outputs.",
                     "action_agent_type": "code",
-                    "action_priority": "high",
                     "action_stage": "3",
                     "action_sandbox_config_json": json.dumps(
                         {"network_mode": "none", "memory_limit": "4g"}
@@ -372,7 +371,6 @@ class TestWorkflowWizard:
         assert row["webhook_secret_hash"]
         assert "Confirm outputs" in row["review_instructions"]
         action = row["actions"][0]
-        assert action["priority"] == "high"
         assert action["sequence_order"] == 2
         assert action["sandbox_config"] == {
             "network_mode": "none",
@@ -424,7 +422,6 @@ class TestScheduleDetail:
                     "title": "First",
                     "description": "Run first.",
                     "agent_type": "code",
-                    "priority": "medium",
                     "sequence_order": 0,
                 },
                 {
@@ -432,7 +429,6 @@ class TestScheduleDetail:
                     "title": "Second",
                     "description": "Run second.",
                     "agent_type": "code",
-                    "priority": "medium",
                     "sequence_order": 1,
                 },
                 {
@@ -440,7 +436,6 @@ class TestScheduleDetail:
                     "title": "Fourth",
                     "description": "Run fourth.",
                     "agent_type": "code",
-                    "priority": "medium",
                     "sequence_order": 3,
                 },
             ],
@@ -655,8 +650,6 @@ class TestScheduleEdit:
                 ("action_model", ""),
                 ("action_reasoning_effort", ""),
                 ("action_reasoning_effort", ""),
-                ("action_priority", "low"),
-                ("action_priority", "high"),
                 ("action_stage", "1"),
                 ("action_stage", "1"),
                 ("action_sandbox_template_id", ""),
@@ -699,7 +692,6 @@ class TestScheduleEdit:
             "Implement changes",
         ]
         assert [action["sequence_order"] for action in actions] == [0, 0]
-        assert [action["priority"] for action in actions] == ["low", "high"]
         assert actions[0]["sandbox_config"] == {
             "repo_url": "https://github.com/example/repo",
             "branch": "main",
@@ -1175,7 +1167,6 @@ class TestWorkflowWizardDecisionSteps:
             "agent_type": "decision-step",
             "model": None,
             "reasoning_effort": None,
-            "priority": "medium",
             "sequence_order": 0,
             "decision_config": json.loads(self._DECISION_JSON),
         }
@@ -1583,7 +1574,6 @@ class TestWorkflowWizardDecisionSteps:
             "agent_type": "decision-step",
             "model": None,
             "reasoning_effort": None,
-            "priority": "medium",
             "sequence_order": 0,
             "decision_config": {
                 "questions": [

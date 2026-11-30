@@ -13,7 +13,6 @@ def build_decomposition_prompt(request: dict[str, Any]) -> str:
     request_id = request.get("request_id", "")
     target_repo = request.get("target_repo") or ""
     target_paths = request.get("target_paths") or []
-    priority = request.get("priority") or "medium"
     milestone_index = request.get("goal_milestone_index")
     milestone_description = (request.get("goal_milestone_description") or "").strip()
     pinned_backend = request.get("backend_id") or ""
@@ -48,7 +47,6 @@ def build_decomposition_prompt(request: dict[str, Any]) -> str:
         "can see the breakdown before they decide whether to approve it.\n\n"
         f"REQUEST ID: {request_id}\n"
         f"TITLE: {title}\n"
-        f"PRIORITY: {priority}\n"
         f"{target_block}{execution_block}\n\n"
         f"{milestone_block}\n\n"
         f"DESCRIPTION:\n{description}\n\n"

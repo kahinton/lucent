@@ -196,13 +196,12 @@ class DaemonRepository:
                    schedule_type = $5,
                    interval_seconds = $6,
                    cron_expression = $7,
-                   priority = $8,
-                   prompt = $9,
+                   prompt = $8,
                    trigger_type = 'schedule',
-                   trigger_config = ($10::text)::jsonb,
-                   request_template = ($11::text)::jsonb,
-                   actions = ($12::text)::jsonb,
-                   review_instructions = $13,
+                   trigger_config = ($9::text)::jsonb,
+                   request_template = ($10::text)::jsonb,
+                   actions = ($11::text)::jsonb,
+                   review_instructions = $12,
                    updated_at = NOW()
                WHERE id = $1::uuid AND organization_id = $2::uuid
                  AND is_system = true""",
@@ -213,7 +212,6 @@ class DaemonRepository:
             values["schedule_type"],
             values["interval_seconds"],
             values["cron_expression"],
-            values["priority"],
             values["prompt"],
             json.dumps(values["trigger_config"]),
             json.dumps(values["request_template"]),
@@ -225,12 +223,12 @@ class DaemonRepository:
         await self.conn.execute(
             """INSERT INTO schedules
                (title, organization_id, description, agent_type, schedule_type,
-                interval_seconds, cron_expression, next_run_at, priority, prompt,
+                interval_seconds, cron_expression, next_run_at, prompt,
                 created_by, is_system, enabled, trigger_type, trigger_config,
                 request_template, actions, review_instructions)
-               VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10,
-                   $11::uuid, true, true, 'schedule', ($12::text)::jsonb,
-                   ($13::text)::jsonb, ($14::text)::jsonb, $15)""",
+               VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9,
+                   $10::uuid, true, true, 'schedule', ($11::text)::jsonb,
+                   ($12::text)::jsonb, ($13::text)::jsonb, $14)""",
             values["title"],
             values["organization_id"],
             values["description"],
@@ -239,7 +237,6 @@ class DaemonRepository:
             values["interval_seconds"],
             values["cron_expression"],
             values["next_run_at"],
-            values["priority"],
             values["prompt"],
             values["created_by"],
             json.dumps(values["trigger_config"]),
@@ -410,7 +407,7 @@ class DaemonRepository:
         rows = await self.conn.fetch(
             f"""
             SELECT id::text AS request_id, created_by::text AS created_by,
-                   title, description, priority, target_repo, target_paths,
+                   title, description, target_repo, target_paths,
                    goal_milestone_index, backend_id, requested_model, created_at
             FROM requests r
             WHERE {' AND '.join(conditions)}

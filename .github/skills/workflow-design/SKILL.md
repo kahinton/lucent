@@ -48,7 +48,6 @@ Create one to five actions. Each action must include:
 - `title`: verb phrase with a concrete deliverable.
 - `description`: exact task instructions including what outputs to record.
 - `agent_type`: choose an active agent returned by `list_agent_definitions`; never invent labels such as `general-purpose`.
-- `priority`: inherit the workflow priority unless one action is clearly urgent.
 - `sequence_order`: zero-based ordering.
 
 Use multiple actions only when order or accountability matters. Do not create multiple actions just to look thorough. If you cannot verify an agent type is active, use `code` for implementation/verification work, `documentation` for docs/changelog work, `research` for investigation, `memory` for memory maintenance, `api-testing` for endpoint checks, or `lucent` for coordination — but only when those names appear in the active-agent list.

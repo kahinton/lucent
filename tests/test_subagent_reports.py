@@ -2164,8 +2164,23 @@ def test_live_turn_stamps_the_anchor_its_requests_will_use():
 
     # The client stamps both rows it just created, before any tool call can
     # create a request pointing at them.
+    #
+    # The session case now lives in the shared `applyTurnEvent` dispatcher that
+    # both the live POST stream and the re-attach stream use (the durable-turn
+    # extraction moved it out of the inline submit loop). The intent is
+    # unchanged, so these assertions target the dispatcher and then prove
+    # `sendTurn` hands it the user row it just painted, rather than a row
+    # reconstructed later.
     live = js.split("const userRow = appendUserMessage(", 1)[1]
-    session_case = live.split("case 'session':", 1)[1].split("break;", 1)[0]
-    assert "userRow.dataset.messageId = String(payload.user_message_id)" in session_case
-    assert "userRow.dataset.turnId = String(payload.turn_id)" in session_case
-    assert "assistantEl.dataset.turnId = String(payload.turn_id)" in session_case
+    dispatcher = js.split("function applyTurnEvent(payload, ctx) {", 1)[1]
+    session_case = dispatcher.split("case 'session':", 1)[1].split("break;", 1)[0]
+    assert (
+        "ctx.userRow.dataset.messageId = String(payload.user_message_id)"
+        in session_case
+    )
+    assert "ctx.turnId = String(payload.turn_id)" in session_case
+    assert "ctx.userRow.dataset.turnId = ctx.turnId" in session_case
+    assert "assistantEl.dataset.turnId = ctx.turnId" in session_case
+    ctx_block = live.split("const ctx = {", 1)[1].split("};", 1)[0]
+    assert "userRow," in ctx_block
+    assert "applyTurnEvent(payload, ctx);" in live

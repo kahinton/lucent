@@ -227,6 +227,5 @@ link_task_memory(task_id, memory_id, "created")
 
 - Be pragmatic, not perfectionist. If the work is 80% there and the remaining 20% is polish, approve it.
 - Autonomic tasks (consolidation, learning extraction) have lower bars — they're background maintenance.
-- Tasks with `low` priority should not be held to the same standard as `high` or `urgent`.
 - If a request has already been through multiple review cycles, bias toward approval unless the work is genuinely broken.
 - Never reject work just because you would have done it differently.

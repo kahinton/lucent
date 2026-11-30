@@ -68,7 +68,6 @@ async def _create_request_and_task(repo: RequestRepository, test_user, title: st
         title=f"Output test {uuid4()}",
         description="Verify task output artifacts",
         source="user",
-        priority="medium",
         created_by=str(test_user["id"]),
         org_id=str(test_user["organization_id"]),
     )
@@ -120,7 +119,6 @@ async def _create_script_task(repo: RequestRepository, db_pool, test_user):
         title=f"Script output test {uuid4()}",
         description="Verify script machine output is not auto-extracted",
         source="user",
-        priority="medium",
         created_by=str(test_user["id"]),
         org_id=org_id,
     )
@@ -499,7 +497,6 @@ class TestReviewOutputGuidance:
                 "description": "Make sure deliverables are visible",
                 "organization_id": "22222222-2222-2222-2222-222222222222",
                 "created_by": "33333333-3333-3333-3333-333333333333",
-                "priority": "medium",
                 "tasks": [
                     {
                         "id": "44444444-4444-4444-4444-444444444444",
@@ -576,7 +573,6 @@ class TestReviewOutputGuidance:
                 "description": "Make sure review sees the actual task body",
                 "organization_id": "22222222-2222-2222-2222-222222222222",
                 "created_by": "33333333-3333-3333-3333-333333333333",
-                "priority": "medium",
                 "target_repo": "kahinton/detroit-vertical-harvest",
                 "target_paths": ["docs/market-research.md"],
                 "tasks": [
@@ -647,7 +643,6 @@ class TestReviewOutputGuidance:
                 "description": "A cognitive request hit a setup blocker",
                 "organization_id": "22222222-2222-2222-2222-222222222222",
                 "created_by": "33333333-3333-3333-3333-333333333333",
-                "priority": "medium",
                 "tasks": [
                     {
                         "id": "44444444-4444-4444-4444-444444444444",

@@ -154,7 +154,6 @@ async def ensure_server_system_schedules() -> int:
                     agent_type=spec["agent_type"],
                     schedule_type="interval",
                     interval_seconds=spec["interval_seconds"],
-                    priority="low",
                     prompt="",
                     trigger_config={
                         "schedule_type": "interval",

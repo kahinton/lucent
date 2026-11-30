@@ -142,7 +142,6 @@ async def sample_request(db_pool, web_user):
         org_id=str(org["id"]),
         description="A request created for web route testing",
         source="user",
-        priority="medium",
         created_by=str(user["id"]),
     )
 

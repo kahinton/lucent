@@ -182,7 +182,6 @@ async def test_daemon_review_reject_escapes_comment_html(client, db_pool, web_us
         title="XSS review test",
         description="Verify rejection comment escaping",
         source="user",
-        priority="medium",
         org_id=str(org["id"]),
     )
     await req_repo.update_request_status(str(req["id"]), "review", str(org["id"]))

@@ -1488,11 +1488,10 @@ class RequestAPI(InstanceAPI, TaskAPI):
         title: str,
         description: str | None = None,
         source: str = "cognitive",
-        priority: str = "medium",
         backend_id: str | None = None,
         requested_model: str | None = None,
     ) -> dict | None:
-        body = {"title": title, "source": source, "priority": priority}
+        body = {"title": title, "source": source}
         if description:
             body["description"] = description
         if backend_id:
@@ -1514,7 +1513,6 @@ class RequestAPI(InstanceAPI, TaskAPI):
         title: str,
         agent_type: str | None = None,
         description: str | None = None,
-        priority: str = "medium",
         sequence_order: int = 0,
         model: str | None = None,
         reasoning_effort: str | None = None,
@@ -1522,7 +1520,7 @@ class RequestAPI(InstanceAPI, TaskAPI):
         output_contract: dict | None = None,
         backend_id: str | None = None,
     ) -> dict | None:
-        body = {"title": title, "priority": priority, "sequence_order": sequence_order}
+        body = {"title": title, "sequence_order": sequence_order}
         if agent_type:
             body["agent_type"] = agent_type
         if description:
@@ -2476,7 +2474,6 @@ class LucentDaemon(
                         "agent_type": "lucent",
                         "schedule_type": "interval",
                         "interval_seconds": DAEMON_INTERVAL_MINUTES * 60,
-                        "priority": "medium",
                         "prompt": self._build_cognitive_schedule_prompt(),
                     },
                     {
@@ -2494,7 +2491,6 @@ class LucentDaemon(
                         "agent_type": "reflection",
                         "schedule_type": "interval",
                         "interval_seconds": LEARNING_MINUTES * 60,
-                        "priority": "low",
                         "prompt": LEARNING_EXTRACTION_PROMPT,
                     },
                     {
@@ -2507,7 +2503,6 @@ class LucentDaemon(
                         "agent_type": "memory",
                         "schedule_type": "cron",
                         "cron_expression": "0 4 * * *",
-                        "priority": "low",
                         "prompt": EXPERIENCE_COMPRESSION_PROMPT,
                     },
                     {
@@ -2522,7 +2517,6 @@ class LucentDaemon(
                         "schedule_type": "interval",
                         "interval_seconds": SHADOW_FORGET_SCORING_MINUTES * 60,
                         "startup_offset_seconds": SHADOW_FORGET_OFFSET_MINUTES * 60,
-                        "priority": "low",
                         "prompt": SHADOW_FORGET_SCORING_PROMPT,
                     },
                 ]
@@ -2535,7 +2529,6 @@ class LucentDaemon(
                         "title": sched["title"],
                         "description": sched["prompt"],
                         "agent_type": sched["agent_type"],
-                        "priority": sched["priority"],
                         "sequence_order": 0,
                     }
                     trigger_config = {
@@ -2579,7 +2572,6 @@ class LucentDaemon(
                                 "schedule_type": sched["schedule_type"],
                                 "interval_seconds": sched.get("interval_seconds"),
                                 "cron_expression": sched.get("cron_expression"),
-                                "priority": sched["priority"],
                                 "prompt": sched["prompt"],
                                 "trigger_config": trigger_config,
                                 "request_template": request_template,
@@ -2611,7 +2603,6 @@ class LucentDaemon(
                             "interval_seconds": interval_seconds,
                             "cron_expression": cron_expression,
                             "next_run_at": next_run_at,
-                            "priority": sched["priority"],
                             "prompt": sched["prompt"],
                             "created_by": user_id,
                             "trigger_config": trigger_config,
@@ -2968,7 +2959,6 @@ class LucentDaemon(
             org_id=org_id,
             description=description,
             source="cognitive",
-            priority="medium",
             created_by=user_id,
             force_pending_approval=True,
             goal_id=goal_id,
@@ -3299,7 +3289,6 @@ class LucentDaemon(
                 spec["title"],
                 agent_type=spec["agent_type"],
                 description=spec["description"],
-                priority=request.get("priority") or "medium",
                 sequence_order=spec["sequence_order"],
                 backend_id=request.get("backend_id"),
             )
@@ -3309,7 +3298,6 @@ class LucentDaemon(
                     spec["title"],
                     agent_type="planning",
                     description=spec["description"],
-                    priority=request.get("priority") or "medium",
                     sequence_order=spec["sequence_order"],
                     backend_id=request.get("backend_id"),
                 )

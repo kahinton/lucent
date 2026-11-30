@@ -295,7 +295,6 @@ class TestRequestAttributionAndApproval:
             org_id=str(org["id"]),
             description="Test scoped request",
             source="cognitive",
-            priority="medium",
             created_by=str(user_a["id"]),
             memory_ids=[{"id": str(goal["id"]), "relation": "goal"}],
             force_pending_approval=True,
@@ -317,7 +316,6 @@ class TestRequestAttributionAndApproval:
             org_id=str(org["id"]),
             description="Should require approval",
             source="cognitive",
-            priority="medium",
             created_by=str(user_a["id"]),
             memory_ids=[{"id": str(goal["id"]), "relation": "goal"}],
             force_pending_approval=True,
@@ -336,7 +334,6 @@ class TestRequestAttributionAndApproval:
                 org_id=str(org["id"]),
                 description="Should still be pending",
                 source="cognitive",
-                priority="medium",
                 created_by=str(user_a["id"]),
                 force_pending_approval=True,
             )
@@ -354,7 +351,6 @@ class TestRequestAttributionAndApproval:
             org_id=str(org["id"]),
             description="Standard cognitive request",
             source="cognitive",
-            priority="medium",
             created_by=str(daemon_user["id"]),
             force_pending_approval=False,
         )

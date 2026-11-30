@@ -685,14 +685,13 @@ class TestRequestCreationFromAllSources:
         assert resp.status_code == 422
 
     @pytest.mark.asyncio
-    @pytest.mark.parametrize("priority", ["low", "medium", "high", "urgent"])
-    async def test_request_creation_with_valid_priority(self, wf_client, priority):
+    async def test_request_creation_does_not_expose_priority(self, wf_client):
         resp = await wf_client.post(
             "/api/requests",
-            json={"title": f"Priority {priority}", "priority": priority},
+            json={"title": "Priority field is gone"},
         )
         assert resp.status_code == 200
-        assert resp.json()["priority"] == priority
+        assert "priority" not in resp.json()
 
 
 class TestRequestLifecycleStateMachine:

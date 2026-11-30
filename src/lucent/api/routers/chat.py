@@ -10,11 +10,19 @@ import asyncio
 import json
 import os
 import re
-from contextlib import contextmanager
 from dataclasses import dataclass, field
-from datetime import date, datetime, time, timezone
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID, uuid4
+
+# Event normalization and JSON-safety moved with turn execution into the
+# server-owned executor (lucent.services.chat_turns). Re-exported here because
+# existing callers and hardening tests import them from this module.
+from lucent.services.chat_turns import (
+    _event_raw,  # noqa: F401  (re-exported for existing imports/tests)
+    _hook_event_payload,  # noqa: F401  (re-exported)
+    _json_safe,  # noqa: F401  (re-exported)
+)
 
 # Per-conversation hook state (message-pipeline design §5): one dict per chat
 # session id, holding e.g. the injected-memory-id dedup set across turns.
@@ -65,38 +73,54 @@ from lucent.tool_policy import (
 
 logger = get_logger("chat")
 
+
 router = APIRouter(prefix="/chat", tags=["chat"])
 
 # Sessions with a user turn currently streaming. Background report turns consult
 # this so they never interleave with (or truncate) a reply the person is
-# watching. Process-local by design: the cross-replica case is covered by the
-# advisory lock in lucent.services.subagent_reports.
-_active_chat_turns: dict[str, int] = {}
+# watching. The live registry now lives in the server-owned turn executor; the
+# function below is the compatibility shim the report service imports.
+# Process-local by design: the cross-replica case is covered by the advisory
+# lock in lucent.services.subagent_reports.
 
 
 def active_chat_turn_count(session_id: str | None) -> int:
-    """How many user turns are currently streaming for this session."""
-    if not session_id:
-        return 0
-    return _active_chat_turns.get(str(session_id), 0)
+    """How many user turns are currently executing for this session."""
+    from lucent.services.chat_turns import chat_turn_executor
+
+    return chat_turn_executor.active_turn_count(session_id)
 
 
-@contextmanager
-def _track_active_chat_turn(session_id: str | None):
-    """Mark a session as having an in-flight user turn."""
-    if not session_id:
-        yield
-        return
-    key = str(session_id)
-    _active_chat_turns[key] = _active_chat_turns.get(key, 0) + 1
+def _sse_frame(payload: dict[str, Any], seq: int | None = None) -> str:
+    """One SSE frame. ``id`` is the turn sequence, so reconnects resume cleanly.
+
+    The browser records the ``id`` field as ``Last-Event-ID`` and sends it back
+    on an EventSource reconnect; the server replays strictly after it. A frame
+    without a persisted sequence (the session handshake, a synthesized final
+    message, the terminal marker) carries no id.
+    """
+    prefix = f"id: {int(seq)}\n" if seq else ""
+    return f"{prefix}data: {json.dumps(payload)}\n\n"
+
+
+def _turn_cursor(request: Request, after_seq: int) -> int:
+    """Resolve the client's replay cursor.
+
+    The explicit ``after_seq`` query parameter is what the page uses when it
+    re-attaches; ``Last-Event-ID`` is what an automatic EventSource reconnect
+    sends. The header wins because it describes the last frame this client
+    actually received.
+    """
+    header = request.headers.get("last-event-id")
+    if header:
+        try:
+            return max(int(header), 0)
+        except (TypeError, ValueError):
+            pass
     try:
-        yield
-    finally:
-        remaining = _active_chat_turns.get(key, 1) - 1
-        if remaining > 0:
-            _active_chat_turns[key] = remaining
-        else:
-            _active_chat_turns.pop(key, None)
+        return max(int(after_seq), 0)
+    except (TypeError, ValueError):
+        return 0
 
 COPILOT_BUILTIN_GITHUB_SERVER_TYPES = frozenset({
     "copilot_github",
@@ -627,39 +651,6 @@ def _normalize_last_attachments(messages: list[ChatMessage]) -> list[dict[str, A
 
 
 
-def _json_safe(value: Any, depth: int = 0) -> Any:
-    """Reduce an arbitrary engine payload to JSON-serializable primitives.
-
-    Engine SDKs hand us live event objects (Copilot SDK event instances,
-    LangChain objects, enums, UUIDs, datetimes). Any of them inside a
-    persisted ``raw`` makes asyncpg refuse the whole INSERT — under the old
-    fire-and-forget persistence that failure was silent, so entire copilot
-    sessions persisted nothing. Everything must survive ``json.dumps``.
-    """
-    if depth > 8:
-        return str(value)
-    if value is None or isinstance(value, (bool, int, float, str)):
-        return value
-    if isinstance(value, dict):
-        return {str(k): _json_safe(v, depth + 1) for k, v in value.items()}
-    if isinstance(value, (list, tuple, set)):
-        return [_json_safe(v, depth + 1) for v in value]
-    if isinstance(value, (UUID, datetime, date, time)):
-        return str(value)
-    return str(value)
-
-
-def _event_raw(event) -> dict[str, Any]:
-    """Build a small JSON-safe raw event summary for persistence."""
-    return _json_safe({
-        "type": event.type.value if hasattr(event.type, "value") else str(event.type),
-        "content": event.content,
-        "tool_name": event.tool_name,
-        "tool_input": event.tool_input,
-        "tool_output": event.tool_output,
-        "usage": event.usage,
-        "raw": event.raw,
-    })
 
 
 # Summarizer prompt for automatic session-experience capture.
@@ -1494,7 +1485,6 @@ async def _render_page_context_sections(
                     parts.append("\n## Request Being Viewed")
                     parts.append(f"- Title: {req.get('title')}")
                     parts.append(f"- Status: {req.get('status')}")
-                    parts.append(f"- Priority: {req.get('priority')}")
                     parts.append(f"- Source: {req.get('source')}")
                     tasks = (await repo.list_tasks(page_data["request_id"]))["items"]
                     if tasks:
@@ -1672,54 +1662,6 @@ async def _load_project_chat_context(
         return None
 
 
-def _hook_event_payload(event: Any) -> dict[str, Any]:
-    raw = event.raw if isinstance(event.raw, dict) else {}
-    payload = {
-        "type": "hook_context",
-        "hook": raw.get("hook") or "hook",
-        "text": event.content or "",
-        "metadata": {k: v for k, v in raw.items() if k != "hook"},
-    }
-    # Promote structured fields for the hook-call UI (additive; absent when the
-    # emitting engine did not supply them, e.g. older persisted events).
-    if raw.get("phase"):
-        payload["phase"] = raw["phase"]
-    if raw.get("trigger_tool"):
-        payload["trigger_tool"] = raw["trigger_tool"]
-    if raw.get("decision"):
-        payload["decision"] = raw["decision"]
-    if isinstance(raw.get("file_refs"), list):
-        payload["file_refs"] = raw["file_refs"]
-    if isinstance(raw.get("memory_count"), int):
-        payload["memory_count"] = raw["memory_count"]
-    if isinstance(raw.get("memories"), list):
-        payload["injected"] = raw["memories"]
-    # Decision-model relevance gate (memory.inject_decision_gate_*): surface
-    # whether the screen ran and which model it used, plus gated counts and
-    # per-memory relevance scores (keyed by memory-id prefix, matching the
-    # "memories" entries above) so the chip can render confidence per memory.
-    # Absent when the gate is off (or on persisted pre-gate rows).
-    if raw.get("decision_model"):
-        payload["decision_model"] = raw["decision_model"]
-    if isinstance(raw.get("decision_gated"), int):
-        payload["decision_gated"] = raw["decision_gated"]
-    if isinstance(raw.get("decision_scores"), dict):
-        payload["decision_scores"] = raw["decision_scores"]
-    if raw.get("decision_skipped"):
-        payload["decision_skipped"] = raw["decision_skipped"]
-    # Project-context injection (Projects v2): name/file_count/bytes describe
-    # the standing block the engine appended to the system prompt. Promote
-    # them like the other structured fields so the chip renders the summary
-    # identically on the live SSE payload and on replayed persisted rows.
-    if raw.get("name"):
-        payload["name"] = raw["name"]
-    if isinstance(raw.get("file_count"), int):
-        payload["file_count"] = raw["file_count"]
-    if isinstance(raw.get("bytes"), int):
-        payload["bytes"] = raw["bytes"]
-    return payload
-
-
 @router.get("/sessions")
 async def list_chat_sessions(
     request: Request,
@@ -1825,6 +1767,147 @@ async def get_chat_session(request: Request, session_id: str):
     if not session:
         raise HTTPException(status_code=404, detail="Chat session not found")
     return session
+
+
+@router.get("/sessions/{session_id}/turn")
+async def get_chat_session_turn(request: Request, session_id: str):
+    """The conversation's current turn, so a reload can re-attach as a viewer.
+
+    Returns ``{"turn": null}`` when the session has no turn yet. A terminal
+    turn is still returned (with ``active: false``) so the page can decide
+    whether it needs to attach; it never renders the transcript from here —
+    the transcript endpoint remains the authority for finished messages.
+    """
+    from lucent.db.llm_sessions import LLMSessionRepository
+    from lucent.services.chat_turns import chat_turn_executor
+
+    user, pool = await _get_session_user(request)
+    org_id = str(user["organization_id"])
+    user_id = str(user["id"])
+    session = await LLMSessionRepository(pool).get_session(
+        session_id, org_id, user_id=user_id, include_archived=True
+    )
+    if not session:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+    view = await chat_turn_executor.resolve_turn(
+        session_id=session_id,
+        pool=pool,
+        org_id=org_id,
+        user_id=user_id,
+        include_finished=True,
+    )
+    return {"turn": view.as_dict() if view is not None else None}
+
+
+@router.get("/sessions/{session_id}/stream")
+async def stream_chat_session_turn(
+    request: Request,
+    session_id: str,
+    turn_id: str | None = None,
+    after_seq: int = 0,
+):
+    """View a conversation's current turn as an SSE reader, never its owner.
+
+    Resolves the session's active turn (or ``turn_id`` when re-attaching to a
+    specific one), replays persisted events strictly after the client's cursor,
+    then tails live events. Every frame carries ``id: <turn_seq>`` so an
+    EventSource reconnect sends ``Last-Event-ID`` and resumes without
+    duplicates. Attaching to a turn that already finished replays its full
+    persisted history and ends with a ``turn_finished`` frame.
+
+    Closing this connection only unsubscribes. The turn's task is owned by
+    ``chat_turn_executor`` and is never cancelled from here; only
+    ``POST /chat/turns/{turn_id}/cancel`` stops it.
+    """
+    from lucent.db.llm_sessions import LLMSessionRepository
+    from lucent.services.chat_turns import (
+        TURN_INTERRUPTED,
+        TurnStreamEnd,
+        chat_turn_executor,
+    )
+
+    user, pool = await _get_session_user(request)
+    org_id = str(user["organization_id"])
+    user_id = str(user["id"])
+    session = await LLMSessionRepository(pool).get_session(
+        session_id, org_id, user_id=user_id, include_archived=True
+    )
+    if not session:
+        raise HTTPException(status_code=404, detail="Chat session not found")
+
+    view = await chat_turn_executor.resolve_turn(
+        turn_id=turn_id,
+        session_id=None if turn_id else session_id,
+        pool=pool,
+        org_id=org_id,
+        user_id=user_id,
+        include_finished=True,
+    )
+    if view is None or str(view.session_id or "") != str(session_id):
+        # A turn id from another conversation (or a vanished turn) must not
+        # become a viewer of this session's history.
+        raise HTTPException(status_code=404, detail="Chat turn not found")
+
+    cursor = _turn_cursor(request, after_seq)
+
+    async def generate():
+        try:
+            async for item in chat_turn_executor.iter_turn_stream(
+                view.turn_id,
+                pool=pool,
+                org_id=org_id,
+                user_id=user_id,
+                after_turn_seq=cursor,
+            ):
+                if isinstance(item, TurnStreamEnd):
+                    yield _sse_frame(
+                        {
+                            "type": "turn_finished",
+                            "turn_id": item.turn_id,
+                            "status": item.status,
+                            "partial": item.partial,
+                        }
+                    )
+                    yield _sse_frame({"type": "done"})
+                    return
+                if str(item.event_type) == "usage":
+                    # Persisted for accounting, never rendered (matches the
+                    # live fan-out rule in the executor).
+                    continue
+                if item.turn_seq and item.turn_seq <= cursor:
+                    continue
+                yield _sse_frame(item.payload or {}, item.turn_seq or None)
+        except asyncio.CancelledError:
+            # Client disconnect: the iterator's own finally unsubscribes.
+            # Re-raise so only this viewer's task ends.
+            raise
+        except Exception:
+            # A viewer must never surface an internal failure as a broken
+            # connection. Report it in-stream and end cleanly.
+            logger.warning(
+                "Chat turn viewer failed (session=%s turn=%s)",
+                session_id,
+                view.turn_id,
+                exc_info=True,
+            )
+            yield _sse_frame(
+                {
+                    "type": "turn_finished",
+                    "turn_id": view.turn_id,
+                    "status": TURN_INTERRUPTED,
+                    "partial": True,
+                }
+            )
+            yield _sse_frame({"type": "done"})
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 @router.patch("/sessions/{session_id}")
@@ -2062,13 +2145,9 @@ async def chat_stream_v2(
       - error: Something went wrong
       - done: Session finished
     """
-    import asyncio
-
     user, pool = await _get_session_user(request)
 
     from lucent.llm import get_engine_for_model, model_auto
-    from lucent.llm.engine import SessionEvent, SessionEventType
-    from lucent.llm.event_persistence import EventPersistBridge
     from lucent.model_registry import validate_model, validate_reasoning_effort
 
     session_defaults = await _chat_session_defaults(
@@ -2459,153 +2538,26 @@ async def chat_stream_v2(
         agent_name or "default",
     )
 
-    # Use an asyncio.Queue to bridge callback events → SSE stream
-    event_queue: asyncio.Queue[dict | None] = asyncio.Queue()
-    tool_call_inputs: dict[str, Any] = {}
-    # Assistant text observed on the event stream for THIS turn. It is the
-    # fallback transcript source: a turn can stream its whole answer and still
-    # return None (tool-round limit, timeout, an engine error after the model
-    # already spoke), and dropping the reply there meant the person watched an
-    # answer arrive and then saw it vanish on reload.
-    streamed_parts: list[str] = []
-    streamed_message_parts: list[str] = []
-    persisted_assistant_turns: set[str] = set()
-
-    # Serialized FIFO persistence bridge (lucent.llm.event_persistence).
-    # on_event fires synchronously inside engine callbacks (CopilotEngine and
-    # LangChainEngine both funnel through this single persist path), so
-    # persistence must never block an SDK callback — but it also must never
-    # REORDER them. The bridge's single worker drains the FIFO strictly in
-    # emission order; add_event assigns each row's sequence under the
-    # session-row lock, so with one worker the persisted sequence order ==
-    # emission order for both engines. Reload then replays the exact sequence
-    # the user watched live. Note: CopilotEngine never executes hooks (it
-    # accepts a hooks config but silently ignores it), so hook_context rows
-    # only originate from LangChainEngine sessions; tool events persist
-    # identically on both.
-
-    def persist_event(payload: dict, event: SessionEvent) -> None:
-        """Queue a normalized session event for serialized persistence."""
-        if not chat_session.repo or not chat_session.session_id:
-            return
-        event_persist_bridge.enqueue(payload, event)
-
-    async def _persist_and_audit(payload: dict, event: SessionEvent) -> None:
-        raw = _event_raw(event)
-        payload_type = str(payload.get("type") or "")
-        if payload_type == "hook_context":
-            # Preserve the hook-display promotion: the structured fields the UI
-            # renders (phase / trigger_tool / decision / file_refs / memories)
-            # live in payload, while _event_raw only captured the SessionEvent.
-            # Merge them at raw.raw so reload replays through normalizeHookEvent
-            # exactly like the live payload did.
-            raw["raw"] = payload
-        elif payload_type.startswith(("tool_approval_", "user_question")):
-            # Interaction rows carry no engine event worth keeping, only the
-            # prompt itself. Storing the payload at raw.raw lets reload rebuild
-            # the same card the person watched live.
-            raw = {"type": payload_type, "raw": payload}
-        row = await chat_session.repo.add_event(
-            chat_session.session_id,
-            org_id=str(user["organization_id"]),
-            user_id=str(user["id"]),
-            turn_id=chat_session.turn_id,
-            message_id=chat_session.user_message_id,
-            event_type=payload_type or event.type.value,
-            tool_name=payload.get("tool") or event.tool_name,
-            tool_input=event.tool_input or payload.get("input"),
-            tool_output=event.tool_output or payload.get("answer") or payload.get("decision"),
-            detail=payload.get("question") or payload.get("text") or payload.get("error"),
-            raw=raw,
-            visible=payload_type not in {"text_delta", "usage"},
-        )
-        if event.type == SessionEventType.USAGE and event.usage:
-            from lucent.db.token_usage import TokenUsageRepository
-
-            await TokenUsageRepository(pool).record(
-                organization_id=str(user["organization_id"]),
-                user_id=str(user["id"]),
-                session_id=chat_session.session_id,
-                turn_id=chat_session.turn_id,
-                message_id=chat_session.user_message_id,
-                model=selected_model,
-                engine=engine.name,
-                usage=event.usage,
-            )
-            return
-        if not capabilities_for(engine).native_agent_loop or payload.get("type") != "tool_result":
-            return
-        try:
-            from lucent.db.tool_audit import ToolAuditRepository, classify_tool_result
-
-            output = event.tool_output or payload.get("output") or ""
-            status, failure_class, error_message = classify_tool_result(output)
-            audit = ToolAuditRepository(pool)
-            tool_name = payload.get("tool") or event.tool_name or "unknown"
-            await audit.log_tool_call(
-                tool_name=tool_name,
-                status=status,
-                source="chat.stream_v2.session_event",
-                input_payload=tool_call_inputs.get(tool_name, {}),
-                output_payload=output,
-                failure_class=failure_class,
-                error_message=error_message,
-                context={
-                    "organization_id": str(user["organization_id"]),
-                    "user_id": str(user["id"]),
-                    "session_id": chat_session.session_id,
-                    "turn_id": chat_session.turn_id,
-                    "message_id": chat_session.user_message_id,
-                    "llm_event_id": str(row["id"]),
-                    "model": selected_model,
-                    "reasoning_effort": reasoning_effort,
-                    "engine": engine.name,
-                    "agent_definition_id": effective_agent_id,
-                    "skill_names": agent_skill_names,
-                },
-            )
-        except Exception:
-            logger.debug("Failed to audit chat tool event", exc_info=True)
-
-    event_persist_bridge = EventPersistBridge(_persist_and_audit)
-
-    # Human-in-the-loop channel. A tool that needs permission (or that asks the
-    # person a question) blocks inside the engine and emits here; the browser
-    # answers over a session-cookie JSON route, which resolves the wait.
-    #
-    # The channel is opened for every persistent chat turn, not just "ask" mode:
-    # `ask_user` is a clarifying question, which has nothing to do with tool
-    # permission and must work in auto mode too. Tool approval is gated separately
-    # by the mode (`EngineApproval` / the MCP middleware), so an open channel in
-    # auto mode simply goes unused for approvals.
-    #
-    # Approval specifically needs somewhere to show a prompt. An ephemeral chat
-    # (session persistence unavailable) has no conversation to address, so it keeps
-    # auto behavior rather than denying every tool.
-    from lucent.llm.tool_approval import interaction_broker
+    # ------------------------------------------------------------------
+    # Execution ownership moved to the server-side turn executor
+    # (lucent.services.chat_turns). This handler authenticates and prepares
+    # the turn; the executor owns the asyncio task, the durable llm_turns
+    # ledger row, the per-turn event log and the subscriber fan-out. A socket
+    # close DETACHES this viewer and leaves the turn running — only the
+    # explicit cancel route stops it.
+    # ------------------------------------------------------------------
+    from lucent.services.chat_turns import (
+        ChatTurnSpec,
+        TurnAlreadyActiveError,
+        chat_turn_executor,
+    )
 
     if tool_approval_mode == "ask" and not chat_session.session_id:
+        # An ephemeral chat has no conversation to address, so it keeps auto
+        # behavior rather than denying every tool (unchanged).
         logger.info("Chat v2: tool approval downgraded to auto (no persistent session)")
         tool_approval_mode = "auto"
 
-    def emit_interaction(payload: dict) -> None:
-        """Stream an interaction prompt to the browser and persist it.
-
-        Persisting matters: the prompt is part of the turn's visible history, and
-        a reload must show the same card (with its answer) instead of pretending
-        the tool call happened silently.
-        """
-        event_queue.put_nowait(payload)
-        persist_event(payload, SessionEvent(type=SessionEventType.OTHER, raw=payload))
-
-    channel_open = interaction_broker.open_channel(
-        chat_session.session_id,
-        emit_interaction,
-        user_id=str(user["id"]),
-    )
-    # Engines that own their tool loop must gate the tools the MCP server cannot
-    # see (external MCP servers granted to the agent, provider built-ins). Lucent's
-    # own tools arrive already gated by the server-side middleware.
     engine_approval = None
     if tool_approval_mode == "ask":
         from lucent.llm.tool_approval import EngineApproval
@@ -2619,97 +2571,16 @@ async def chat_stream_v2(
             ),
         )
 
-    def on_event(event: SessionEvent):
-        """Push normalized events into the queue for SSE consumption."""
-        if event.type == SessionEventType.MESSAGE_DELTA:
-            payload = {
-                "type": "text_delta",
-                "text": event.content or "",
-            }
-            streamed_parts.append(payload["text"])
-            event_queue.put_nowait(payload)
-            persist_event(payload, event)
-        elif event.type == SessionEventType.MESSAGE:
-            payload = {
-                "type": "message",
-                "text": event.content or "",
-            }
-            # Copilot and Claude Code block-stream, so deltas and complete
-            # messages both fire for one answer; LangChain emits one or the
-            # other. Keep them apart so the fallback picks one source rather
-            # than concatenating the same text twice.
-            if payload["text"]:
-                streamed_message_parts.append(payload["text"])
-            event_queue.put_nowait(payload)
-            persist_event(payload, event)
-        elif event.type == SessionEventType.TOOL_CALL:
-            tool_input = event.content or ""
-            if event.tool_input is not None:
-                try:
-                    tool_input = json.dumps(event.tool_input, default=str)
-                except Exception:
-                    tool_input = str(event.tool_input)
-            if event.tool_name:
-                tool_call_inputs[event.tool_name] = event.tool_input or tool_input
-            payload = {
-                "type": "tool_call",
-                "tool": event.tool_name or "unknown",
-                "input": tool_input,
-            }
-            event_queue.put_nowait(payload)
-            persist_event(payload, event)
-        elif event.type == SessionEventType.TOOL_RESULT:
-            payload = {
-                "type": "tool_result",
-                "tool": event.tool_name or "unknown",
-                "output": event.tool_output or event.content or "",
-            }
-            event_queue.put_nowait(payload)
-            persist_event(payload, event)
-        elif event.type == SessionEventType.USAGE:
-            persist_event({"type": "usage"}, event)
-        elif event.type == SessionEventType.ERROR:
-            payload = {
-                "type": "error",
-                "error": event.content or "Unknown error",
-            }
-            event_queue.put_nowait(payload)
-            persist_event(payload, event)
-        elif event.type == SessionEventType.OTHER and event.tool_name == "_reasoning":
-            payload = {
-                "type": "reasoning",
-                "text": event.content or "",
-            }
-            event_queue.put_nowait(payload)
-            persist_event(payload, event)
-        elif event.type == SessionEventType.OTHER and event.tool_name == "_hook":
-            payload = _hook_event_payload(event)
-            event_queue.put_nowait(payload)
-            persist_event(payload, event)
-        elif event.type == SessionEventType.SESSION_IDLE:
-            pass  # We'll handle done when the task completes
-
-    # Thread the raw latest user text for the message-memory-lookup hook
-    # (living-memory M3): the prompt may be the flattened transcript
-    # (_history_prompt), so the hook must not re-derive the turn's topic
-    # from it. The hook falls back to prompt-derived extraction when the
-    # key is absent.
-    session_state_for_engine = (
-        _chat_session_state(chat_session.session_id)
-        if capabilities_for(engine).hooks
-        else None
-    )
-    if session_state_for_engine is not None:
-        session_state_for_engine["_latest_user_text"] = last_message
-        # Projects: the engine renders the project block into the system
-        # prompt from this fail-closed-loaded snapshot (re-read every turn).
-        if project_chat_context:
-            session_state_for_engine["_project_context"] = project_chat_context
-        else:
-            session_state_for_engine.pop("_project_context", None)
+    persisted_assistant_turns: set[str] = set()
 
     async def _record_assistant_turn(text: str) -> None:
-        """Persist this turn's assistant message (idempotent per turn)."""
+        """Persist this turn's assistant message (idempotent per turn).
+
+        Unchanged code path: message ordering, session title/status updates
+        (via add_message), provider-session marking and Handoff mirroring all
+        behave exactly as they did before the turn was lifted out of the
+        response generator.
+        """
         if not chat_session.repo or not chat_session.session_id or not text:
             return
         turn_id = chat_session.turn_id
@@ -2748,189 +2619,195 @@ async def chat_stream_v2(
             assistant_message_id=str(message["id"]) if message else None,
         )
 
-    async def _persist_streamed_fallback() -> None:
-        """Persist streamed assistant text when the engine returned nothing.
+    async def _persist_streamed_fallback(text: str) -> None:
+        """Persist observed streamed text when the engine returned nothing.
 
-        The engine's return value is the primary transcript source, but it is
-        empty in real, non-exceptional situations: a turn that hits the tool
-        round limit, an idle/hard timeout, an engine that reports an error after
-        the model already spoke, or a browser abort. Every one of those leaves
-        the person having watched an answer arrive and then seeing it gone on
-        reload, so the observed stream is written instead. Complete ``message``
-        events win over deltas because block-streaming engines emit both.
+        The executor passes the text it accumulated from the event stream. A
+        turn can stream its whole answer and still return None (tool-round
+        limit, idle/hard timeout, an engine error after the model already
+        spoke, a cancellation); dropping it there meant the person watched an
+        answer arrive and then saw it vanish on reload. ``_record_assistant_turn``
+        is idempotent per turn, so a real result already persisted wins.
         """
+        if not text:
+            return
         try:
-            fallback = "".join(streamed_message_parts).strip() or "".join(
-                streamed_parts
-            ).strip()
-            if fallback:
-                await _record_assistant_turn(fallback)
+            await _record_assistant_turn(text)
         except Exception:
-            logger.warning("Chat v2: could not persist streamed assistant text", exc_info=True)
-
-    # Run the streaming session in a background task
-    async def run_llm():
-        # Registered for the whole turn so a background report turn can tell
-        # this conversation is mid-reply and wait rather than interleave.
-        with _track_active_chat_turn(chat_session.session_id):
-            await _run_llm_session()
-
-    async def _run_llm_session():
-        event_persist_bridge.start()
-        try:
-            result = await engine.run_session_streaming(
-                model=selected_model,
-                system_message=system_prompt,
-                prompt=prompt,
-                mcp_config=mcp_config,
-                on_event=on_event,
-                timeout=chat_timeout_seconds(),
-                idle_timeout=chat_timeout_seconds(),
-                reasoning_effort=reasoning_effort,
-                provider_session_id=chat_session.provider_session_id,
-                resume=resume_provider,
-                message_history=message_history,
-                hooks=agent_hooks,
-                session_state=session_state_for_engine,
-                # Turn-anchoring (2026-09-11): the CURRENT user message
-                # reaches the hook explicitly every turn, not via
-                # session-state ordering.
-                current_user_text=last_message,
-                approve_permissions=False,
-                attachments=attachments,
-                managed_tools=(
-                    agent_managed_tools if capabilities_for(engine).managed_tools else None
-                ),
-                audit_context={
-                    "source": "chat.stream_v2",
-                    "organization_id": str(user["organization_id"]),
-                    "user_id": str(user["id"]),
-                    "session_id": chat_session.session_id,
-                    "turn_id": chat_session.turn_id,
-                    "message_id": chat_session.user_message_id,
-                    "model": selected_model,
-                    "reasoning_effort": reasoning_effort,
-                    "engine": engine.name,
-                    "agent_definition_id": effective_agent_id,
-                    "skill_names": agent_skill_names,
-                    "user_role": str(user.get("role") or ""),
-                    **({"engine_backend": engine_backend} if engine_backend else {}),
-                },
-                enable_config_discovery=enable_agent_provider_discovery,
-                approval=engine_approval,
+            logger.warning(
+                "Chat v2: could not persist streamed assistant text",
+                exc_info=True,
             )
-            if result:
-                await _record_assistant_turn(result)
-            # If we got no deltas from streaming, send the full result
-            if result:
-                event_queue.put_nowait({
-                    "type": "message",
-                    "text": result,
-                })
-        except TokenQuotaExceeded as quota_error:
-            # A token limit stopped the request (preflight, or mid-stream when a
-            # running session ran out of budget). This is an expected, actionable
-            # outcome, so it gets its own error type the client can render as
-            # guidance rather than as a crash. Draining is left to ``finally``.
-            logger.info("Chat v2 blocked by token limit: %s", quota_error)
-            event_queue.put_nowait({
+
+    async def _on_turn_finished() -> None:
+        await _maybe_capture_session_experience(user=user, chat_session=chat_session)
+
+    def _error_payload(exc: BaseException) -> dict[str, Any]:
+        """Map a terminal failure to the SSE payload the client renders."""
+        if isinstance(exc, TokenQuotaExceeded):
+            # Expected, actionable outcome: its own code so the client renders
+            # guidance rather than a crash.
+            return {
                 "type": "error",
-                "error": str(quota_error),
+                "error": str(exc),
                 "code": "token_limit_exceeded",
                 "detail": {
-                    "policy": quota_error.policy_name,
-                    "dimension": quota_error.dimension,
-                    "limit": quota_error.limit,
-                    "used": quota_error.used,
-                    "window_seconds": quota_error.window_seconds,
-                    "scope_mode": quota_error.scope_mode,
+                    "policy": exc.policy_name,
+                    "dimension": exc.dimension,
+                    "limit": exc.limit,
+                    "used": exc.used,
+                    "window_seconds": exc.window_seconds,
+                    "scope_mode": exc.scope_mode,
                     # ``model`` stays a single string for existing consumers;
                     # ``models`` carries the full policy scope.
-                    "model": quota_error.model_id,
-                    "models": list(quota_error.model_ids),
+                    "model": exc.model_id,
+                    "models": list(exc.model_ids),
                 },
-            })
-        except Exception as e:
-            logger.error("Chat v2 session failed: %s", e)
-            event_queue.put_nowait({
-                "type": "error",
-                "error": str(e),
-            })
-        except BaseExceptionGroup as group:
-            # anyio task groups raise BaseExceptionGroup, which is NOT an
-            # Exception. Without this arm such a failure skipped the error
-            # event entirely, so the browser saw an empty reply with no reason.
-            # Cleanup failures (an MCP transport tearing down) are handled at
-            # their source; anything reaching here is still worth reporting.
-            logger.error("Chat v2 session failed: %s", group)
-            event_queue.put_nowait({
-                "type": "error",
-                "error": str(group),
-            })
-        finally:
-            # Stop intake, then drain the FIFO persist worker so every queued
-            # event row is written before anything reads the session. The
-            # bridge never raises (errors are logged per event), but guard the
-            # drain anyway so a dead worker can't mask completion.
-            #
-            # The interaction channel closes first: a turn that ended can no
-            # longer answer a prompt, so any coroutine still waiting must be
-            # released rather than left parked until its own timeout.
-            if channel_open:
-                interaction_broker.close_channel(chat_session.session_id)
+            }
+        return {"type": "error", "error": str(exc)}
 
-            async def _drain_and_stop_bridge():
-                await event_persist_bridge.drain_and_stop()
-                # Last chance to keep the reply the person already watched
-                # arrive: a turn that streamed text but never returned it (tool
-                # round limit, timeout, engine error, client abort) would
-                # otherwise vanish from the transcript on the next load.
-                await _persist_streamed_fallback()
-                await _maybe_capture_session_experience(user=user, chat_session=chat_session)
+    # Thread the raw latest user text for the message-memory-lookup hook
+    # (living-memory M3): the prompt may be the flattened transcript
+    # (_history_prompt), so the hook must not re-derive the turn's topic
+    # from it. The hook falls back to prompt-derived extraction when the
+    # key is absent.
+    session_state_for_engine = (
+        _chat_session_state(chat_session.session_id)
+        if capabilities_for(engine).hooks
+        else None
+    )
+    if session_state_for_engine is not None:
+        session_state_for_engine["_latest_user_text"] = last_message
+        # Projects: the engine renders the project block into the system
+        # prompt from this fail-closed-loaded snapshot (re-read every turn).
+        if project_chat_context:
+            session_state_for_engine["_project_context"] = project_chat_context
+        else:
+            session_state_for_engine.pop("_project_context", None)
 
-            drain_task = asyncio.create_task(_drain_and_stop_bridge())
-            try:
-                await asyncio.shield(drain_task)
-            except asyncio.CancelledError:
-                # Client aborted mid-stream: this generator's cancellation is
-                # already delivered, but the detached drain task keeps running
-                # so queued event rows still persist in append-only order.
-                logger.info("Chat stream aborted; event drain continuing detached")
-            except Exception:
-                logger.exception("Event persist worker failed during finalize drain")
-            event_queue.put_nowait(None)  # Sentinel: stream done
+    spec = ChatTurnSpec(
+        turn_id=chat_session.turn_id,
+        session=chat_session,
+        user=user,
+        pool=pool,
+        engine=engine,
+        model=selected_model,
+        reasoning_effort=reasoning_effort,
+        system_prompt=system_prompt,
+        prompt=prompt,
+        mcp_config=mcp_config,
+        timeout=chat_timeout_seconds(),
+        idle_timeout=chat_timeout_seconds(),
+        provider_session_id=chat_session.provider_session_id,
+        resume=resume_provider,
+        message_history=message_history,
+        hooks=agent_hooks,
+        session_state=session_state_for_engine,
+        current_user_text=last_message,
+        attachments=attachments,
+        managed_tools=(
+            agent_managed_tools if capabilities_for(engine).managed_tools else None
+        ),
+        audit_context={
+            "source": "chat.stream_v2",
+            "organization_id": str(user["organization_id"]),
+            "user_id": str(user["id"]),
+            "session_id": chat_session.session_id,
+            "turn_id": chat_session.turn_id,
+            "message_id": chat_session.user_message_id,
+            "model": selected_model,
+            "reasoning_effort": reasoning_effort,
+            "engine": engine.name,
+            "agent_definition_id": effective_agent_id,
+            "skill_names": agent_skill_names,
+            "user_role": str(user.get("role") or ""),
+            **({"engine_backend": engine_backend} if engine_backend else {}),
+        },
+        enable_config_discovery=enable_agent_provider_discovery,
+        approval=engine_approval,
+        record_assistant=_record_assistant_turn,
+        persist_partial=_persist_streamed_fallback,
+        on_turn_finished=_on_turn_finished,
+        error_payload=_error_payload,
+        request={
+            "kind": "chat_turn",
+            "last_message": last_message,
+            "model": selected_model,
+            "reasoning_effort": reasoning_effort,
+            "agent_id": agent_id,
+            "effective_agent_id": effective_agent_id,
+            "surface": body.surface,
+            "tool_approval_mode": tool_approval_mode,
+            "session_id": chat_session.session_id,
+            "user_message_id": chat_session.user_message_id,
+            "attachment_count": len(attachments),
+        },
+    )
+
+    try:
+        handle = await chat_turn_executor.submit(spec)
+    except TurnAlreadyActiveError as active:
+        # Deterministic concurrency policy: at most one active turn per
+        # session; a second submit is rejected rather than queued.
+        raise HTTPException(
+            status_code=409,
+            detail="A turn is already running for this conversation",
+            headers={"X-Lucent-Error-Code": "turn_in_progress"},
+        ) from active
+
+    session_event: dict[str, Any] | None = None
+    if chat_session.session_id:
+        session_event = {
+            "type": "session",
+            "session_id": chat_session.session_id,
+            # The turn's user message id. A request created during this turn
+            # is anchored to it, and the client needs it to place the request's
+            # progress card at the turn that caused it instead of at the end of
+            # the thread — the same anchor a reload resolves from
+            # `requests.origin_message_id`.
+            "user_message_id": chat_session.user_message_id,
+            "turn_id": chat_session.turn_id,
+        }
+        if auto_choice is not None:
+            # Live provenance badge: the client appends a quiet line under this
+            # turn when the session handshake arrives.
+            session_event["model_selected"] = _auto_selection_turn_metadata(auto_choice)
 
     async def generate():
-        task = asyncio.create_task(run_llm())
+        # Subscribe before the first yield: subscribe() is synchronous and
+        # snapshots history atomically, so no event can fall between the turn
+        # starting and this viewer attaching.
+        subscription = handle.subscribe()
         try:
-            if chat_session.session_id:
-                session_event = {
-                    "type": "session",
-                    "session_id": chat_session.session_id,
-                    # The turn's user message id. A request created during this
-                    # turn is anchored to it, and the client needs it to place
-                    # the request's progress card at the turn that caused it
-                    # instead of at the end of the thread — the same anchor a
-                    # reload resolves from `requests.origin_message_id`.
-                    "user_message_id": chat_session.user_message_id,
-                    "turn_id": chat_session.turn_id,
-                }
-                if auto_choice is not None:
-                    # Live provenance badge: the client appends a quiet line
-                    # under this turn when the session handshake arrives.
-                    session_event["model_selected"] = _auto_selection_turn_metadata(
-                        auto_choice
-                    )
-                yield f"data: {json.dumps(session_event)}\n\n"
+            if session_event is not None:
+                yield _sse_frame(session_event)
+            for record in subscription.history:
+                yield _sse_frame(record.payload, record.turn_seq)
             while True:
-                event = await event_queue.get()
-                if event is None:
-                    yield f"data: {json.dumps({'type': 'done'})}\n\n"
+                record = await subscription.queue.get()
+                if record is None:
+                    # The terminal frame says why the turn stopped; ``done``
+                    # keeps every existing client contract identical.
+                    yield _sse_frame(
+                        {
+                            "type": "turn_finished",
+                            "turn_id": handle.turn_id,
+                            "status": handle.status,
+                        }
+                    )
+                    yield _sse_frame({"type": "done"})
                     break
-                yield f"data: {json.dumps(event)}\n\n"
+                yield _sse_frame(record.payload, record.turn_seq)
         except asyncio.CancelledError:
-            task.cancel()
+            # Starlette cancels this response task when the socket closes. The
+            # turn lives in its own task; release the subscriber and let the
+            # cancellation end only the viewer. Nothing here can reach the
+            # executor's task.
             raise
+        finally:
+            # Detach; never cancel. The turn is owned by the executor and
+            # survives this client (that is the point of the extraction).
+            handle.unsubscribe(subscription)
 
     return StreamingResponse(
         generate(),
@@ -2940,3 +2817,39 @@ async def chat_stream_v2(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+@router.post("/turns/{turn_id}/cancel")
+async def cancel_chat_turn(request: Request, turn_id: str):
+    """Explicitly cancel an in-flight chat turn.
+
+    This is the **only** operation in the system that writes
+    ``llm_turns.cancel_requested_at``. A browser socket close deliberately does
+    not: closing the stream detaches the viewer but leaves the turn running.
+    The executor checks the flag between steps, requests cooperative
+    interruption of the model stream, persists whatever partial text exists and
+    marks the turn ``cancelled``.
+
+    Idempotent: cancelling an already-terminal turn returns its current row.
+    """
+    from lucent.services.chat_turns import TurnNotFoundError, chat_turn_executor
+
+    user, pool = await _get_session_user(request)
+    try:
+        row = await chat_turn_executor.cancel(
+            turn_id,
+            pool=pool,
+            org_id=str(user["organization_id"]),
+            user_id=str(user["id"]),
+        )
+    except TurnNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Turn not found") from exc
+
+    requested_at = row.get("cancel_requested_at")
+    return {
+        "turn_id": str(row["id"]),
+        "status": row["status"],
+        "cancel_requested_at": (
+            requested_at.isoformat() if requested_at is not None else None
+        ),
+    }

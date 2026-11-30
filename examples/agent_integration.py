@@ -33,7 +33,7 @@ headers = {"Authorization": f"Bearer {API_KEY}"}
 base = f"{LUCENT_URL}/api/daemon/tasks"
 
 
-def submit_task(description: str, agent_type: str = "code", priority: str = "medium") -> dict:
+def submit_task(description: str, agent_type: str = "code") -> dict:
     """Submit a new daemon task."""
     resp = httpx.post(
         base,
@@ -41,7 +41,6 @@ def submit_task(description: str, agent_type: str = "code", priority: str = "med
         json={
             "description": description,
             "agent_type": agent_type,
-            "priority": priority,
         },
     )
     resp.raise_for_status()
@@ -95,7 +94,6 @@ def main():
         "Check for common vulnerabilities like timing attacks, "
         "missing rate limiting, and improper session handling.",
         agent_type="code",
-        priority="medium",
     )
     task_id = task["id"]
 

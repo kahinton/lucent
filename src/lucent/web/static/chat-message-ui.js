@@ -1418,6 +1418,23 @@
             messages: [],
             streaming: false,
             abortController: null,
+            // Viewer identity for the server-owned turn. `currentTurnId` is
+            // whatever this page is watching now; `attachedSource` is the
+            // re-attach EventSource; `postStreamActive` says the POST stream
+            // from sendTurn is already the viewer.
+            currentTurnId: '',
+            attachedTurnId: '',
+            attachedSource: null,
+            postStreamActive: false,
+            stopRequested: false,
+            cancelSentForTurn: '',
+            terminalStatus: '',
+            // The last turn this page itself watched, and whether it already
+            // received a terminal frame. A fresh page load leaves these empty:
+            // its transcript is authoritative and must not replay a finished
+            // turn's tool events on top of the rows it just rendered.
+            watchedTurnId: '',
+            watchedTerminal: false,
             modelsById: {},
             pendingAttachments: [],
             interactions: {},
@@ -1785,11 +1802,396 @@
         }
 
         // ── streaming turn ───────────────────────────────────────────────
+        // Per-turn replay cursors. A viewer that detaches and re-attaches
+        // (refresh, visibility return, dropped socket) resumes after the last
+        // frame it actually received, so no event renders twice.
+        const turnCursors = {};
+
+        function csrfHeaders() {
+            const match = document.cookie
+                .split('; ')
+                .find(c => c.startsWith('lucent_csrf='));
+            return match ? { 'X-CSRF-Token': match.split('=')[1] } : {};
+        }
+
+        function noteCursor(event, turnId) {
+            const seq = Number(event && event.lastEventId);
+            if (!turnId || !Number.isFinite(seq) || seq <= 0) return;
+            turnCursors[turnId] = Math.max(turnCursors[turnId] || 0, seq);
+        }
+
+        function collapseCtxReasoning(ctx) {
+            if (!ctx.reasoningEl) return;
+            collapseReasoningBlock(ctx.reasoningEl);
+            ctx.reasoningEl = null;
+            ctx.reasoningText = '';
+        }
+
+        function turnStatusLabel(status) {
+            if (status === 'cancelled') return 'Stopped by you.';
+            if (status === 'interrupted') {
+                return 'Interrupted — the server stopped this turn. The reply above is partial.';
+            }
+            if (status === 'failed') return 'This turn failed before it finished.';
+            return '';
+        }
+
+        function renderTurnStatus(assistantEl, status) {
+            if (!assistantEl) return;
+            const existing = assistantEl.querySelector('.turn-status-note');
+            if (existing) existing.remove();
+            const label = turnStatusLabel(status);
+            if (!label) return;
+            const note = document.createElement('div');
+            note.className = 'turn-status-note mt-2 text-xs text-gray-400 italic';
+            note.dataset.turnStatus = status;
+            note.textContent = label;
+            const host = assistantEl.querySelector('.assistant-response > .min-w-0')
+                || assistantEl;
+            host.appendChild(note);
+        }
+
+        function findTurnRow(turnId, role) {
+            if (!turnId) return null;
+            const nodes = cfg.messagesEl.querySelectorAll(
+                `[data-turn-id="${CSS.escape(String(turnId))}"]`
+            );
+            for (const node of nodes) {
+                const isAssistant = node.classList.contains('chat-assistant-bg');
+                if (role === 'assistant' ? isAssistant : !isAssistant) return node;
+            }
+            return null;
+        }
+
+        function ensureAssistantRowForTurn(turn) {
+            const turnId = String(turn.turn_id);
+            const existing = findTurnRow(turnId, 'assistant');
+            if (existing) return existing;
+            syncEmptyMode(cfg.messagesEl, true);
+            // No typing dots: the server replays the partial reply immediately,
+            // and an empty row is honest while it arrives.
+            const row = createAssistantMessage(cfg.messagesEl, { loading: false });
+            row.dataset.turnId = turnId;
+            scrollToBottom();
+            return row;
+        }
+
+        /**
+         * Apply one SSE payload to a turn's rows.
+         *
+         * The POST stream and the re-attach stream share this so a replayed
+         * turn renders exactly like the live one. ``ctx`` carries the rows and
+         * the scratch state a turn accumulates (streamed text, reasoning, and
+         * the terminal status the server reports).
+         */
+        function applyTurnEvent(payload, ctx) {
+            const assistantEl = ctx.assistantEl;
+            if (!assistantEl) return;
+            const contentEl = assistantEl.querySelector('.assistant-content');
+            const toolsEl = assistantEl.querySelector('.tools-container');
+            switch (payload.type) {
+                case 'session':
+                    state.sessionId = payload.session_id;
+                    if (ctx.userRow && payload.user_message_id) {
+                        ctx.userRow.dataset.messageId = String(payload.user_message_id);
+                    }
+                    if (payload.turn_id) {
+                        ctx.turnId = String(payload.turn_id);
+                        state.currentTurnId = ctx.turnId;
+                        state.watchedTurnId = ctx.turnId;
+                        state.watchedTerminal = false;
+                        if (ctx.userRow) ctx.userRow.dataset.turnId = ctx.turnId;
+                        assistantEl.dataset.turnId = ctx.turnId;
+                        // A stop clicked before the turn was announced waits
+                        // for its id, then cancels through the endpoint.
+                        if (state.stopRequested) requestTurnCancel(ctx.turnId);
+                    }
+                    if (typeof cfg.onSessionStarted === 'function') {
+                        cfg.onSessionStarted(payload.session_id, payload);
+                    }
+                    refreshDelegatedWork();
+                    if (payload.model_selected) {
+                        appendAutoSelectionNote(assistantEl, payload.model_selected);
+                    }
+                    break;
+                case 'text_delta':
+                    ctx.gotDeltas = true;
+                    ctx.streamedText += payload.text;
+                    contentEl.innerHTML = renderMarkdown(ctx.streamedText);
+                    contentEl.classList.add('streaming-cursor');
+                    setStatus('Writing...', true);
+                    scrollToBottom();
+                    break;
+                case 'message':
+                    if (!ctx.gotDeltas) {
+                        ctx.streamedText = payload.text;
+                        contentEl.innerHTML = renderMarkdown(payload.text);
+                    }
+                    ctx.finalText = payload.text;
+                    contentEl.classList.remove('streaming-cursor');
+                    setStatus('', false);
+                    scrollToBottom();
+                    break;
+                case 'reasoning':
+                    if (!ctx.reasoningEl) ctx.reasoningEl = createReasoningBlock(toolsEl);
+                    ctx.reasoningText += payload.text;
+                    updateReasoningBlock(ctx.reasoningEl, ctx.reasoningText);
+                    setStatus('Thinking...', true);
+                    scrollToBottom();
+                    break;
+                case 'tool_call':
+                    appendToolCall(toolsEl, payload.tool, payload.input);
+                    collapseCtxReasoning(ctx);
+                    setStatus(`Using ${displayToolName(payload.tool)}...`, true);
+                    scrollToBottom();
+                    break;
+                case 'tool_result':
+                    updateToolResult(toolsEl, payload.tool, payload.output);
+                    setStatus('Thinking...', true);
+                    scrollToBottom();
+                    break;
+                case 'hook_context':
+                    appendHookCall(toolsEl, payload);
+                    scrollToBottom();
+                    break;
+                case 'subagent_report':
+                    appendSubagentReport(toolsEl, payload);
+                    scrollToBottom();
+                    break;
+                case 'tool_approval_request':
+                    upsertInteractionCard(toolsEl, payload);
+                    setStatus(`Waiting for you to allow ${displayToolName(payload.tool)}...`, true);
+                    scrollToBottom();
+                    break;
+                case 'tool_approval_result':
+                    resolveInteraction(payload);
+                    setStatus(payload.decision === 'approve' ? 'Running…' : 'Thinking...', true);
+                    scrollToBottom();
+                    break;
+                case 'user_question':
+                    upsertInteractionCard(toolsEl, payload);
+                    setStatus('Waiting for your answer...', true);
+                    scrollToBottom();
+                    break;
+                case 'user_question_result':
+                    resolveInteraction(payload);
+                    setStatus('Thinking...', true);
+                    scrollToBottom();
+                    break;
+                case 'turn_finished':
+                    // The server's explicit terminal state. A completed turn
+                    // needs no note (its final message is above); cancelled,
+                    // interrupted, and failed explain themselves.
+                    ctx.terminalStatus = payload.status || '';
+                    state.terminalStatus = ctx.terminalStatus;
+                    state.watchedTerminal = true;
+                    renderTurnStatus(assistantEl, ctx.terminalStatus);
+                    contentEl.classList.remove('streaming-cursor');
+                    if (ctx.terminalStatus === 'completed') setStatus('', false);
+                    finalizeToolCalls(toolsEl);
+                    collapseCtxReasoning(ctx);
+                    scrollToBottom();
+                    break;
+                case 'error':
+                    contentEl.innerHTML = '<div class="flex items-center gap-2 text-red-600 text-sm"><span>' + escape(payload.error) + '</span></div>';
+                    setStatus('', false);
+                    break;
+                case 'done':
+                    contentEl.classList.remove('streaming-cursor');
+                    if (!ctx.gotDeltas && !ctx.streamedText && !ctx.finalText
+                        && ctx.terminalStatus !== 'cancelled'
+                        && ctx.terminalStatus !== 'interrupted') {
+                        contentEl.innerHTML = '<div class="text-gray-400 text-sm italic">No response received. The model may be unavailable — try again.</div>';
+                    }
+                    finalizeToolCalls(toolsEl);
+                    collapseCtxReasoning(ctx);
+                    setStatus('', false);
+                    break;
+            }
+        }
+
+        async function requestTurnCancel(turnId) {
+            if (!turnId || state.cancelSentForTurn === turnId) return;
+            state.cancelSentForTurn = turnId;
+            setStatus('Stopping...', true);
+            try {
+                const resp = await fetch(
+                    `/api/chat/turns/${encodeURIComponent(turnId)}/cancel`,
+                    {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: csrfHeaders(),
+                    }
+                );
+                if (!resp.ok) setStatus('', false);
+            } catch (error) {
+                console.warn('Could not stop the turn', error);
+                setStatus('', false);
+            }
+        }
+
+        // The stop button asks the server to cancel. It never drops the
+        // viewer socket: closing the stream only detaches, and the turn would
+        // keep running.
         function stopStreaming() {
+            state.stopRequested = true;
+            if (state.currentTurnId) requestTurnCancel(state.currentTurnId);
+        }
+
+        // Navigation/clear: disconnect as a viewer without cancelling the
+        // turn. The server treats the socket close as an unsubscribe.
+        function detachStreaming() {
+            state.stopRequested = false;
+            state.terminalStatus = '';
             if (state.abortController) {
                 state.abortController.abort();
                 state.abortController = null;
             }
+            detachAttachedStream();
+            state.postStreamActive = false;
+            state.currentTurnId = '';
+            state.watchedTurnId = '';
+            state.watchedTerminal = false;
+            state.streaming = false;
+            setStatus('', false);
+            updateButtons();
+        }
+
+        function detachAttachedStream() {
+            if (state.attachedSource) {
+                state.attachedSource.close();
+                state.attachedSource = null;
+            }
+            state.attachedTurnId = '';
+        }
+
+        function finishAttachedTurn(ctx) {
+            detachAttachedStream();
+            const assistantEl = ctx.assistantEl;
+            if (assistantEl) {
+                const contentEl = assistantEl.querySelector('.assistant-content');
+                contentEl.classList.remove('streaming-cursor');
+                finalizeToolCalls(assistantEl.querySelector('.tools-container'));
+                collapseCtxReasoning(ctx);
+                if (ctx.terminalStatus) {
+                    renderTurnStatus(assistantEl, ctx.terminalStatus);
+                }
+            }
+            const text = ctx.finalText || ctx.streamedText;
+            if (text) state.messages.push({ role: 'assistant', content: text });
+            state.streaming = false;
+            state.currentTurnId = '';
+            state.terminalStatus = '';
+            state.stopRequested = false;
+            state.cancelSentForTurn = '';
+            setStatus('', false);
+            updateButtons();
+            refreshDelegatedWork();
+            flushPendingResync();
+            if (typeof cfg.onTurnComplete === 'function') cfg.onTurnComplete();
+        }
+
+        /**
+         * Re-attach to the conversation's current turn as a viewer.
+         *
+         * Called on page load, refresh, and a visibility return. The server
+         * replays persisted events from this turn's cursor, so the partial
+         * reply renders instead of an empty or broken transcript. A turn that
+         * finished while the page was away still answers: its history replays
+         * and it closes with a terminal frame.
+         */
+        async function resumeActiveTurn() {
+            if (!state.sessionId || cfg.readOnly) return;
+            // The POST stream from sendTurn is already the viewer.
+            if (state.postStreamActive) return;
+            if (state.attachedSource && state.attachedTurnId) return;
+            try {
+                const resp = await fetch(
+                    `/api/chat/sessions/${encodeURIComponent(state.sessionId)}/turn`,
+                    { credentials: 'same-origin' }
+                );
+                if (!resp.ok) return;
+                const data = await resp.json();
+                const turn = data && data.turn;
+                if (!turn) return;
+                // Attach while the turn runs. Also attach to a turn this page
+                // was watching that finished while its socket was gone: that
+                // replay ends with the terminal frame, so the partial reply
+                // gets its completed/cancelled/interrupted marker.
+                const wasWatched = state.watchedTurnId === String(turn.turn_id);
+                if (!turn.active && !(wasWatched && !state.watchedTerminal)) return;
+                attachToTurn(turn);
+            } catch (error) {
+                console.warn('Could not look up the current turn', error);
+            }
+        }
+
+        function attachToTurn(turn) {
+            const turnId = String((turn && turn.turn_id) || '');
+            if (!turnId || !state.sessionId) return;
+            if (state.attachedTurnId === turnId && state.attachedSource) return;
+            detachAttachedStream();
+
+            const userRow = findTurnRow(turnId, 'user');
+            const assistantEl = ensureAssistantRowForTurn(turn);
+            const cursor = turnCursors[turnId] || 0;
+            if (cursor <= 0) {
+                // A fresh page already rendered this running turn's *visible*
+                // events from the session payload. Replaying from the start
+                // rebuilds the whole turn — tool chips and partial text in
+                // order — so clear that row first rather than rendering every
+                // event twice. A non-zero cursor means this page streamed the
+                // row itself and the DOM is authoritative up to that point.
+                const toolsEl = assistantEl.querySelector('.tools-container');
+                if (toolsEl) toolsEl.innerHTML = '';
+                const contentEl = assistantEl.querySelector('.assistant-content');
+                if (contentEl) contentEl.innerHTML = '';
+            }
+            const ctx = {
+                assistantEl,
+                userRow,
+                turnId,
+                streamedText: '',
+                gotDeltas: false,
+                finalText: '',
+                reasoningEl: null,
+                reasoningText: '',
+                terminalStatus: '',
+            };
+
+            state.streaming = true;
+            state.postStreamActive = false;
+            state.currentTurnId = turnId;
+            state.attachedTurnId = turnId;
+            state.watchedTurnId = turnId;
+            state.watchedTerminal = false;
+            state.terminalStatus = '';
+            state.stopRequested = false;
+            state.cancelSentForTurn = '';
+            updateButtons();
+            setStatus('Reconnecting to this reply...', true);
+
+            const url = `/api/chat/sessions/${encodeURIComponent(state.sessionId)}/stream`
+                + `?turn_id=${encodeURIComponent(turnId)}`
+                + `&after_seq=${encodeURIComponent(cursor)}`;
+            const source = new EventSource(url);
+            state.attachedSource = source;
+            source.onmessage = function (event) {
+                let payload;
+                try { payload = JSON.parse(event.data); } catch (_err) { return; }
+                noteCursor(event, turnId);
+                if (payload.type === 'done') {
+                    finishAttachedTurn(ctx);
+                    return;
+                }
+                applyTurnEvent(payload, ctx);
+            };
+            source.onerror = function () {
+                if (state.attachedTurnId !== turnId) return;
+                // EventSource reconnects on its own and sends Last-Event-ID;
+                // the server resumes strictly after it.
+                setStatus('Reconnecting to this reply...', true);
+            };
         }
 
         async function sendTurn(event) {
@@ -1830,24 +2232,30 @@
             renderAttachmentPreviews();
 
             state.streaming = true;
+            state.postStreamActive = true;
             state.abortController = new AbortController();
+            state.terminalStatus = '';
+            state.stopRequested = false;
+            state.cancelSentForTurn = '';
+            state.currentTurnId = '';
             updateButtons();
             setStatus('Thinking...', true);
 
             const assistantEl = createAssistantMessage(cfg.messagesEl, {});
             scrollToBottom();
             const contentEl = assistantEl.querySelector('.assistant-content');
-            const toolsEl = assistantEl.querySelector('.tools-container');
-            let reasoningEl = null;
-            let reasoningText = '';
-            let streamedText = '';
-            let gotDeltas = false;
-
-            const collapseReasoning = () => {
-                if (!reasoningEl) return;
-                collapseReasoningBlock(reasoningEl);
-                reasoningEl = null;
-                reasoningText = '';
+            // Same dispatch the re-attach stream uses, so a live turn and a
+            // replayed one render through one code path.
+            const ctx = {
+                assistantEl,
+                userRow,
+                turnId: '',
+                streamedText: '',
+                gotDeltas: false,
+                finalText: '',
+                reasoningEl: null,
+                reasoningText: '',
+                terminalStatus: '',
             };
 
             try {
@@ -1880,6 +2288,7 @@
                         : `<div class="text-red-500 text-sm">Error ${resp.status}: ${escape(errText)}</div>`;
                     setStatus('', false);
                     state.streaming = false;
+                    state.postStreamActive = false;
                     state.abortController = null;
                     updateButtons();
                     return;
@@ -1895,111 +2304,21 @@
                     const lines = buffer.split('\n');
                     buffer = lines.pop() || '';
                     for (const line of lines) {
+                        // `id:` is this frame's turn sequence; remember it so a
+                        // re-attach after a drop resumes instead of replaying.
+                        if (line.startsWith('id: ')) {
+                            const seq = Number(line.slice(4));
+                            if (Number.isFinite(seq) && seq > 0 && state.currentTurnId) {
+                                turnCursors[state.currentTurnId] = Math.max(
+                                    turnCursors[state.currentTurnId] || 0, seq
+                                );
+                            }
+                            continue;
+                        }
                         if (!line.startsWith('data: ')) continue;
                         let payload;
                         try { payload = JSON.parse(line.slice(6)); } catch (_err) { continue; }
-
-                        switch (payload.type) {
-                            case 'session':
-                                state.sessionId = payload.session_id;
-                                // Anchor this turn's rows to the user message the
-                                // server just persisted. A request created during
-                                // the turn points at this same id, so stamping it
-                                // lets the progress card land at the turn that
-                                // caused it — without a reload to discover the
-                                // anchor.
-                                if (payload.user_message_id) {
-                                    userRow.dataset.messageId = String(payload.user_message_id);
-                                }
-                                if (payload.turn_id) {
-                                    userRow.dataset.turnId = String(payload.turn_id);
-                                    assistantEl.dataset.turnId = String(payload.turn_id);
-                                }
-                                if (typeof cfg.onSessionStarted === 'function') {
-                                    cfg.onSessionStarted(payload.session_id, payload);
-                                }
-                                refreshDelegatedWork();
-                                if (payload.model_selected) {
-                                    appendAutoSelectionNote(assistantEl, payload.model_selected);
-                                }
-                                break;
-                            case 'text_delta':
-                                gotDeltas = true;
-                                streamedText += payload.text;
-                                contentEl.innerHTML = renderMarkdown(streamedText);
-                                contentEl.classList.add('streaming-cursor');
-                                setStatus('Writing...', true);
-                                scrollToBottom();
-                                break;
-                            case 'message':
-                                if (!gotDeltas) {
-                                    streamedText = payload.text;
-                                    contentEl.innerHTML = renderMarkdown(payload.text);
-                                }
-                                contentEl.classList.remove('streaming-cursor');
-                                setStatus('', false);
-                                scrollToBottom();
-                                break;
-                            case 'reasoning':
-                                if (!reasoningEl) reasoningEl = createReasoningBlock(toolsEl);
-                                reasoningText += payload.text;
-                                updateReasoningBlock(reasoningEl, reasoningText);
-                                setStatus('Thinking...', true);
-                                scrollToBottom();
-                                break;
-                            case 'tool_call':
-                                appendToolCall(toolsEl, payload.tool, payload.input);
-                                collapseReasoning();
-                                setStatus(`Using ${displayToolName(payload.tool)}...`, true);
-                                scrollToBottom();
-                                break;
-                            case 'tool_result':
-                                updateToolResult(toolsEl, payload.tool, payload.output);
-                                setStatus('Thinking...', true);
-                                scrollToBottom();
-                                break;
-                            case 'hook_context':
-                                appendHookCall(toolsEl, payload);
-                                scrollToBottom();
-                                break;
-                            case 'subagent_report':
-                                appendSubagentReport(toolsEl, payload);
-                                scrollToBottom();
-                                break;
-                            case 'tool_approval_request':
-                                upsertInteractionCard(toolsEl, payload);
-                                setStatus(`Waiting for you to allow ${displayToolName(payload.tool)}...`, true);
-                                scrollToBottom();
-                                break;
-                            case 'tool_approval_result':
-                                resolveInteraction(payload);
-                                setStatus(payload.decision === 'approve' ? 'Running…' : 'Thinking...', true);
-                                scrollToBottom();
-                                break;
-                            case 'user_question':
-                                upsertInteractionCard(toolsEl, payload);
-                                setStatus('Waiting for your answer...', true);
-                                scrollToBottom();
-                                break;
-                            case 'user_question_result':
-                                resolveInteraction(payload);
-                                setStatus('Thinking...', true);
-                                scrollToBottom();
-                                break;
-                            case 'error':
-                                contentEl.innerHTML = '<div class="flex items-center gap-2 text-red-600 text-sm"><span>' + escape(payload.error) + '</span></div>';
-                                setStatus('', false);
-                                break;
-                            case 'done':
-                                contentEl.classList.remove('streaming-cursor');
-                                if (!gotDeltas && !streamedText) {
-                                    contentEl.innerHTML = '<div class="text-gray-400 text-sm italic">No response received. The model may be unavailable — try again.</div>';
-                                }
-                                finalizeToolCalls(toolsEl);
-                                collapseReasoning();
-                                setStatus('', false);
-                                break;
-                        }
+                        applyTurnEvent(payload, ctx);
                     }
                 }
             } catch (err) {
@@ -2010,11 +2329,15 @@
             }
 
             contentEl.classList.remove('streaming-cursor');
-            if (streamedText) {
-                state.messages.push({ role: 'assistant', content: streamedText });
+            if (ctx.streamedText) {
+                state.messages.push({ role: 'assistant', content: ctx.streamedText });
             }
             state.streaming = false;
+            state.postStreamActive = false;
             state.abortController = null;
+            state.currentTurnId = '';
+            state.stopRequested = false;
+            state.cancelSentForTurn = '';
             updateButtons();
             refreshDelegatedWork();
             flushPendingResync();
@@ -2060,6 +2383,13 @@
 
             const stopBtn = el('stop-btn');
             if (stopBtn) stopBtn.addEventListener('click', stopStreaming);
+
+            // Coming back to the tab is a re-attach opportunity: the turn may
+            // have progressed, or the socket may have been suspended while
+            // hidden. Re-query the current turn and resume from the cursor.
+            document.addEventListener('visibilitychange', function () {
+                if (!document.hidden) resumeActiveTurn();
+            });
 
             const attachBtn = el('attach-btn');
             const attachInput = el('attach-input');
@@ -2318,7 +2648,9 @@
             state,
             addPendingFiles,
             applySessionConfig,
+            attachToTurn,
             bind,
+            detachStreaming,
             loadChatControls,
             flushPendingResync,
             refreshDelegatedWork,
@@ -2326,9 +2658,24 @@
             requestDelegatedResync,
             renderAttachmentPreviews,
             renderTranscript,
+            resumeActiveTurn,
             scrollToBottom,
             sendTurn,
-            setSessionId(value) { state.sessionId = value || ''; },
+            setSessionId(value) {
+                const next = value || '';
+                if (next !== state.sessionId) {
+                    // Switching conversations abandons this page's viewer.
+                    // Never abort the POST turn stream here: the session event
+                    // for a brand-new chat sets this id while sendTurn is live.
+                    detachAttachedStream();
+                    if (!state.postStreamActive) {
+                        state.currentTurnId = '';
+                        state.watchedTurnId = '';
+                        state.watchedTerminal = false;
+                    }
+                }
+                state.sessionId = next;
+            },
             setStatus,
             stopStreaming,
             updateAttachAvailability,

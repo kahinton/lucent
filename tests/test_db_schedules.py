@@ -529,7 +529,6 @@ class TestCreateSchedule:
             model="claude-sonnet-4",
             task_template={"key": "value"},
             sandbox_config={"image": "python:3.12"},
-            priority="high",
             timezone_str="US/Pacific",
             max_runs=10,
             created_by=str(test_user["id"]),
@@ -537,7 +536,6 @@ class TestCreateSchedule:
         assert s["description"] == "Every 10 minutes"
         assert s["agent_type"] == "security"
         assert s["model"] == "claude-sonnet-4"
-        assert s["priority"] == "high"
         assert s["max_runs"] == 10
 
     @pytest.mark.asyncio
@@ -666,10 +664,8 @@ class TestUpdateSchedule:
             str(schedule["id"]),
             org,
             description="Updated desc",
-            priority="urgent",
         )
         assert updated["description"] == "Updated desc"
-        assert updated["priority"] == "urgent"
 
     @pytest.mark.asyncio
     async def test_update_task_template(self, repo, schedule, test_organization):
@@ -838,30 +834,28 @@ class TestGetDueSchedules:
         assert any(d["id"] == s["id"] for d in due)
 
     @pytest.mark.asyncio
-    async def test_priority_ordering(self, repo, test_organization, db_pool):
-        """Due schedules are returned in priority order (urgent first)."""
+    async def test_ordering_by_next_run_at(self, repo, test_organization, db_pool):
+        """Due schedules are returned in next_run_at order."""
         org = str(test_organization["id"])
-        low = await repo.create_schedule(
-            title="Low", org_id=org, schedule_type="once", priority="low"
+        later = await repo.create_schedule(
+            title="Later", org_id=org, schedule_type="once"
         )
-        urgent = await repo.create_schedule(
-            title="Urgent", org_id=org, schedule_type="once", priority="urgent"
+        sooner = await repo.create_schedule(
+            title="Sooner", org_id=org, schedule_type="once"
         )
-        high = await repo.create_schedule(
-            title="High", org_id=org, schedule_type="once", priority="high"
-        )
-        # Backdate all to be due now
+        # Backdate both, with "sooner" further in the past.
         async with db_pool.acquire() as conn:
-            for s in [low, urgent, high]:
-                await conn.execute(
-                    "UPDATE schedules SET next_run_at = NOW() - interval '1 minute' WHERE id = $1",
-                    s["id"],
-                )
+            await conn.execute(
+                "UPDATE schedules SET next_run_at = NOW() - interval '1 minute' WHERE id = $1",
+                later["id"],
+            )
+            await conn.execute(
+                "UPDATE schedules SET next_run_at = NOW() - interval '5 minutes' WHERE id = $1",
+                sooner["id"],
+            )
         due = await repo.get_due_schedules(org)
         ids = [d["id"] for d in due]
-        # urgent should come before high, which should come before low
-        assert ids.index(urgent["id"]) < ids.index(high["id"])
-        assert ids.index(high["id"]) < ids.index(low["id"])
+        assert ids.index(sooner["id"]) < ids.index(later["id"])
 
     @pytest.mark.asyncio
     async def test_excludes_completed(self, repo, test_organization, db_pool):
@@ -1564,12 +1558,12 @@ class TestBuiltInScheduleEligibility:
             request_id = await conn.fetchval(
                 """
                 INSERT INTO requests (
-                    title, description, source, status, priority,
+                    title, description, source, status,
                     organization_id, created_by, approval_status, approved_at
                 )
                 VALUES (
                     'Already dispatched work', 'Work that dispatch handles',
-                    'user', 'in_progress', 'medium', $1::uuid, $2::uuid,
+                    'user', 'in_progress', $1::uuid, $2::uuid,
                     'approved', now()
                 )
                 RETURNING id
@@ -1581,11 +1575,11 @@ class TestBuiltInScheduleEligibility:
                 """
                 INSERT INTO tasks (
                     request_id, title, description, agent_type, status,
-                    priority, organization_id, requesting_user_id
+                    organization_id, requesting_user_id
                 )
                 VALUES (
                     $1::uuid, 'Running task', 'Dispatch should handle this',
-                    'code', 'running', 'medium', $2::uuid, $3::uuid
+                    'code', 'running', $2::uuid, $3::uuid
                 )
                 """,
                 str(request_id),

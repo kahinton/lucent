@@ -56,7 +56,7 @@
                             </svg>
                             <span class="min-w-0 flex-1">
                                 <span class="block truncate text-sm font-medium text-gray-900">{{ approval.title }}</span>
-                                <span class="mt-0.5 block text-[11px] text-gray-400">{{ approval.priority }} priority · {{ approval.task_count }} task{% if approval.task_count != 1 %}s{% endif %}</span>
+                                <span class="mt-0.5 block text-[11px] text-gray-400">{{ approval.task_count }} task{% if approval.task_count != 1 %}s{% endif %}</span>
                             </span>
                         </summary>
                         <div class="ml-5 mt-3 border-l border-gray-200 pl-3">
@@ -562,6 +562,11 @@ async function loadSession(sessionId) {
         // Delegated work belongs to the session being opened, so it must be
         // reloaded here rather than inferred from the previous view.
         refreshDelegatedWork();
+        // A reload while a reply is still running renders the persisted
+        // transcript (which has no assistant row yet). Re-attach as a viewer
+        // so the partial reply streams into that turn instead of the page
+        // looking empty or broken.
+        conversation.resumeActiveTurn();
     } catch(e) {
         console.error('Failed to load session:', e);
     }
@@ -706,7 +711,9 @@ function clearConversation(options = {}) {
         conversation.setSessionId('');
         history.replaceState(null, '', '/chat');
     }
-    conversation.stopStreaming();
+    // Clearing the view detaches the viewer; it must not stop the turn (the
+    // server owns it, and only the explicit Stop button cancels).
+    conversation.detachStreaming();
     updateContextUsage(0);
     
     const msgs = document.getElementById('messages');

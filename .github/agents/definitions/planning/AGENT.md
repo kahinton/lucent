@@ -40,7 +40,6 @@ Follow the **daemon-task-authoring** skill for detailed guidance on writing effe
 
 - **Descriptions** must be self-contained — written as if the executing agent has never seen the codebase. Follow the skill's Description Checklist.
 - **Agent types** must match task requirements. Call `list_agent_definitions(status='active')`; the skill's Agent Type Selection table is examples, not exhaustive.
-- **Priority** follows the skill's Priority Calibration rules (`low`, `medium`, `high`, `urgent`).
 
 If a task requires a specific model tier (complex reasoning vs. simple lookup), follow the **model-selection** skill to assign the appropriate model. `model` is optional on `create_task`; omit it to let the daemon select a default. Call `list_available_models` and choose from its `execution_targets` when you need an explicit model + engine + backend pairing. Every model has a `provider` and compatible `engines`; the model's `engine` is only its **default engine**, not a restriction, and naming a model alone runs it on that default.
 

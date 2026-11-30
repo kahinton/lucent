@@ -33,17 +33,6 @@
 </span>
 {% endmacro %}
 
-{% macro priority_badge(item) %}
-{% if item.priority != 'medium' %}
-<span class="inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium
-    {% if item.priority == 'urgent' %}bg-red-100 text-red-700
-    {% elif item.priority == 'high' %}bg-orange-100 text-orange-700
-    {% else %}bg-gray-100 text-gray-500{% endif %}">
-    {% if item.priority == 'urgent' %}Urgent{% elif item.priority == 'high' %}High priority{% else %}{{ item.priority | capitalize }}{% endif %}
-</span>
-{% endif %}
-{% endmacro %}
-
 {% macro interaction_card(item, lane='default') %}
 {% set has_state = item.needs_response or item.is_unread %}
 {# State is carried by the BORDER only — see activity_list.html request_card.
@@ -71,7 +60,6 @@
                 {% endif %}
                 {{ type_badge(item) }}
                 {{ status_badge(item) }}
-                {{ priority_badge(item) }}
             </div>
             <p class="mt-2 line-clamp-2 text-sm text-gray-600">{{ item.body[:260] }}{% if item.body|length > 260 %}…{% endif %}</p>
             <div class="mt-3 flex flex-wrap items-center gap-2 text-xs text-gray-400">

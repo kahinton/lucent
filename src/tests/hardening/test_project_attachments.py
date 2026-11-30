@@ -186,9 +186,9 @@ async def _seed_interaction(pool, org_id, user_id, title="handoff", project_id=N
     async with pool.acquire() as conn:
         return await conn.fetchval(
             """INSERT INTO user_interactions (organization_id, user_id, source,
-                                   interaction_type, status, priority, title, body,
+                                   interaction_type, status, title, body,
                                    project_id)
-               VALUES ($1, $2, 'daemon', 'handoff', 'open', 'medium', $3, 'body text', $4)
+               VALUES ($1, $2, 'daemon', 'handoff', 'open', $3, 'body text', $4)
                RETURNING id""",
             org_id,
             user_id,

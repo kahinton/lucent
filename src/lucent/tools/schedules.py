@@ -74,7 +74,6 @@ Args:
     reasoning_effort: Optional reasoning/thinking level for models that expose selectable levels.
     cron_expression: Cron expression (required if schedule_type is 'cron')
     interval_seconds: Seconds between runs (required if schedule_type is 'interval', min 60)
-    priority: 'low', 'medium', 'high', or 'urgent'
     max_runs: Optional limit on total number of runs (null = unlimited)
     sandbox_template_id: Optional UUID of a sandbox template to use when executing tasks
 
@@ -89,7 +88,6 @@ Returns: JSON with the created schedule including its ID and next_run_at."""
         reasoning_effort: str | None = None,
         cron_expression: str | None = None,
         interval_seconds: int | None = None,
-        priority: str = "medium",
         max_runs: int | None = None,
         sandbox_template_id: str | None = None,
     ) -> str:
@@ -108,8 +106,6 @@ Returns: JSON with the created schedule including its ID and next_run_at."""
             return json.dumps(
                 {"error": "interval_seconds must be >= 60 for 'interval' schedule_type"}
             )
-        if priority not in ("low", "medium", "high", "urgent"):
-            return json.dumps({"error": "priority must be 'low', 'medium', 'high', or 'urgent'"})
 
         # Validate cron expression syntax (basic format check)
         if cron_expression:
@@ -207,7 +203,6 @@ Returns: JSON with the created schedule including its ID and next_run_at."""
             reasoning_effort=reasoning_effort,
             cron_expression=cron_expression,
             interval_seconds=interval_seconds,
-            priority=priority,
             max_runs=max_runs,
             sandbox_template_id=sandbox_template_id,
             created_by=str(user_id),
@@ -388,7 +383,6 @@ Generate one with: python -c "import secrets; print(secrets.token_urlsafe(24))\"
         schedule_type: str | None = None,
         cron_expression: str | None = None,
         interval_seconds: int | None = None,
-        priority: str = "medium",
         actions_json: str | list | None = None,
         request_template_json: str | dict | None = None,
         review_instructions: str = "",
@@ -408,8 +402,6 @@ Generate one with: python -c "import secrets; print(secrets.token_urlsafe(24))\"
                 webhook_secret = validate_webhook_secret(webhook_secret)
             except ValueError as exc:
                 return json.dumps({"error": str(exc)})
-        if priority not in ("low", "medium", "high", "urgent"):
-            return json.dumps({"error": "priority must be 'low', 'medium', 'high', or 'urgent'"})
 
         if not schedule_type:
             schedule_type = "interval" if trigger_type == "schedule" else trigger_type
@@ -694,7 +686,6 @@ Generate one with: python -c "import secrets; print(secrets.token_urlsafe(24))\"
             agent_type=(actions[0].get("agent_type", "code") if actions else "code"),
             cron_expression=cron_expression,
             interval_seconds=interval_seconds,
-            priority=priority,
             created_by=str(user_id),
             trigger_type=trigger_type,
             actions=actions,
@@ -780,7 +771,6 @@ Returns: JSON with the updated workflow object."""
         workflow_id: str,
         title: str | None = None,
         description: str | None = None,
-        priority: str | None = None,
         review_instructions: str | None = None,
         actions_json: str | list | None = None,
         request_template_json: str | dict | None = None,
@@ -794,11 +784,6 @@ Returns: JSON with the updated workflow object."""
             return json.dumps({"error": "No organization context"})
         if not user_id:
             return json.dumps({"error": "No user context"})
-
-        if priority is not None and priority not in ("low", "medium", "high", "urgent"):
-            return json.dumps(
-                {"error": "priority must be 'low', 'medium', 'high', or 'urgent'"}
-            )
 
         from lucent.db.schedules import (
             TIME_BASED_SCHEDULE_TYPES,
@@ -873,8 +858,6 @@ Returns: JSON with the updated workflow object."""
             fields["title"] = title
         if description is not None:
             fields["description"] = description
-        if priority is not None:
-            fields["priority"] = priority
         if review_instructions is not None:
             fields["review_instructions"] = review_instructions
         if enabled is not None:

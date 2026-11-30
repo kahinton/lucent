@@ -1230,7 +1230,6 @@ async def scan_repo(request: Request):
             f"explore the working copy directly."
         ),
         source="user",
-        priority="high",
         created_by=str(user.id),
         org_id=str(user.organization_id),
         target_repo=repo_full_name,

@@ -219,6 +219,9 @@
             conversation.setStatus('');
             conversation.updateButtons();
             await conversation.refreshDelegatedWork();
+            // A reload while Lucent is still replying re-attaches as a viewer
+            // so the partial answer renders instead of an empty turn.
+            conversation.resumeActiveTurn();
         } catch (error) {
             const messages = document.getElementById('messages');
             messages.innerHTML = '';

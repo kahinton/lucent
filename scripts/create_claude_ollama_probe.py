@@ -107,7 +107,6 @@ async def main() -> None:
         title="Can the Mac remote run claude against a local Ollama model?",
         description=DESCRIPTION,
         source="user",
-        priority="high",
         created_by=user_id,
         task_specs=[
             {

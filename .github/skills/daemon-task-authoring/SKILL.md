@@ -1,6 +1,6 @@
 ---
 name: daemon-task-authoring
-description: 'Turn a user's durable-work intent into a complete request, then either hand decomposition to the daemon or author the task breakdown yourself. Use for queued work, goal-linked work, task authoring, priority calibration, or task validation failures.'
+description: 'Turn a user's durable-work intent into a complete request, then either hand decomposition to the daemon or author the task breakdown yourself. Use for queued work, goal-linked work, task authoring, or task validation failures.'
 ---
 
 # Durable Work and Daemon Task Authoring
@@ -16,7 +16,7 @@ recorded on the request so the answer cannot drift later.
 
 For the full authoring procedure — plan shape, entry fields, sequencing rules,
 and description standards — follow the **request-decomposition** skill. This
-skill covers intent classification, priority, and validation failures.
+skill covers intent classification and validation failures.
 
 ## Conversation Path: Activate Durable Work
 
@@ -40,7 +40,7 @@ Tentative brainstorming and questions about what is possible are not authorizati
 
 ### 3. Create a Complete Request
 
-Write a clear title (under 80 characters), a self-contained description, and calibrated priority. Include the desired outcome, available context, constraints, and the evidence that will establish completion. For code work, set `target_repo` and narrow with `target_paths` when known.
+Write a clear title (under 80 characters) and a self-contained description. Include the desired outcome, available context, constraints, and the evidence that will establish completion. For code work, set `target_repo` and narrow with `target_paths` when known.
 
 When a request advances an active structured goal milestone, pass that goal and milestone to `create_request`. Otherwise link the request to the relevant goal after creation.
 
@@ -51,7 +51,6 @@ create_request(
   title="Short title for the work",
   description="Full instructions — everything the daemon needs to do.",
   source="user",
-  priority="medium",
   target_repo="owner/repo",
   target_paths=["relevant/path"]
 )
@@ -94,9 +93,9 @@ For each task within a request, follow these steps:
 1. **Define the goal** — State the single, specific outcome this task must produce. One task = one deliverable.
 2. **Write the description** — Follow the [Description Checklist](#description-checklist). The description must be self-contained — an agent reading only this should know exactly what to do.
 3. **Choose agent_type** — Pick a name returned by `list_agent_definitions(status='active')` (the [Agent Type Selection](#agent-type-selection) table gives examples). If it edits files → `code`. If it reads and synthesizes → `research`.
-4. **Set priority and size** — Use [Priority Calibration](#priority-calibration) for priority. Ensure the task fits within a single 3600-second session (see [Task Size](#task-size)); decompose if too large.
+4. **Size the task** — Ensure the task fits within a single 3600-second session (see [Task Size](#task-size)); decompose if too large.
 5. **Add context** — Include specific file paths, search terms, constraints, and references to prior task results stored in memory. Omit nothing the agent would need.
-6. **Submit** — Call `create_task(request_id=..., title=..., description=..., agent_type=..., model=..., priority=..., sequence_order=..., backend_id=..., remote_target_id=...)`. `model` is optional: omit it and the daemon selects a default. Set it only when the task clearly needs a specialized capability (see the model-selection skill). Normal tasks use the parent request's `backend_id` and `requested_model`; request-level pins are authoritative and cannot be replaced by a task-level default (decision steps ignore them). To run work on a coding engine, choose an `execution_targets` row from `list_available_models` and set both its `model` and `backend_id`; naming the model alone uses its `default_engine` instead. Do not assume a model is pinned to one engine — the model's `engine` is its default, and any compatible engine is selectable through that engine's backend.
+6. **Submit** — Call `create_task(request_id=..., title=..., description=..., agent_type=..., model=..., sequence_order=..., backend_id=..., remote_target_id=...)`. `model` is optional: omit it and the daemon selects a default. Set it only when the task clearly needs a specialized capability (see the model-selection skill). Normal tasks use the parent request's `backend_id` and `requested_model`; request-level pins are authoritative and cannot be replaced by a task-level default (decision steps ignore them). To run work on a coding engine, choose an `execution_targets` row from `list_available_models` and set both its `model` and `backend_id`; naming the model alone uses its `default_engine` instead. Do not assume a model is pinned to one engine — the model's `engine` is its default, and any compatible engine is selectable through that engine's backend.
 
 ### Where the Task Runs
 
@@ -268,17 +267,6 @@ Decision models are never valid for chat or normal code/research tasks. They
 also do not appear in `execution_targets`; `decision_models` is their dedicated
 selection list.
 
-## Priority Calibration
-
-| Priority | When to use |
-|----------|------------|
-| `urgent` | Critical and time-sensitive; dispatches ahead of `high` |
-| `high` | Blocking other work, user-requested, or a bug fix |
-| `medium` | Normal development work (default) |
-| `low` | Cleanup, exploration, nice-to-have |
-
-The daemon dispatches a bounded number of tasks per cycle, highest priority first.
-
 ## Task Size
 
 Tasks must complete within a single 3600-second session. If a task is too large, decompose it:
@@ -294,9 +282,9 @@ Task 3 (code): "Run the new tests and fix any failures."
 
 ### Parallel Pattern (independent tasks, same cycle)
 ```
-Task A (code, high): "Fix the SQL injection vulnerability in the search module"
-Task B (documentation, low): "Update README with the new API endpoints"
-Task C (research, medium): "Investigate connection pool sizing best practices"
+Task A (code): "Fix the SQL injection vulnerability in the search module"
+Task B (documentation): "Update README with the new API endpoints"
+Task C (research): "Investigate connection pool sizing best practices"
 ```
 
 ## Validation

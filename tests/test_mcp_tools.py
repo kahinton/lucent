@@ -2216,7 +2216,6 @@ class TestCreateDaemonTask:
         assert "daemon-task" in result["tags"]
         assert "pending" in result["tags"]
         assert "code" in result["tags"]  # default agent_type
-        assert "medium" in result["tags"]  # default priority
 
     async def test_create_task_with_options(self, mcp_tools, auth_user, clean_test_data):
         """Test creating a daemon task with custom options."""
@@ -2227,7 +2226,6 @@ class TestCreateDaemonTask:
             {
                 "description": f"{prefix} Research API patterns",
                 "agent_type": "research",
-                "priority": "high",
                 "context": "Focus on REST best practices",
                 "tags": ["api"],
             },
@@ -2235,9 +2233,8 @@ class TestCreateDaemonTask:
 
         assert "id" in result
         assert "research" in result["tags"]
-        assert "high" in result["tags"]
         assert "api" in result["tags"]
-        assert result["importance"] == 8  # high priority = 8
+        assert result["importance"] == 5
 
     async def test_create_task_invalid_agent_type(self, mcp_tools, auth_user):
         """Test that invalid agent_type returns an error."""
@@ -2252,20 +2249,6 @@ class TestCreateDaemonTask:
 
         assert "error" in result
         assert "agent_type" in result["error"].lower()
-
-    async def test_create_task_invalid_priority(self, mcp_tools, auth_user):
-        """Test that invalid priority returns an error."""
-        result = await _call(
-            mcp_tools,
-            "create_daemon_task",
-            {
-                "description": "Should fail",
-                "priority": "critical",
-            },
-        )
-
-        assert "error" in result
-        assert "priority" in result["error"].lower()
 
     async def test_create_task_requires_auth(self, mcp_tools):
         """Test that task creation requires authentication."""

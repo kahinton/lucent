@@ -67,7 +67,6 @@ create_request(
     title="Short title for the work",
     description="Full instructions — everything needed to do it.",
     source="user",
-    priority="medium",
     target_repo="owner/repo",       # for code work
     target_paths=["relevant/path"],
 )
@@ -107,7 +106,6 @@ create_request(
     title="Add request decomposition control",
     description="Explain the desired outcome, constraints, and evidence of completion.",
     source="user",
-    priority="high",
     target_repo="owner/repo",
     task_plan=[
         {
@@ -140,7 +138,7 @@ create_request(
 
 Every entry accepts the same fields as `create_task`:
 
-`title`, `description`, `agent_type`, `sequence_order`, `priority`, `model`,
+`title`, `description`, `agent_type`, `sequence_order`, `model`,
 `reasoning_effort`, `sandbox_template_id`, `sandbox_overrides`,
 `output_contract`, `task_kind`, `execution_config`, `decision_config`,
 `fusion_config`, `backend_id`, `remote_target_id`

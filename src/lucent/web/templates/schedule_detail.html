@@ -473,11 +473,7 @@
                             <label class="block text-sm font-medium text-gray-700 mb-1">Instructions</label>
                             <textarea name="action_prompt" rows="4" required class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">{{ action.description or '' }}</textarea>
                         </div>
-                        <div class="mt-4 grid gap-4 md:grid-cols-3">
-                            <div>
-                                <label class="block text-sm font-medium text-gray-700 mb-1">Priority</label>
-                                <select name="action_priority" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">{% for priority in ['low', 'medium', 'high', 'urgent'] %}<option value="{{ priority }}" {% if priority == (action.priority or sched.priority) %}selected{% endif %}>{{ priority|capitalize }}</option>{% endfor %}</select>
-                            </div>
+                        <div class="mt-4 grid gap-4 md:grid-cols-2">
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1 step-model-label">Model override</label>
                                 <select name="action_model" class="step-model w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
@@ -737,7 +733,6 @@ document.getElementById('add-workflow-step')?.addEventListener('click', () => {
     step.querySelector('input[name="action_stage"]').value = Math.max(...stages) + 1;
     step.querySelector('select[name="action_model"]').value = '';
     step.querySelector('select[name="action_reasoning_effort"]').innerHTML = '<option value="">Provider default</option>';
-    step.querySelector('select[name="action_priority"]').value = 'medium';
     step.querySelector('select[name="action_sandbox_template_id"]').value = '';
     step.querySelector('input[name="action_timeout_seconds"]').value = '';
     step.querySelector('input[name="action_repo_url"]').value = '';

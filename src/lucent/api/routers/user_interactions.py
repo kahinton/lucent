@@ -36,7 +36,6 @@ class InteractionCreateBody(BaseModel):
         default="message",
         pattern=r"^(message|clarification|review|decision|workflow_output|handoff)$",
     )
-    priority: str = Field(default="medium", pattern=r"^(low|medium|high|urgent)$")
     requires_response: bool = False
     response_prompt: str | None = None
     metadata: dict[str, Any] | None = None
@@ -103,7 +102,6 @@ async def create_handoff(
             body=body.body,
             source=body.source,
             interaction_type=body.interaction_type,
-            priority=body.priority,
             requires_response=body.requires_response,
             response_prompt=body.response_prompt,
             metadata=body.metadata or {},

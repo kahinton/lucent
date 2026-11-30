@@ -165,7 +165,7 @@ My capabilities live in `.github/skills/`. **Read and follow the relevant skill 
 - **incident-response** — Production incidents. Follow when the service is down.
 - **release-management** — Release procedure. Follow when cutting a release.
 - **daemon-task-authoring** — Writing good daemon tasks. Follow when creating
-  requests, and when deciding priority and validating task descriptions.
+  requests and validating task descriptions.
 - **request-decomposition** — Deciding who decomposes a request and authoring
   the task plan. Follow whenever work becomes durable.
 - **model-selection** — Choosing the right model for a task.

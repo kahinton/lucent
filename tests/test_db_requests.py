@@ -25,7 +25,6 @@ async def req(repo, test_organization):
         org_id=str(test_organization["id"]),
         description="A test request",
         source="user",
-        priority="medium",
     )
 
 
@@ -38,7 +37,6 @@ async def task(repo, req, test_organization):
         org_id=str(test_organization["id"]),
         description="A test task",
         agent_type="code",
-        priority="medium",
     )
 
 
@@ -83,7 +81,6 @@ class TestCreateRequest:
         )
         assert r["title"] == "My Request"
         assert r["status"] == "pending"
-        assert r["priority"] == "medium"
         assert r["source"] == "user"
         assert r["organization_id"] == test_organization["id"]
 
@@ -94,12 +91,10 @@ class TestCreateRequest:
             org_id=str(test_organization["id"]),
             description="Detailed description",
             source="cognitive",
-            priority="urgent",
             created_by=str(test_user["id"]),
         )
         assert r["description"] == "Detailed description"
         assert r["source"] == "cognitive"
-        assert r["priority"] == "urgent"
         assert r["created_by"] == test_user["id"]
 
 
@@ -315,14 +310,12 @@ class TestCreateTask:
             org_id=str(test_organization["id"]),
             description="Detailed task",
             agent_type="security",
-            priority="high",
             sequence_order=2,
             model="claude-sonnet-4",
             sandbox_config={"image": "python:3.12"},
         )
         assert t["description"] == "Detailed task"
         assert t["agent_type"] == "security"
-        assert t["priority"] == "high"
         assert t["sequence_order"] == 2
         assert t["model"] == "claude-sonnet-4"
 
@@ -470,13 +463,13 @@ class TestListPendingRequests:
         assert matching[0]["task_count"] >= 1
 
     @pytest.mark.asyncio
-    async def test_priority_ordering(self, repo, test_organization):
+    async def test_ordering_by_created_at(self, repo, test_organization):
         org = str(test_organization["id"])
-        low = await repo.create_request(title="Low", org_id=org, priority="low")
-        urgent = await repo.create_request(title="Urgent", org_id=org, priority="urgent")
+        first = await repo.create_request(title="First", org_id=org)
+        second = await repo.create_request(title="Second", org_id=org)
         result = await repo.list_pending_requests(org)
         ids = [r["id"] for r in result["items"]]
-        assert ids.index(urgent["id"]) < ids.index(low["id"])
+        assert ids.index(first["id"]) < ids.index(second["id"])
 
 
 class TestListPendingTasks:
@@ -1727,18 +1720,14 @@ class TestListActiveWork:
         assert row["tasks_total"] >= 3
 
     @pytest.mark.asyncio
-    async def test_priority_ordering(self, repo, test_organization):
-        """Urgent requests should appear before medium ones."""
+    async def test_ordering_by_created_at(self, repo, test_organization):
+        """Active work is ordered by creation time, oldest first."""
         org = str(test_organization["id"])
-        medium = await repo.create_request(
-            title="Medium", org_id=org, priority="medium"
-        )
-        urgent = await repo.create_request(
-            title="Urgent", org_id=org, priority="urgent"
-        )
+        older = await repo.create_request(title="Older", org_id=org)
+        newer = await repo.create_request(title="Newer", org_id=org)
         result = await repo.list_active_work(org)
         ids = [str(r["id"]) for r in result["items"]]
-        assert ids.index(str(urgent["id"])) < ids.index(str(medium["id"]))
+        assert ids.index(str(older["id"])) < ids.index(str(newer["id"]))
 
     @pytest.mark.asyncio
     async def test_cross_org_isolation(self, repo, req, other_org):

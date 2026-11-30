@@ -181,7 +181,6 @@ class RequestCreate(BaseModel):
     title: str = Field(..., min_length=1, max_length=256)
     description: str | None = None
     source: str = Field(default="user", pattern=REQUEST_SOURCE_PATTERN)
-    priority: str = Field(default="medium", pattern=r"^(low|medium|high|urgent)$")
     dependency_policy: str = Field(
         default="strict", pattern=r"^(strict|permissive)$"
     )
@@ -224,7 +223,6 @@ class TaskCreate(BaseModel):
     agent_type: str | None = None
     agent_definition_id: str | None = None
     parent_task_id: str | None = None
-    priority: str = Field(default="medium", pattern=r"^(low|medium|high|urgent)$")
     sequence_order: int = Field(default=0, ge=0)
     model: str | None = None
     reasoning_effort: str | None = Field(default=None, max_length=64)
@@ -341,7 +339,6 @@ async def create_request(
         title=body.title,
         description=body.description,
         source=body.source,
-        priority=body.priority,
         created_by=str(user.id),
         org_id=str(user.organization_id),
         dependency_policy=body.dependency_policy,
@@ -972,7 +969,6 @@ async def create_task(
             agent_type=body.agent_type,
             agent_definition_id=body.agent_definition_id,
             parent_task_id=body.parent_task_id,
-            priority=body.priority,
             sequence_order=body.sequence_order,
             model=body.model,
             reasoning_effort=body.reasoning_effort,

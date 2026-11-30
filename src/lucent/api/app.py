@@ -306,6 +306,13 @@ async def lifespan(app: FastAPI):
             from lucent.services.subagent_reports import subagent_report_service
 
             await subagent_report_service.start(database_url)
+            # Server-owned chat turns: the executor owns each turn's asyncio
+            # task, so a turn outlives the HTTP connection that submitted it.
+            # It must run in this process (the interaction broker and engine
+            # approvals are in-process).
+            from lucent.services.chat_turns import chat_turn_executor
+
+            await chat_turn_executor.start()
             from lucent.db import get_pool as _get_pool_for_secrets
 
             _secret_pool = await _get_pool_for_secrets()
@@ -352,6 +359,26 @@ async def lifespan(app: FastAPI):
     # Sync built-in skills from .github/skills/ into the DB
     await _sync_built_in_definitions()
 
+    # Startup reconciliation for server-owned chat turns. This must run once,
+    # before the app accepts traffic, and only after the pool, secret provider,
+    # runtime settings and model registry are ready (all initialized above).
+    # Every turn left queued/running by the previous process ends this call
+    # either resumed or finalized as interrupted — never still "generating".
+    # A failure here is logged and must not stop the API from booting.
+    if database_url:
+        try:
+            from lucent.db import get_pool as _get_pool_for_turns
+            from lucent.services.chat_turns import chat_turn_executor
+
+            _turns_pool = await _get_pool_for_turns()
+            if _turns_pool is not None:
+                await chat_turn_executor.reconcile_on_startup(_turns_pool)
+        except Exception:
+            logger.exception(
+                "Chat turn startup reconciliation failed; the API will start, "
+                "but leftover turns may not have been finalized"
+            )
+
     # Start daemon-independent server-side system schedule runner. Boot
     # tenant context for the seeding/runner paths is managed inside
     # system_schedules (system-infra scope around DB work, cleared before
@@ -393,6 +420,14 @@ async def lifespan(app: FastAPI):
         from lucent.services.subagent_reports import subagent_report_service
 
         await subagent_report_service.stop()
+        # Gracefully stop in-flight chat turns while the database pool is open:
+        # each turn's event log drains and checkpoints its last completed step,
+        # partial text is persisted, and the row is marked interrupted (the
+        # next boot resumes from that checkpoint). Bounded by the executor's
+        # shutdown budget so the container's stop timeout is not exceeded.
+        from lucent.services.chat_turns import chat_turn_executor
+
+        await chat_turn_executor.stop()
         # Close the process-wide file storage registry (and any Azure
         # credential/client it lazily created) before the process exits.
         from lucent.storage.providers import close_file_storage_registry

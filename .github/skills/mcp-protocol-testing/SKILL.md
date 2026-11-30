@@ -57,8 +57,8 @@ Procedures for validating Lucent's MCP tool implementations, testing edge cases,
 | `get_tag_suggestions` | `query`, `limit` (max 25) | Partial match behavior |
 | `get_current_user_context` | (none) | Auth context extraction |
 | `share_memory` / `unshare_memory` | `memory_id` | Team mode only (conditional registration) |
-| `create_daemon_task` | `description`, `agent_type`, `priority` | Creates a task in the tasks table (not a memory) |
-| `create_request` | `title`, `description`, `source`, `priority` | Creates a request in the pending queue |
+| `create_daemon_task` | `description`, `agent_type` | Creates a task in the tasks table (not a memory) |
+| `create_request` | `title`, `description`, `source` | Creates a request in the pending queue |
 
 ## Testing Procedures
 
@@ -154,13 +154,11 @@ Test `get_memories` with mixed valid/invalid IDs:
 `create_request` creates a request in the pending queue:
 - Verify request appears in `GET /api/requests?status=pending`
 - Verify `source` field is preserved (`user`, `cognitive`, `api`, `schedule`)
-- Verify `priority` is preserved
 - Test with all source types
 
 `create_daemon_task` creates a task in the tasks table:
 - Verify task appears linked to its parent request
 - Verify `agent_type` matches an active agent definition
-- Verify `priority` is stored
 - Test with optional `context` and `tags` parameters
 
 ## Running the Test Suite

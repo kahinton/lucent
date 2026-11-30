@@ -449,7 +449,6 @@ def _build_task_text(task: dict) -> str:
         f"Request: {task.get('request_title') or 'unknown'}",
         f"Task ID: {task.get('id')}",
         f"Agent type: {task.get('agent_type') or 'general'}",
-        f"Priority: {task.get('priority') or 'medium'}",
         "",
         "## Description",
         "",

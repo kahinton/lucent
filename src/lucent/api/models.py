@@ -1257,7 +1257,6 @@ class DaemonTaskCreate(BaseModel):
         default="code",
         description="Agent type: research, code, memory, reflection, documentation, planning",
     )
-    priority: str = Field(default="medium", description="Priority: low, medium, high")
     context: str | None = Field(default=None, description="Additional context for the agent")
     tags: list[str] | None = Field(default=None, description="Extra tags for categorization")
 
@@ -1268,7 +1267,6 @@ class DaemonTaskResponse(BaseModel):
     id: UUID
     description: str
     agent_type: str
-    priority: str
     status: str  # pending, claimed, completed, failed
     tags: list[str]
     created_at: datetime

@@ -70,7 +70,7 @@ async def test_seed_system_schedules_excludes_retired_procedure_cleanup(monkeypa
     assert shadow_row[3] == "memory"
     assert shadow_row[4] == "interval"
     assert shadow_row[5] == daemon_module.SHADOW_FORGET_SCORING_MINUTES * 60
-    assert shadow_row[9] == daemon_module.SHADOW_FORGET_SCORING_PROMPT
+    assert shadow_row[8] == daemon_module.SHADOW_FORGET_SCORING_PROMPT
 
 
 @pytest.mark.asyncio
@@ -128,7 +128,7 @@ async def test_seed_system_schedules_refreshes_existing_prompts(monkeypatch):
         row for row in updates if row[2].startswith("Autonomous planning cycle")
     ]
     assert len(cognitive_updates) == 1
-    assert json.loads(cognitive_updates[0][9])["allow_concurrent"] is True
+    assert json.loads(cognitive_updates[0][8])["allow_concurrent"] is True
 
     vitality_updates = [row for row in updates if row[2].startswith("Server-side memory vitality scorer")]
     assert vitality_updates == []

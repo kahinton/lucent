@@ -140,9 +140,9 @@ async def _seed_interaction(pool, org_id, user_id, title="handoff", project_id=N
     async with pool.acquire() as conn:
         return await conn.fetchval(
             """INSERT INTO user_interactions (organization_id, user_id, source,
-                                   interaction_type, status, priority, title, body,
+                                   interaction_type, status, title, body,
                                    project_id)
-               VALUES ($1, $2, 'daemon', 'handoff', 'open', 'medium', $3, 'body text', $4)
+               VALUES ($1, $2, 'daemon', 'handoff', 'open', $3, 'body text', $4)
                RETURNING id""",
             org_id,
             user_id,
@@ -161,8 +161,8 @@ async def _seed_null_user_row(pool, org_id, title="legacy null-user row"):
     async with pool.acquire() as conn:
         return await conn.fetchval(
             """INSERT INTO user_interactions (organization_id, user_id, source,
-                                   interaction_type, status, priority, title, body)
-               VALUES ($1, NULL, 'daemon', 'handoff', 'open', 'medium', $2, 'body text')
+                                   interaction_type, status, title, body)
+               VALUES ($1, NULL, 'daemon', 'handoff', 'open', $2, 'body text')
                RETURNING id""",
             org_id,
             title,

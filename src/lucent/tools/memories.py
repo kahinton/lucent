@@ -1998,7 +1998,6 @@ Returns:
     async def create_daemon_task(
         description: str,
         agent_type: str = "code",
-        priority: str = "medium",
         context: str | None = None,
         tags: list[str] | None = None,
     ) -> str:
@@ -2011,7 +2010,6 @@ Returns:
             description: What the daemon should do. Be specific and actionable.
             agent_type: Type of agent to handle the task. One of: research, code,
                 memory, reflection, documentation, planning. Default: code.
-            priority: Task priority. One of: low, medium, high. Default: medium.
             context: Optional additional context or constraints for the agent.
             tags: Optional extra tags for categorization.
 
@@ -2026,17 +2024,11 @@ Returns:
             "documentation",
             "planning",
         }
-        valid_priorities = {"low", "medium", "high"}
 
         if agent_type not in valid_agent_types:
             return _error_response(
                 f"Invalid agent_type '{agent_type}'. Must be one of:"
                 f" {', '.join(sorted(valid_agent_types))}"
-            )
-        if priority not in valid_priorities:
-            return _error_response(
-                f"Invalid priority '{priority}'. Must be one of:"
-                f" {', '.join(sorted(valid_priorities))}"
             )
 
         try:
@@ -2046,7 +2038,7 @@ Returns:
                 return _error_response("Authentication required")
 
             # Build tags
-            memory_tags = ["daemon-task", "daemon", "pending", agent_type, priority]
+            memory_tags = ["daemon-task", "daemon", "pending", agent_type]
             if tags:
                 memory_tags.extend(tags)
 
@@ -2065,7 +2057,7 @@ Returns:
                 type="technical",
                 content=description,
                 tags=memory_tags,
-                importance={"low": 3, "medium": 5, "high": 8}.get(priority, 5),
+                importance=5,
                 metadata=metadata,
                 user_id=user_id,
                 organization_id=org_id,

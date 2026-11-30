@@ -512,7 +512,6 @@ POST /api/requests
 {
   "title": "Audit authentication module",
   "description": "Review for timing attacks and session fixation",
-  "priority": "high",
   "source": "user"
 }
 ```
@@ -521,7 +520,6 @@ POST /api/requests
 |-------|------|----------|-------------|
 | `title` | string | yes | Short description of the work |
 | `description` | string | no | Detailed instructions |
-| `priority` | string | no | `low`, `medium` (default), `high`, `urgent` |
 | `source` | string | no | `user` (default), `cognitive`, `api`, `daemon`, `schedule` |
 | `dependency_policy` | string | no | `strict` (default) or `permissive` — controls whether later tasks are blocked when a predecessor fails |
 | `backend_id` | string | no | Coding-engine backend pin for every normal task created from this request. Request-level pins are authoritative over a task's `backend_id`; decision-step tasks ignore them. For a local-provider backend (Ollama / LM Studio), `requested_model` is required unless the backend config carries a `model`. |
@@ -610,7 +608,6 @@ POST /api/requests/{request_id}/tasks
   "title": "Security review",
   "description": "Check auth.py for timing attacks",
   "agent_type": "code",
-  "priority": "high",
   "model": "enabled-model-id",
   "sandbox_template_id": "uuid-of-template",
   "output_contract": {
@@ -636,7 +633,6 @@ POST /api/requests/{request_id}/tasks
 | `agent_definition_id` | UUID | no | Explicit approved agent definition; takes precedence over `agent_type`. |
 | `model` | string | no | LLM model override. Omit to let the daemon select a default. |
 | `reasoning_effort` | string | no | Reasoning/thinking level. Requires `model` and must be one of that model's allowed values. |
-| `priority` | string | no | `low`, `medium`, `high`, `urgent` |
 | `sequence_order` | int | no | Execution order (0-based, lower runs first) |
 | `parent_task_id` | UUID | no | Parent task ID for sub-tasks |
 | `sandbox_template_id` | UUID | no | Sandbox template for isolated execution |
@@ -719,7 +715,7 @@ Output contracts let you require structured results from tasks. The daemon valid
 GET /api/requests/queue/pending
 ```
 
-Returns tasks with `status = 'pending'`, ordered by priority and creation time.
+Returns tasks with `status = 'pending'`, ordered by sequence order and creation time.
 
 ### Queue Management
 
@@ -947,7 +943,6 @@ admin/owner, the daemon service user, or an API key with `daemon-tasks` scope.
   "body": "The workflow is ready to continue but needs the target environment.",
   "source": "workflow",
   "interaction_type": "clarification",
-  "priority": "high",
   "requires_response": true,
   "response_prompt": "Which environment should this deploy to?",
   "dedupe_key": "deploy-target:request-uuid",
@@ -1016,7 +1011,6 @@ POST /api/workflows
   "schedule_type": "cron",
   "cron_expression": "0 9 * * 1",
   "timezone": "US/Eastern",
-  "priority": "medium",
   "request_template": {
     "title_prefix": "[Scheduled]",
     "title": "{workflow_title}",
@@ -1048,7 +1042,6 @@ POST /api/workflows
 | `actions` | array | no | Ordered action templates. Empty creates one legacy-style task. |
 | `review_instructions` | string | no | Reviewer checklist appended to generated request descriptions |
 | `webhook_secret` | string | webhook only | Shared secret; Lucent stores only its hash |
-| `priority` | string | no | `low`, `medium`, `high`, `urgent` |
 | `max_runs` | int | schedule only | Stop after N scheduled runs (≥ 1) |
 | `expires_at` | datetime | schedule only | Schedule expiration time |
 

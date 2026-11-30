@@ -352,7 +352,6 @@ async def _create_request_review_task(daemon, request_id: str, request_data: dic
                 'claim was lost), perform the ordinary post-completion review '
                 'and treat the pre-screen above as advisory.'
             ),
-            priority=request_data.get('priority', 'medium'),
             sequence_order=10000000,
             requesting_user_id=requesting_user_id,
         )
@@ -497,7 +496,7 @@ Memories and review prose do not satisfy this requirement. If the research outco
             "WARN",
         )
         return None
-    review_task = await runtime.RequestAPI.create_task(request_id=request_id, title=runtime.REQUEST_REVIEW_TASK_TITLE, agent_type=agent_type, description=review_description, priority=request_data.get('priority', 'medium'), sequence_order=10000000, model=review_model, requesting_user_id=requesting_user_id)
+    review_task = await runtime.RequestAPI.create_task(request_id=request_id, title=runtime.REQUEST_REVIEW_TASK_TITLE, agent_type=agent_type, description=review_description, sequence_order=10000000, model=review_model, requesting_user_id=requesting_user_id)
     if review_task:
         if outcome.verdict != 'skipped' and prescreen_block:
             await runtime.RequestAPI.add_event(

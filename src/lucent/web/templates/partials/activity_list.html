@@ -21,17 +21,6 @@
 </span>
 {% endmacro %}
 
-{% macro priority_badge(req) %}
-{% if req.priority != 'medium' %}
-<span class="px-2 py-0.5 rounded text-xs
-    {% if req.priority == 'urgent' %}bg-red-100 text-red-700
-    {% elif req.priority == 'high' %}bg-orange-100 text-orange-700
-    {% else %}bg-gray-100 text-gray-500{% endif %}">
-    {{ req.priority }}
-</span>
-{% endif %}
-{% endmacro %}
-
 {% macro source_badge(req) %}
 {# A background request's `source` says "the machine", never which job. When
    the resolved origin has ancestry, name the nearest ancestor instead of a
@@ -135,7 +124,6 @@
                 {% if req.approval_status == 'rejected' %}
                 <span class="px-2 py-0.5 rounded text-xs bg-red-200 text-red-800 font-medium">rejected</span>
                 {% endif %}
-                {{ priority_badge(req) }}
                 {{ source_badge(req) }}
                 {{ output_badge(req) }}
             </div>
@@ -162,7 +150,6 @@
                     <span class="w-1.5 h-1.5 rounded-full bg-pink-500"></span>
                     Needs approval
                 </span>
-                {{ priority_badge(req) }}
                 {{ source_badge(req) }}
             </div>
             {% if req.description %}

@@ -39,7 +39,6 @@ ALLOWED_SCHEDULE_COLUMNS = frozenset(
         "cron_expression",
         "interval_seconds",
         "next_run_at",
-        "priority",
         "timezone",
         "max_runs",
         "expires_at",
@@ -248,7 +247,6 @@ def _default_workflow_action(
     reasoning_effort: str | None = None,
     task_template: dict | None = None,
     prompt: str = "",
-    priority: str = "medium",
     sandbox_config: dict | str | None = None,
     sandbox_template_id: str | None = None,
 ) -> dict:
@@ -267,7 +265,6 @@ def _default_workflow_action(
         "agent_type": agent_type or "code",
         "model": model,
         "reasoning_effort": reasoning_effort,
-        "priority": priority or "medium",
         "sequence_order": 0,
     }
     if sandbox_template_id:
@@ -301,7 +298,6 @@ def workflow_actions_for_schedule(sched: dict) -> list[dict]:
             or "Run this workflow action and record any user-visible outputs.",
         )
         action.setdefault("agent_type", sched.get("agent_type") or "code")
-        action.setdefault("priority", sched.get("priority") or "medium")
         action.setdefault("sequence_order", idx)
         normalized.append(action)
 
@@ -316,7 +312,6 @@ def workflow_actions_for_schedule(sched: dict) -> list[dict]:
             reasoning_effort=sched.get("reasoning_effort"),
             task_template=_json_object(sched.get("task_template")),
             prompt=sched.get("prompt") or "",
-            priority=sched.get("priority") or "medium",
             sandbox_config=sched.get("sandbox_config"),
             sandbox_template_id=str(sched["sandbox_template_id"])
             if sched.get("sandbox_template_id")
@@ -718,7 +713,6 @@ class ScheduleRepository:
         schedule_type: str,
         interval_seconds: int | None = None,
         cron_expression: str | None = None,
-        priority: str = "low",
         prompt: str = "",
         created_by: str | None = None,
         trigger_config: dict | None = None,
@@ -755,7 +749,6 @@ class ScheduleRepository:
                     agent_type=agent_type,
                     task_template={},
                     prompt=prompt,
-                    priority=priority,
                 )
             ]
 
@@ -774,13 +767,12 @@ class ScheduleRepository:
                            schedule_type = $5,
                            interval_seconds = $6,
                            cron_expression = $7,
-                           priority = $8,
-                           prompt = $9,
-                                                     trigger_type = $10,
-                                                     trigger_config = ($11::text)::jsonb,
-                                                     request_template = ($12::text)::jsonb,
-                                                     actions = ($13::text)::jsonb,
-                                                     review_instructions = $14,
+                           prompt = $8,
+                                                     trigger_type = $9,
+                                                     trigger_config = ($10::text)::jsonb,
+                                                     request_template = ($11::text)::jsonb,
+                                                     actions = ($12::text)::jsonb,
+                                                     review_instructions = $13,
                            updated_at = NOW()
                        WHERE id = $1::uuid AND organization_id = $2::uuid
                          AND is_system = true
@@ -792,7 +784,6 @@ class ScheduleRepository:
                     schedule_type,
                     interval_seconds,
                     cron_expression,
-                    priority,
                     prompt,
                     trigger_type,
                     json.dumps(trigger_config),
@@ -813,12 +804,12 @@ class ScheduleRepository:
             row = await conn.fetchrow(
                 """INSERT INTO schedules
                    (title, organization_id, description, agent_type, schedule_type,
-                    interval_seconds, cron_expression, next_run_at, priority, prompt,
+                    interval_seconds, cron_expression, next_run_at, prompt,
                           created_by, is_system, trigger_type, trigger_config,
                           request_template, actions, review_instructions)
-                         VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9, $10,
-                              $11::uuid, true, $12, ($13::text)::jsonb,
-                              ($14::text)::jsonb, ($15::text)::jsonb, $16)
+                         VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9,
+                              $10::uuid, true, $11, ($12::text)::jsonb,
+                              ($13::text)::jsonb, ($14::text)::jsonb, $15)
                    RETURNING *""",
                 title,
                 org_id,
@@ -828,7 +819,6 @@ class ScheduleRepository:
                 interval_seconds,
                 cron_expression,
                 next_run_at,
-                priority,
                 prompt,
                 created_by,
                 trigger_type,
@@ -856,7 +846,6 @@ class ScheduleRepository:
         cron_expression: str | None = None,
         interval_seconds: int | None = None,
         next_run_at: datetime | None = None,
-        priority: str = "medium",
         timezone_str: str = "UTC",
         max_runs: int | None = None,
         expires_at: datetime | None = None,
@@ -919,7 +908,6 @@ class ScheduleRepository:
                     task_template=task_template,
                     sandbox_config=sandbox_config,
                     sandbox_template_id=sandbox_template_id,
-                    priority=priority,
                     prompt=prompt,
                 )
             ]
@@ -929,15 +917,15 @@ class ScheduleRepository:
                 """INSERT INTO schedules
                    (title, organization_id, description, agent_type, model, task_template,
                     reasoning_effort, sandbox_config, sandbox_template_id, schedule_type,
-                    cron_expression, interval_seconds, next_run_at, priority, timezone,
+                    cron_expression, interval_seconds, next_run_at, timezone,
                     max_runs, expires_at, created_by, prompt, trigger_type, trigger_config,
                     request_template, actions, review_instructions, webhook_secret_hash)
                    VALUES ($1, $2::uuid, $3, $4, $5, ($6::text)::jsonb, $7,
                        ($8::text)::jsonb,
                        $9::uuid, $10, $11, $12, $13, $14, $15, $16,
-                       $17, $18::uuid, $19, $20, ($21::text)::jsonb,
-                       ($22::text)::jsonb, ($23::text)::jsonb,
-                       $24, $25)
+                       $17::uuid, $18, $19, ($20::text)::jsonb,
+                       ($21::text)::jsonb, ($22::text)::jsonb,
+                       $23, $24)
                    RETURNING *""",
                 title,
                 org_id,
@@ -954,7 +942,6 @@ class ScheduleRepository:
                 cron_expression,
                 interval_seconds,
                 next_run_at,
-                priority,
                 timezone_str,
                 max_runs,
                 expires_at,
@@ -1271,15 +1258,7 @@ class ScheduleRepository:
             rows = await conn.fetch(
                 f"""SELECT * FROM schedules
                     WHERE {" AND ".join(conditions)}
-                    ORDER BY
-                        CASE priority
-                            WHEN 'urgent' THEN 0
-                            WHEN 'high' THEN 1
-                            WHEN 'medium' THEN 2
-                            WHEN 'low' THEN 3
-                            ELSE 4
-                        END,
-                        next_run_at ASC
+                    ORDER BY next_run_at ASC
                     LIMIT 10""",
                 *params,
             )

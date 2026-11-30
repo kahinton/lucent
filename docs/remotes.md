@@ -132,7 +132,7 @@ supports. `engine` is only advertised when Lucent's Python package imports on
 that host — a remote that cannot run a session never claims it can.
 
 The task text includes the title, parent request title, task id, agent type,
-priority, and description — enough context to act without a round trip.
+and description — enough context to act without a round trip.
 
 #### The `command` executor
 

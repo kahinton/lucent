@@ -358,7 +358,6 @@ def test_decomposition_prompt_names_single_goal_milestone_scope():
         {
             "request_id": "request-1",
             "title": "Full goal request",
-            "priority": "high",
             "goal_milestone_index": 1,
             "goal_milestone_description": "Bootstrap the private planning repository.",
             "description": "Full goal context with later milestones.",
@@ -380,7 +379,6 @@ async def test_fallback_decomposition_creates_tasks_from_suggested_breakdown(mon
         title,
         agent_type=None,
         description=None,
-        priority="medium",
         sequence_order=0,
         **_kwargs,
     ):
@@ -389,7 +387,6 @@ async def test_fallback_decomposition_creates_tasks_from_suggested_breakdown(mon
             "title": title,
             "agent_type": agent_type,
             "description": description,
-            "priority": priority,
             "sequence_order": sequence_order,
         })
         return {"id": f"task-{sequence_order}", "title": title}
@@ -400,7 +397,6 @@ async def test_fallback_decomposition_creates_tasks_from_suggested_breakdown(mon
         {
             "request_id": "request-1",
             "title": "Build business proof of concept",
-            "priority": "high",
             "target_repo": "kahinton/example",
             "target_paths": ["docs/"],
             "description": """
@@ -419,7 +415,6 @@ Suggested task breakdown:
     assert created[0]["agent_type"] == "code"
     assert created[1]["agent_type"] == "research"
     assert created[2]["agent_type"] == "planning"
-    assert all(task["priority"] == "high" for task in created)
 
 
 @pytest.mark.asyncio

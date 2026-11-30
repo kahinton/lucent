@@ -27,7 +27,7 @@ Before entering deep reasoning, classify the cycle:
 
 - **Productive trigger** (do full cycle):
   - New/updated user request, feedback, or daemon message
-  - A blocked high-priority request became unblocked
+  - A blocked request became unblocked
   - Active goal (for any user) has no request, stalled request, or clear next milestone to plan
   - A scheduled maintenance action has qualifying input (new memories, unresolved review items, etc.)
 - **Maintenance trigger** (targeted, bounded action):

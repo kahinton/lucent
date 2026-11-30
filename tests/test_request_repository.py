@@ -95,7 +95,6 @@ class TestCreateRequest:
         assert isinstance(req["id"], UUID)
         assert req["title"] == "Test request"
         assert req["status"] == "pending"
-        assert req["priority"] == "medium"
         assert req["source"] == "user"
         assert req["description"] is None
         assert req["completed_at"] is None
@@ -106,12 +105,10 @@ class TestCreateRequest:
             org_id=org_id,
             description="Detailed desc",
             source="daemon",
-            priority="urgent",
             created_by=user_id,
         )
         assert req["description"] == "Detailed desc"
         assert req["source"] == "daemon"
-        assert req["priority"] == "urgent"
         assert req["created_by"] == UUID(user_id)
 
     async def test_create_multiple_independent(self, repo, org_id):
@@ -321,7 +318,6 @@ class TestCreateTask:
         assert isinstance(task["id"], UUID)
         assert task["title"] == "Test task"
         assert task["status"] == "pending"
-        assert task["priority"] == "medium"
         assert task["sequence_order"] == 0
 
     async def test_create_with_all_fields(self, repo, org_id):
@@ -332,13 +328,11 @@ class TestCreateTask:
             org_id=org_id,
             description="Do something specific",
             agent_type="code",
-            priority="high",
             sequence_order=2,
             model="claude-sonnet-4",
         )
         assert task["description"] == "Do something specific"
         assert task["agent_type"] == "code"
-        assert task["priority"] == "high"
         assert task["sequence_order"] == 2
         assert task["model"] == "claude-sonnet-4"
 
@@ -1159,14 +1153,13 @@ class TestListPendingRequests:
         matched = [r for r in pending["items"] if r["title"] == "Has tasks"]
         assert matched[0]["task_count"] == 2
 
-    async def test_priority_ordering(self, repo, org_id):
-        await _make_request(repo, org_id, title="Low", priority="low")
-        await _make_request(repo, org_id, title="Urgent", priority="urgent")
+    async def test_ordering_by_created_at(self, repo, org_id):
+        await _make_request(repo, org_id, title="First")
+        await _make_request(repo, org_id, title="Second")
         pending = await repo.list_pending_requests(org_id)
-        # Urgent should come before low
-        urgent_idx = next(i for i, r in enumerate(pending["items"]) if r["title"] == "Urgent")
-        low_idx = next(i for i, r in enumerate(pending["items"]) if r["title"] == "Low")
-        assert urgent_idx < low_idx
+        first_idx = next(i for i, r in enumerate(pending["items"]) if r["title"] == "First")
+        second_idx = next(i for i, r in enumerate(pending["items"]) if r["title"] == "Second")
+        assert first_idx < second_idx
 
 
 class TestListPendingTasks:

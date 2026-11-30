@@ -13,7 +13,6 @@ def test_prompt_includes_description_and_pinned_execution_target():
             "request_id": "request-1",
             "title": "Build the widget",
             "description": _DESCRIPTION,
-            "priority": "high",
             "backend_id": "backend-123",
             "requested_model": "qwen3-coder",
         }
@@ -34,7 +33,6 @@ def test_prompt_without_pins_omits_pinned_blocks():
             "request_id": "request-2",
             "title": "Unpinned request",
             "description": _DESCRIPTION,
-            "priority": "medium",
         }
     )
 

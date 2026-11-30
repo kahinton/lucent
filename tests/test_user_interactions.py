@@ -1109,7 +1109,6 @@ async def test_workflow_user_interaction_action_triggers_handoff(
             "title": "Handoff-only workflow",
             "description": "Sends a useful update without daemon task work.",
             "trigger_type": "manual",
-            "priority": "high",
             "actions": [
                 {
                     "action_type": "user_interaction",

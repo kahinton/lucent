@@ -432,7 +432,6 @@ async def _create_handoff_interaction_response(
     interaction_type: str = "handoff",
     requires_response: bool = False,
     response_prompt: str = "",
-    priority: str = "medium",
     references: list[dict] | None = None,
     metadata: dict | None = None,
     dedupe_key: str = "",
@@ -487,7 +486,6 @@ async def _create_handoff_interaction_response(
             body=body,
             source=source,
             interaction_type=interaction_type,
-            priority=priority,
             requires_response=requires_response,
             response_prompt=response_prompt or None,
             metadata=metadata or {},
@@ -789,7 +787,6 @@ async def _prepare_task_spec(
     agent_type = str(spec.get("agent_type") or "code")
     model = spec.get("model") or None
     reasoning_effort = spec.get("reasoning_effort") or None
-    priority = str(spec.get("priority") or "medium")
     sequence_order = int(spec.get("sequence_order") or 0)
     task_kind = spec.get("task_kind") or None
     execution_config = spec.get("execution_config")
@@ -802,8 +799,6 @@ async def _prepare_task_spec(
 
     if sequence_order < 0:
         return None, "sequence_order must be >= 0"
-    if priority not in ("low", "medium", "high", "urgent"):
-        return None, "priority must be 'low', 'medium', 'high', or 'urgent'"
 
     try:
         resolved_kind = resolve_task_kind(
@@ -1129,7 +1124,6 @@ async def _prepare_task_spec(
         "description": str(spec.get("description") or ""),
         "agent_type": agent_type,
         "agent_definition_id": spec.get("agent_definition_id") or None,
-        "priority": priority,
         "sequence_order": sequence_order,
         "model": model,
         "reasoning_effort": reasoning_effort,
@@ -1200,7 +1194,7 @@ Writing a task_plan for work a person asked for in this conversation is the
 normal path. It is what keeps the request's stated asks from drifting away
 from what actually gets scheduled. Each entry accepts the same fields as
 `create_task` (`title`, `description`, `agent_type`, `sequence_order`,
-`priority`, `model`, `reasoning_effort`, `sandbox_template_id`,
+`model`, `reasoning_effort`, `sandbox_template_id`,
 `sandbox_overrides`, `output_contract`, `task_kind`, `execution_config`,
 `decision_config`, `fusion_config`, `backend_id`, `remote_target_id`) plus
 `parent_task_index` (0-based position of the parent inside this same plan) for
@@ -1226,7 +1220,6 @@ status — the answer arrives on its own.
     title: Short descriptive title (e.g. "Improve search performance")
     description: Detailed description of what needs to be done
     source: Where this request came from — 'cognitive', 'user', 'api', 'daemon', or 'schedule'
-    priority: 'low', 'medium', 'high', or 'urgent'
     dependency_policy: 'strict' (default) blocks later tasks when a predecessor fails;
         'permissive' allows continuation past failed/cancelled predecessors.
     goal_id: Memory ID of the goal this request advances (structured field).
@@ -1259,7 +1252,6 @@ do."""
         title: str,
         description: str = "",
         source: str = "cognitive",
-        priority: str = "medium",
         dependency_policy: str = "strict",
         goal_id: str = "",
         goal_milestone_index: int | None = None,
@@ -1351,7 +1343,6 @@ do."""
                     task_specs=prepared_specs,
                     description=description,
                     source=source,
-                    priority=priority,
                     created_by=str(user_id) if user_id else None,
                     dependency_policy=dependency_policy,
                     memory_ids=memory_ids,
@@ -1371,7 +1362,6 @@ do."""
                 title=title,
                 description=description,
                 source=source,
-                priority=priority,
                 created_by=str(user_id) if user_id else None,
                 org_id=str(org_id),
                 dependency_policy=dependency_policy,
@@ -1578,7 +1568,6 @@ Args:
         so they always resolve to LangChain unless ``backend_id`` is set.
     reasoning_effort: Optional reasoning/thinking level for models that expose
         selectable levels. Must be one of the chosen model's allowed values.
-    priority: 'low', 'medium', 'high', or 'urgent'
     sequence_order: Execution order (0-based, lower runs first)
     parent_task_id: Optional \u2014 ID of parent task for sub-tasks
     sandbox_template_id: UUID of an approved sandbox template (required for
@@ -1649,7 +1638,6 @@ if the agent type is not approved or the sandbox template is invalid."""
         agent_type: str = "code",
         model: str | None = None,
         reasoning_effort: str | None = None,
-        priority: str = "medium",
         sequence_order: int = 0,
         parent_task_id: str | None = None,
         sandbox_template_id: str | None = None,
@@ -2257,7 +2245,6 @@ if the agent type is not approved or the sandbox template is invalid."""
                 org_id=str(org_id),
                 description=description,
                 agent_type=agent_type,
-                priority=priority,
                 sequence_order=sequence_order,
                 parent_task_id=parent_task_id,
                 model=model,
@@ -3525,7 +3512,6 @@ Returns: JSON including id, status, and url."""
         body: str,
         requires_response: bool = False,
         response_prompt: str = "",
-        priority: str = "medium",
         references: list[dict] | None = None,
         metadata: dict | None = None,
         dedupe_key: str = "",
@@ -3538,7 +3524,6 @@ Returns: JSON including id, status, and url."""
             interaction_type=interaction_type,
             requires_response=requires_response,
             response_prompt=response_prompt,
-            priority=priority,
             references=references,
             metadata=metadata,
             dedupe_key=dedupe_key,
@@ -4436,7 +4421,7 @@ Returns JSON with ``kinds`` (schemas + examples + availability) and guidance."""
     @mcp.tool(
         description="""List pending tracked tasks in the queue.
 
-Returns only tasks ready for the daemon to claim now, ordered by priority.
+Returns only tasks ready for the daemon to claim now, ordered by sequence order.
 Tasks blocked by approval or an earlier sequence stage are omitted; use
 `list_queued_tasks` to inspect the full pending/planned backlog."""
     )

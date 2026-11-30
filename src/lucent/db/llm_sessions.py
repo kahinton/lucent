@@ -570,6 +570,7 @@ class LLMSessionRepository:
         user_id: str | UUID | None = None,
         message_id: str | UUID | None = None,
         turn_id: str | UUID | None = None,
+        turn_seq: int | None = None,
         sequence: int | None = None,
         tool_name: str | None = None,
         tool_input: Any = None,
@@ -605,25 +606,55 @@ class LLMSessionRepository:
                 # Auto-sequenced inserts can never collide (MAX+1 is computed
                 # under the session-row lock above), so this clause is a pure
                 # defensive no-op against last-writer-wins overwrites.
-                row = await conn.fetchrow(
-                    """INSERT INTO llm_session_events
-                           (session_id, message_id, turn_id, sequence, event_type,
-                            tool_name, tool_input, tool_output, detail, raw, visible)
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
-                       ON CONFLICT (session_id, sequence) DO NOTHING
-                       RETURNING *""",
-                    _uuid(session_id),
-                    _uuid(message_id),
-                    _uuid(turn_id),
-                    sequence,
-                    event_type[:64],
-                    tool_name,
-                    _json_value(tool_input),
-                    _json_value(tool_output),
-                    detail,
-                    raw or {},
-                    visible,
-                )
+                #
+                # ``turn_seq`` is named only when a turn executor supplies it:
+                # migration 171 adds the column, but the server must keep
+                # persisting events on a database where that migration has not
+                # been applied yet (rollout order is code, then migration,
+                # then restart). A caller passing ``None`` gets the original
+                # eleven-column statement unchanged.
+                if turn_seq is None:
+                    row = await conn.fetchrow(
+                        """INSERT INTO llm_session_events
+                               (session_id, message_id, turn_id, sequence, event_type,
+                                tool_name, tool_input, tool_output, detail, raw, visible)
+                           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                           ON CONFLICT (session_id, sequence) DO NOTHING
+                           RETURNING *""",
+                        _uuid(session_id),
+                        _uuid(message_id),
+                        _uuid(turn_id),
+                        sequence,
+                        event_type[:64],
+                        tool_name,
+                        _json_value(tool_input),
+                        _json_value(tool_output),
+                        detail,
+                        raw or {},
+                        visible,
+                    )
+                else:
+                    row = await conn.fetchrow(
+                        """INSERT INTO llm_session_events
+                               (session_id, message_id, turn_id, sequence, event_type,
+                                tool_name, tool_input, tool_output, detail, raw, visible,
+                                turn_seq)
+                           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
+                           ON CONFLICT (session_id, sequence) DO NOTHING
+                           RETURNING *""",
+                        _uuid(session_id),
+                        _uuid(message_id),
+                        _uuid(turn_id),
+                        sequence,
+                        event_type[:64],
+                        tool_name,
+                        _json_value(tool_input),
+                        _json_value(tool_output),
+                        detail,
+                        raw or {},
+                        visible,
+                        int(turn_seq),
+                    )
                 if row is None:
                     logger.warning(
                         "add_event dropped duplicate (session_id, sequence): "
@@ -675,6 +706,108 @@ class LLMSessionRepository:
         ) as conn:
             rows = await conn.fetch(query, *params)
         return [dict(r) for r in rows]
+
+    async def list_turn_events(
+        self,
+        turn_id: str | UUID,
+        org_id: str | UUID,
+        *,
+        user_id: str | UUID | None = None,
+        after_turn_seq: int = 0,
+        limit: int = 5000,
+    ) -> list[dict]:
+        """Ordered replay cursor for one turn (migration 171's ``turn_seq``).
+
+        Ownership is inherited from the session through the join, exactly like
+        ``list_events``; rows written before the turn_seq column existed are
+        excluded because their cursor is NULL and they belong to no turn.
+        """
+        params: list[Any] = [_uuid(turn_id), _uuid(org_id), int(after_turn_seq)]
+        clauses = [
+            "e.turn_id = $1",
+            "s.organization_id = $2",
+            "e.turn_seq > $3",
+            "e.turn_seq IS NOT NULL",
+        ]
+        if user_id is not None:
+            params.append(_uuid(user_id))
+            clauses.append(f"s.user_id = ${len(params)}")
+        params.append(limit)
+        query = (
+            "SELECT e.* FROM llm_session_events e "
+            "JOIN llm_sessions s ON s.id = e.session_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY e.turn_seq ASC "
+            f"LIMIT ${len(params)}"
+        )
+        async with scoped_acquire(organization_id=org_id, user_id=user_id) as conn:
+            rows = await conn.fetch(query, *params)
+        return [dict(r) for r in rows]
+
+    async def turn_has_rendered_text(
+        self,
+        turn_id: str | UUID,
+        org_id: str | UUID,
+        *,
+        user_id: str | UUID | None = None,
+    ) -> bool:
+        """Whether this turn ever persisted assistant-visible text.
+
+        Used by replay to decide whether a completed turn's reply is already
+        represented by ``message``/``text_delta`` events, so the persisted
+        assistant row is not replayed a second time. Deliberately independent
+        of the client cursor: a resumed stream still must not duplicate text
+        the client saw in an earlier connection.
+        """
+        params: list[Any] = [_uuid(turn_id), _uuid(org_id)]
+        clauses = [
+            "e.turn_id = $1",
+            "s.organization_id = $2",
+            "e.event_type IN ('message', 'text_delta')",
+        ]
+        if user_id is not None:
+            params.append(_uuid(user_id))
+            clauses.append(f"s.user_id = ${len(params)}")
+        query = (
+            "SELECT EXISTS(SELECT 1 FROM llm_session_events e "
+            "JOIN llm_sessions s ON s.id = e.session_id "
+            f"WHERE {' AND '.join(clauses)})"
+        )
+        async with scoped_acquire(organization_id=org_id, user_id=user_id) as conn:
+            return bool(await conn.fetchval(query, *params))
+
+    async def get_turn_assistant_message(
+        self,
+        turn_id: str | UUID,
+        org_id: str | UUID,
+        *,
+        user_id: str | UUID | None = None,
+    ) -> dict | None:
+        """The assistant reply persisted for a turn, if there is one.
+
+        A completed turn's final answer lives in ``llm_messages``; when the
+        engine returned a result without streaming a ``message`` event there is
+        no event row to replay, so a viewer attaching after completion reads it
+        here to render the reply rather than an empty assistant row.
+        """
+        params: list[Any] = [_uuid(turn_id), _uuid(org_id)]
+        clauses = [
+            "m.turn_id = $1",
+            "s.organization_id = $2",
+            "m.role = 'assistant'",
+        ]
+        if user_id is not None:
+            params.append(_uuid(user_id))
+            clauses.append(f"s.user_id = ${len(params)}")
+        query = (
+            "SELECT m.* FROM llm_messages m "
+            "JOIN llm_sessions s ON s.id = m.session_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY m.sequence ASC LIMIT 1"
+        )
+        async with scoped_acquire(organization_id=org_id, user_id=user_id) as conn:
+            row = await conn.fetchrow(query, *params)
+        return dict(row) if row else None
 
     async def upsert_report_card(
         self,

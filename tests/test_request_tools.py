@@ -233,7 +233,6 @@ class TestCreateRequest:
                 "title": "Full Request",
                 "description": "A detailed description",
                 "source": "user",
-                "priority": "high",
             },
         )
         assert result["title"] == "Full Request"

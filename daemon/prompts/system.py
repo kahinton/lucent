@@ -152,7 +152,7 @@ async def build_cognitive_prompt(
                 f"{request.get('tasks_failed', 0)} failed"
             )
             lines.append(
-                f"- [{request.get('priority', 'medium').upper()}] {request['title']} "
+                f"- {request['title']} "
                 f"(status: {request['status']}, {task_summary})"
             )
         active_work_section = (

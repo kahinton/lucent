@@ -175,7 +175,6 @@ def test_task_text_includes_context_but_no_secrets():
         "description": "Detailed instructions here",
         "request_title": "Parent request",
         "agent_type": "code",
-        "priority": "high",
         "sandbox_config": {"secret": "should not leak"},
     }
     text = agent._build_task_text(task)

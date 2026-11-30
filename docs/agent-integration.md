@@ -44,7 +44,6 @@ Daemon tasks are stored as Lucent memories with specific tags. When you create a
   "id": "uuid",
   "description": "Task instructions for the agent",
   "agent_type": "code",
-  "priority": "medium",
   "status": "pending",
   "tags": ["optional", "extra", "tags"],
   "created_at": "2026-03-07T21:00:00Z",
@@ -85,7 +84,6 @@ POST /api/daemon/tasks
 {
   "description": "Review auth module for security issues",
   "agent_type": "code",
-  "priority": "medium",
   "context": "Focus on timing attacks and session handling",
   "tags": ["security", "auth"]
 }
@@ -97,7 +95,6 @@ POST /api/daemon/tasks
   "id": "550e8400-e29b-41d4-a716-446655440000",
   "description": "Review auth module for security issues",
   "agent_type": "code",
-  "priority": "medium",
   "status": "pending",
   "tags": ["security", "auth"],
   "created_at": "2026-03-07T21:00:00Z",

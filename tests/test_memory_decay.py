@@ -334,7 +334,6 @@ async def test_maintenance_cycle_dry_run_no_side_effects(db_pool, test_user, cle
         title=f"{prefix}goal work",
         description="active work",
         source="user",
-        priority="medium",
         org_id=str(test_user["organization_id"]),
         created_by=str(test_user["id"]),
         memory_ids=[{"id": str(goal_memory["id"]), "relation": "goal"}],

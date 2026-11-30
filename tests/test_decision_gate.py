@@ -716,7 +716,6 @@ def _review_request_data(**overrides):
         "description": "Write a concise report",
         "organization_id": _ORG,
         "created_by": _USER,
-        "priority": "medium",
         "tasks": [
             {
                 "id": "44444444-4444-4444-4444-444444444444",

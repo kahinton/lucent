@@ -48,7 +48,6 @@ VALID_INTERACTION_STATUSES = {
     "dismissed",
 }
 OPEN_INTERACTION_STATUSES = {"open", "waiting_on_user", "responded"}
-VALID_PRIORITIES = {"low", "medium", "high", "urgent"}
 VALID_REFERENCE_TYPES = {
     "request",
     "task",
@@ -62,8 +61,6 @@ VALID_REFERENCE_TYPES = {
     "other",
 }
 VALID_SENDER_TYPES = {"daemon", "user", "system"}
-
-_PRIORITY_ORDER = {"urgent": 0, "high": 1, "medium": 2, "low": 3}
 
 
 def _uuid(value: str | UUID | None) -> UUID | None:
@@ -139,8 +136,6 @@ class UserInteractionRepository:
     def _row_to_dict(self, row: Any) -> dict[str, Any]:
         item = dict(row)
         item["metadata"] = _json_dict(item.get("metadata"))
-        if "priority_sort" not in item:
-            item["priority_sort"] = _PRIORITY_ORDER.get(item.get("priority", "medium"), 2)
         return item
 
     def _message_row_to_dict(self, row: Any) -> dict[str, Any]:
@@ -183,7 +178,6 @@ class UserInteractionRepository:
         created_by: str | UUID | None = None,
         source: str = "daemon",
         interaction_type: str = "message",
-        priority: str = "medium",
         requires_response: bool = False,
         response_prompt: str | None = None,
         metadata: dict[str, Any] | None = None,
@@ -212,7 +206,6 @@ class UserInteractionRepository:
         interaction_type = _validate_choice(
             interaction_type, VALID_INTERACTION_TYPES, "interaction_type"
         )
-        priority = _validate_choice(priority, VALID_PRIORITIES, "priority")
         initial_status = status or ("waiting_on_user" if requires_response else "open")
         initial_status = _validate_choice(initial_status, VALID_INTERACTION_STATUSES, "status")
         if initial_status in {"resolved", "dismissed"}:
@@ -257,12 +250,12 @@ class UserInteractionRepository:
                 row = await conn.fetchrow(
                     """INSERT INTO user_interactions (
                            organization_id, user_id, created_by, source,
-                           interaction_type, status, priority, title, body,
+                           interaction_type, status, title, body,
                            response_prompt, requires_response, dedupe_key,
                            metadata, created_at, updated_at
                        ) VALUES (
-                           $1::uuid, $2::uuid, $3::uuid, $4, $5, $6, $7,
-                           $8, $9, $10, $11, $12, $13::jsonb, $14, $14
+                           $1::uuid, $2::uuid, $3::uuid, $4, $5, $6,
+                           $7, $8, $9, $10, $11, $12::jsonb, $13, $13
                        ) RETURNING *""",
                     str(org_id),
                     str(user_id) if user_id else None,
@@ -270,7 +263,6 @@ class UserInteractionRepository:
                     source,
                     interaction_type,
                     initial_status,
-                    priority,
                     title[:256],
                     body,
                     response_prompt,
@@ -408,8 +400,6 @@ class UserInteractionRepository:
                 CASE WHEN (v.last_viewed_at IS NULL OR v.last_viewed_at < i.updated_at)
                           AND COALESCE(lm.sender_type, 'daemon') <> 'user'
                      THEN 0 ELSE 1 END,
-                CASE i.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1
-                                WHEN 'medium' THEN 2 ELSE 3 END,
                 i.updated_at DESC,
                 i.created_at DESC
             LIMIT ${limit_idx} OFFSET ${offset_idx}

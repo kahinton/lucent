@@ -1516,7 +1516,6 @@ async def _insert_task_row(
     agent_type: str | None,
     agent_definition_id: str | None,
     parent_task_id: str | None,
-    priority: str,
     sequence_order: int,
     model: str | None,
     reasoning_effort: str | None,
@@ -1541,32 +1540,32 @@ async def _insert_task_row(
     return await conn.fetchrow(
         """INSERT INTO tasks
            (request_id, parent_task_id, title, description, agent_type,
-            agent_definition_id, priority, sequence_order, organization_id,
+            agent_definition_id, sequence_order, organization_id,
             model, reasoning_effort, sandbox_template_id, sandbox_config,
             requesting_user_id, output_contract, decision_config,
             fusion_config, backend_id, task_kind, execution_config,
             remote_target_id)
            VALUES (
-            $1, $2, $3, $4, $5::varchar, $6, $7, $8, $9,
-            CASE WHEN $5::text = 'decision-step' THEN $10
+            $1, $2, $3, $4, $5::varchar, $6, $7, $8,
+            CASE WHEN $5::text = 'decision-step' THEN $9
                  ELSE COALESCE(
                      (SELECT requested_model FROM requests
-                      WHERE id = $1 AND organization_id = $9),
-                     $10
+                      WHERE id = $1 AND organization_id = $8),
+                     $9
                  ) END,
-            $11, $12, $13,
-            COALESCE($14, (SELECT created_by FROM requests
-                           WHERE id = $1 AND organization_id = $9)),
-            $15, $16, $17,
-            CASE WHEN $5::text = 'decision-step' THEN $18
+            $10, $11, $12,
+            COALESCE($13, (SELECT created_by FROM requests
+                           WHERE id = $1 AND organization_id = $8)),
+            $14, $15, $16,
+            CASE WHEN $5::text = 'decision-step' THEN $17
                  ELSE COALESCE(
                      (SELECT backend_id FROM requests
-                      WHERE id = $1 AND organization_id = $9),
-                     $18
+                      WHERE id = $1 AND organization_id = $8),
+                     $17
                  ) END,
-            $19::varchar,
-            $20,
-            $21
+            $18::varchar,
+            $19,
+            $20
            )
            RETURNING *""",
         UUID(request_id),
@@ -1575,7 +1574,6 @@ async def _insert_task_row(
         description,
         agent_type,
         UUID(agent_definition_id) if agent_definition_id else None,
-        priority,
         sequence_order,
         UUID(org_id),
         model,
@@ -1865,7 +1863,6 @@ class RequestRepository:
         org_id: str,
         description: str | None = None,
         source: str = "user",
-        priority: str = "medium",
         created_by: str | None = None,
         dependency_policy: str = "strict",
         memory_ids: list[dict] | None = None,
@@ -1918,7 +1915,6 @@ class RequestRepository:
                 org_id=org_id,
                 description=description,
                 source=source,
-                priority=priority,
                 created_by=created_by,
                 dependency_policy=dependency_policy,
                 memory_ids=memory_ids,
@@ -1943,7 +1939,6 @@ class RequestRepository:
         org_id: str,
         description: str | None,
         source: str,
-        priority: str,
         created_by: str | None,
         dependency_policy: str,
         memory_ids: list[dict] | None,
@@ -2090,20 +2085,19 @@ class RequestRepository:
 
         row = await conn.fetchrow(
             """INSERT INTO requests
-               (title, description, source, priority, created_by,
+               (title, description, source, created_by,
                 organization_id, dependency_policy,
                 approval_status, approved_at,
                 target_repo, target_paths,
                 goal_memory_id, goal_milestone_index,
                 backend_id, requested_model, decomposition_mode,
                 trigger_payload)
-               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11,
-                       $12, $13, $14, $15, $16, $17)
+               VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10,
+                       $11, $12, $13, $14, $15, $16)
                RETURNING *""",
             title,
             description,
             source,
-            priority,
             UUID(created_by) if created_by else None,
             UUID(org_id),
             dependency_policy,
@@ -2363,14 +2357,6 @@ class RequestRepository:
             "       AND r.status NOT IN ('cancelled', 'rejection_processing') THEN 0 "
             "  WHEN COALESCE(task_stats.tasks_running, 0) > 0 THEN 1 "
             "  ELSE 2 "
-            "END, "
-            "CASE "
-            "  WHEN (r.approval_status = 'pending_approval' "
-            "        AND r.status NOT IN ('cancelled', 'rejection_processing')) "
-            "       OR COALESCE(task_stats.tasks_running, 0) > 0 "
-            "  THEN CASE r.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 "
-            "                       WHEN 'medium' THEN 2 ELSE 3 END "
-            "  ELSE 0 "
             "END, "
             "COALESCE(r.updated_at, r.created_at) DESC, r.created_at DESC "
             f"LIMIT ${len(query_params) + 1} OFFSET ${len(query_params) + 2}"
@@ -2989,10 +2975,7 @@ class RequestRepository:
             total_count = count_row["total"] if count_row else 0
             rows = await conn.fetch(
                 f"""SELECT * {base}
-                   ORDER BY
-                     CASE priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1
-                                   WHEN 'medium' THEN 2 ELSE 3 END,
-                     created_at
+                   ORDER BY created_at
                    LIMIT $2 OFFSET $3""",
                 UUID(org_id),
                 limit,
@@ -3384,7 +3367,6 @@ class RequestRepository:
         agent_type: str | None = None,
         agent_definition_id: str | None = None,
         parent_task_id: str | None = None,
-        priority: str = "medium",
         sequence_order: int = 0,
         model: str | None = None,
         reasoning_effort: str | None = None,
@@ -3451,7 +3433,6 @@ class RequestRepository:
                 agent_type=agent_type,
                 agent_definition_id=agent_definition_id,
                 parent_task_id=parent_task_id,
-                priority=priority,
                 sequence_order=sequence_order,
                 model=model,
                 reasoning_effort=reasoning_effort,
@@ -3521,7 +3502,6 @@ class RequestRepository:
         task_specs: list[dict],
         description: str | None = None,
         source: str = "user",
-        priority: str = "medium",
         created_by: str | None = None,
         dependency_policy: str = "strict",
         memory_ids: list[dict] | None = None,
@@ -3604,7 +3584,6 @@ class RequestRepository:
                 org_id=org_id,
                 description=description,
                 source=source,
-                priority=priority,
                 created_by=created_by,
                 dependency_policy=dependency_policy,
                 memory_ids=memory_ids,
@@ -3653,7 +3632,6 @@ class RequestRepository:
                     agent_type=spec.get("agent_type"),
                     agent_definition_id=spec.get("agent_definition_id"),
                     parent_task_id=parent_task_id,
-                    priority=spec.get("priority") or "medium",
                     sequence_order=int(spec.get("sequence_order") or 0),
                     model=spec.get("model"),
                     reasoning_effort=spec.get("reasoning_effort"),
@@ -3886,10 +3864,7 @@ class RequestRepository:
                 f"""SELECT r.*, count(t.id) as task_count
                    {base}
                    GROUP BY r.id
-                   ORDER BY
-                     CASE r.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1
-                                     WHEN 'medium' THEN 2 ELSE 3 END,
-                     r.created_at
+                   ORDER BY r.created_at
                          LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}""",
                      *params,
                      limit,
@@ -4126,7 +4101,7 @@ class RequestRepository:
             )
             total_count = count_row["total"] if count_row else 0
             rows = await conn.fetch(
-                f"""SELECT r.id, r.title, r.description, r.status, r.priority,
+                f"""SELECT r.id, r.title, r.description, r.status,
                           r.source, r.created_at,
                           count(t.id) FILTER (WHERE t.status = 'pending') AS tasks_pending,
                           count(t.id) FILTER (WHERE t.status = 'planned') AS tasks_planned,
@@ -4138,10 +4113,7 @@ class RequestRepository:
                           count(t.id) AS tasks_total
                    {base}
                    GROUP BY r.id
-                   ORDER BY
-                     CASE r.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1
-                                     WHEN 'medium' THEN 2 ELSE 3 END,
-                     r.created_at
+                   ORDER BY r.created_at
                          LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}""",
                      *params,
                      limit,
@@ -4182,7 +4154,7 @@ class RequestRepository:
         ) as conn:
             request_rows = await conn.fetch(
                 """SELECT DISTINCT r.id::text AS id, r.title, r.status,
-                          r.priority, r.decomposition_mode,
+                          r.decomposition_mode,
                           r.review_count, r.max_reviews,
                           -- Where in the transcript this request was created.
                           -- The progress card must live there for its whole life,
@@ -4424,10 +4396,7 @@ class RequestRepository:
                                                                 AND o.organization_id = t.organization_id
                                                     ) AS has_durable_output
                    {base}
-                   ORDER BY
-                     CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1
-                                     WHEN 'medium' THEN 2 ELSE 3 END,
-                     t.sequence_order, t.created_at
+                   ORDER BY t.sequence_order, t.created_at
                          LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}""",
                      *params,
                      limit,
@@ -4476,10 +4445,7 @@ class RequestRepository:
                           r.status AS request_status,
                           r.approval_status AS request_approval_status
                    {base}
-                   ORDER BY
-                     CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1
-                                     WHEN 'medium' THEN 2 ELSE 3 END,
-                     t.created_at
+                   ORDER BY t.created_at
                    LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}""",
                 *params,
                 limit,
@@ -4601,10 +4567,6 @@ class RequestRepository:
                         {DISPATCHABLE_TASKS_FROM}
                         WHERE {REMOTE_DISPATCHABLE_TASK_PREDICATE}
                         ORDER BY
-                          CASE t.priority WHEN 'urgent' THEN 0
-                                          WHEN 'high' THEN 1
-                                          WHEN 'medium' THEN 2
-                                          ELSE 3 END,
                           t.sequence_order,
                           t.created_at
                         LIMIT $3
