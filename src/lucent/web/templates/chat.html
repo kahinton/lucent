@@ -121,6 +121,11 @@
     </div>
     <!-- Messages area -->
     <div id="messages" class="messages-area">
+        {# The hero belongs to the bare /chat surface only. A conversation URL
+           paints its rows from the API; rendering the hero first and clearing
+           it a fetch later is a visible flash — and a seeded greeting must
+           refresh identically, with no flicker. #}
+        {% if not session_id %}
         <!-- Empty state -->
         <div id="empty-state" class="flex flex-col items-center px-6" data-intro-summary-target>
             <img src="/static/lucent_logo_v2.svg" alt="" class="lucent-mark mb-6">
@@ -144,8 +149,9 @@
                 </button>
             </div>
         </div>
+        {% endif %}
     </div>
-    
+
     {% import "partials/chat_composer.html" as composer_ui %}
     {{ composer_ui.composer(
         placeholder='Message Lucent...',
@@ -270,6 +276,71 @@ function showStatus(text) { conversation.setStatus(text, conversation.state.stre
 function hideStatus() { conversation.setStatus(''); }
 function stopStreaming() { conversation.stopStreaming(); }
 
+// ── Seeded first-chat greeting ───────────────────────────────────────────────
+// The greeting is a durable assistant row in a real session (metadata.kind
+// "onboarding_intro"), not page chrome. Reading it back through
+// renderSessionMessages means it uses the same transcript renderer — and the
+// same message component, speaker side and spacing — as any other reply. There
+// is deliberately no bespoke banner, card, badge or dismiss control here.
+
+function isSeededIntroSession(session) {
+    // True while a conversation still contains only the greeting: the seeding
+    // row is present and no user message has been sent. Any user turn ends
+    // this, so an established conversation is never mistaken for the intro.
+    const messages = (session && session.messages) || [];
+    const visible = messages.filter(m => m.role === 'user' || m.role === 'assistant');
+    if (!visible.length) return false;
+    if (visible.some(m => m.role === 'user')) return false;
+    return visible.some(m => m.role === 'assistant'
+        && m.metadata && m.metadata.kind === 'onboarding_intro');
+}
+
+function scrollTranscriptToStart() {
+    // The shared renderer scrolls to the bottom, which is right for an ongoing
+    // conversation but wrong for a greeting: on a phone it would open on the
+    // last paragraph. Read the greeting from its first line instead.
+    const messages = document.getElementById('messages');
+    if (messages) messages.scrollTop = 0;
+}
+
+async function openFirstChatIntro() {
+    // Opening bare /chat is every account's first look at Lucent. The endpoint
+    // seeds the greeting exactly once and is idempotent: on a reload it returns
+    // the same session, and an existing conversation is returned untouched.
+    // Returns true only when a session was adopted for this load.
+    try {
+        const resp = await fetch('/api/chat/sessions/first', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+        });
+        if (!resp.ok) return false;
+        const data = await resp.json();
+        // If the person typed and sent while this request was in flight, their
+        // turn already owns the surface. Do not yank it out from under them.
+        if (state.sessionId) return false;
+        const session = data && data.session;
+        if (!session || !session.id) return false;
+        // Adopt only a freshly seeded greeting or a conversation that is still
+        // just that greeting. Never pull an established chat out from under the
+        // hero on a plain visit to /chat.
+        if (!data.seeded && !isSeededIntroSession(session)) return false;
+        state.sessionId = session.id;
+        conversation.setSessionId(session.id);
+        history.replaceState(null, '', `/chat/${session.id}`);
+        applySessionConfig(session);
+        // The ordinary transcript path: identical rows to a reload of the same
+        // session, so a refresh cannot render anything different.
+        renderSessionMessages(session.messages || [], session.events || []);
+        if (isSeededIntroSession(session)) scrollTranscriptToStart();
+        await loadSessions();
+        refreshContextUsage();
+        return true;
+    } catch (e) {
+        // Cosmetic: the hero stays as the floor. Never block chat on this.
+        return false;
+    }
+}
+
 // ═══════════════════════════════════════════════════════════════════
 // Initialization
 // ═══════════════════════════════════════════════════════════════════
@@ -279,14 +350,20 @@ function stopStreaming() { conversation.stopStreaming(); }
     conversation.bind();
     await loadSessions();
     await loadProjects();
+    let openedIntro = false;
     if (conversation.state.sessionId) {
         await loadSession(conversation.state.sessionId);
+    } else {
+        openedIntro = await openFirstChatIntro();
     }
     // Delegated work is independent of the transcript load: the panel must show
     // even before (or without) a successful session fetch.
     refreshDelegatedWork();
 
-    loadIntroSummary();
+    // The async work summary belongs to the hero. A seeded transcript replaces
+    // the hero, and a conversation URL no longer renders one, so there is
+    // nothing to fill — do not fetch it.
+    if (!openedIntro && introSummaryTarget()) loadIntroSummary();
 
     const input = document.getElementById('chat-input');
     if (input) input.focus();
@@ -557,6 +634,10 @@ async function loadSession(sessionId) {
         history.replaceState(null, '', `/chat/${session.id}`);
         applySessionConfig(session);
         renderSessionMessages(session.messages || [], session.events || []);
+        // A refresh lands here (the conversation URL). Keep it identical to the
+        // first-load render: a still-unanswered greeting starts at its first
+        // line rather than at the bottom of a long message.
+        if (isSeededIntroSession(session)) scrollTranscriptToStart();
         await loadSessions();
         refreshContextUsage();
         // Delegated work belongs to the session being opened, so it must be

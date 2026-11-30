@@ -1751,6 +1751,22 @@ async def create_chat_session(request: Request, body: CreateChatSession):
     return session
 
 
+@router.post("/sessions/first")
+async def open_first_chat_session(request: Request):
+    """Open the caller's first chat, seeding Lucent's greeting exactly once.
+
+    Idempotent and safe under concurrent loads: the first call creates the
+    session and the greeting; later calls return the same session with the
+    greeting already in ``messages``. Existing users keep their conversation
+    and are never seeded. No model call happens here, so this is instant and
+    cannot fail on a provider outage.
+    """
+    user, pool = await _get_session_user(request)
+    from lucent.services.chat_intro_seed import ensure_first_chat_intro
+
+    return await ensure_first_chat_intro(pool, user=user)
+
+
 @router.get("/sessions/{session_id}")
 async def get_chat_session(request: Request, session_id: str):
     """Load a persisted chat session with transcript and request links."""

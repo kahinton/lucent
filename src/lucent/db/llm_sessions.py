@@ -14,6 +14,14 @@ from lucent.db.pool import scoped_acquire
 
 logger = logging.getLogger(__name__)
 
+# Advisory-lock namespace that serialises first-chat intro seeding for one
+# user across replicas ("LCIT"). The lock is held for the whole check-and-
+# insert transaction, so two tabs cannot both decide the user is new.
+CHAT_INTRO_LOCK_NAMESPACE = 0x4C434954
+
+# Explicit title for the session created to hold the first-chat greeting.
+FIRST_CHAT_SESSION_TITLE = "Welcome"
+
 _VALID_SESSION_KINDS = {
     "chat",
     "embedded_chat",
@@ -519,6 +527,95 @@ class LLMSessionRepository:
                     *title_params,
                 )
         return dict(row)
+
+    async def ensure_first_chat_intro(
+        self,
+        *,
+        org_id: str | UUID,
+        user_id: str | UUID,
+        content: str,
+        title: str = FIRST_CHAT_SESSION_TITLE,
+        message_metadata: dict[str, Any] | None = None,
+    ) -> tuple[str, bool]:
+        """Create the caller's first chat session and seed the greeting once.
+
+        Returns ``(session_id, seeded)``. ``seeded`` is true only for the call
+        that wrote the greeting; every later call is a no-op that returns the
+        session which already holds it (or the session that already holds the
+        user's conversation).
+
+        Exactly-once is enforced by a per-user advisory transaction lock held
+        across the existence check and the insert, so two browser tabs or two
+        replicas cannot both decide the user is new. The greeting is an
+        ordinary ``assistant`` message with ``turn_id = NULL``: no ``llm_turns``
+        row and no ``llm_session_events`` row are written, because a seeded
+        greeting is not a model turn. It must never be resumed, replayed as a
+        stream, or reconciled into ``interrupted``.
+
+        The greeting is only written for a user with no prior chat
+        conversation; existing users are never backfilled.
+        """
+        async with scoped_acquire(organization_id=org_id, user_id=user_id) as conn:
+            async with conn.transaction():
+                # Serialise the whole decision + write per user. The lock is
+                # released automatically when this transaction commits.
+                await conn.execute(
+                    "SELECT pg_advisory_xact_lock($1, hashtext($2)::int)",
+                    CHAT_INTRO_LOCK_NAMESPACE,
+                    str(user_id),
+                )
+
+                existing_session = await conn.fetchval(
+                    """SELECT id FROM llm_sessions
+                       WHERE organization_id = $1::uuid AND user_id = $2::uuid
+                         AND kind = 'chat'
+                       ORDER BY created_at DESC
+                       LIMIT 1""",
+                    _uuid(org_id),
+                    _uuid(user_id),
+                )
+                if existing_session:
+                    return str(existing_session), False
+
+                # A user who has already conversed anywhere in chat is not new,
+                # even if their only session is the embedded widget's.
+                prior_conversation = await conn.fetchval(
+                    """SELECT s.id
+                       FROM llm_messages m
+                       JOIN llm_sessions s ON s.id = m.session_id
+                       WHERE s.organization_id = $1::uuid
+                         AND s.user_id = $2::uuid
+                         AND s.kind IN ('chat', 'embedded_chat')
+                         AND m.role IN ('user', 'assistant')
+                       ORDER BY m.created_at DESC
+                       LIMIT 1""",
+                    _uuid(org_id),
+                    _uuid(user_id),
+                )
+                if prior_conversation:
+                    return str(prior_conversation), False
+
+                session = await conn.fetchrow(
+                    """INSERT INTO llm_sessions (
+                           organization_id, user_id, kind, status, title,
+                           metadata, last_message_at
+                       ) VALUES ($1, $2, 'chat', 'active', $3, '{}'::jsonb, NOW())
+                       RETURNING id, project_id""",
+                    _uuid(org_id),
+                    _uuid(user_id),
+                    title,
+                )
+                await conn.execute(
+                    """INSERT INTO llm_messages (
+                           session_id, turn_id, sequence, role, content,
+                           provider_message_id, metadata, project_id
+                       ) VALUES ($1, NULL, 1, 'assistant', $2, NULL, $3, $4)""",
+                    session["id"],
+                    content,
+                    message_metadata or {},
+                    session["project_id"],
+                )
+                return str(session["id"]), True
 
     async def list_messages(
         self,
