@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 
 from asyncpg import Pool
 
-from lucent.db.files import UserFileRepository
+from lucent.db.files import FILES_PAGE_SIZE, UserFileRepository
 from lucent.db.llm_sessions import LLMSessionRepository
 from lucent.db.requests import RequestRepository
 from lucent.settings import (
@@ -426,6 +426,68 @@ class UserFileService:
         except FileNotFoundError:
             return None
         return revision, content
+
+    async def list(
+        self,
+        org_id: str,
+        user_id: str,
+        *,
+        include_archived: bool = False,
+        archived_only: bool = False,
+        limit: int = FILES_PAGE_SIZE,
+        offset: int = 0,
+    ) -> dict[str, Any]:
+        """List the owner's live files, hiding archived ones unless asked."""
+        return await self.repository.list_owned(
+            str(org_id),
+            str(user_id),
+            include_archived=include_archived,
+            archived_only=archived_only,
+            limit=limit,
+            offset=offset,
+        )
+
+    async def archive(
+        self, ids: list[str], *, org_id: str, user_id: str
+    ) -> dict[str, Any]:
+        """Mark files done without touching revisions, content, or bytes."""
+        return await self.repository.set_archived_bulk(
+            file_ids=ids,
+            org_id=str(org_id),
+            user_id=str(user_id),
+            archived=True,
+        )
+
+    async def unarchive(
+        self, ids: list[str], *, org_id: str, user_id: str
+    ) -> dict[str, Any]:
+        """Clear the done state; content and revisions are untouched."""
+        return await self.repository.set_archived_bulk(
+            file_ids=ids,
+            org_id=str(org_id),
+            user_id=str(user_id),
+            archived=False,
+        )
+
+    async def mark_seen(
+        self, ids: list[str], *, org_id: str, user_id: str
+    ) -> dict[str, Any]:
+        """Mark files seen without touching revisions, content, or bytes."""
+        return await self.repository.mark_seen_bulk(str(org_id), str(user_id), ids)
+
+    async def mark_unseen(
+        self, ids: list[str], *, org_id: str, user_id: str
+    ) -> dict[str, Any]:
+        """Undo :meth:`mark_seen`; content and revisions are untouched."""
+        return await self.repository.mark_unseen_bulk(str(org_id), str(user_id), ids)
+
+    async def mark_all_seen(self, *, org_id: str, user_id: str) -> dict[str, Any]:
+        """Mark every unseen live file of this owner seen, account-wide."""
+        return await self.repository.mark_all_unseen_seen(str(org_id), str(user_id))
+
+    async def count_unseen(self, org_id: str, user_id: str) -> int:
+        """Count the owner's live, unarchived files that have never been seen."""
+        return await self.repository.count_unseen_files(str(org_id), str(user_id))
 
     async def delete_owned(self, file_id: str, org_id: str, user_id: str) -> bool:
         item = await self._resolve_owned_file(file_id, org_id, user_id)

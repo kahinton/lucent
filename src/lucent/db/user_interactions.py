@@ -48,6 +48,15 @@ VALID_INTERACTION_STATUSES = {
     "dismissed",
 }
 OPEN_INTERACTION_STATUSES = {"open", "waiting_on_user", "responded"}
+
+# Statuses a bulk "close" may target. Deliberately a strict subset of
+# VALID_INTERACTION_STATUSES: closing a handoff only moves it out of the active
+# set, so reopening-style targets (open/responded/...) are refused rather than
+# silently written.
+CLOSE_INTERACTION_STATUSES = {"resolved", "dismissed"}
+# Upper bound for one bulk-close request. Large enough for a full page of
+# handoffs, small enough that a crafted request cannot pin a connection.
+MAX_BULK_CLOSE_INTERACTIONS = 100
 VALID_REFERENCE_TYPES = {
     "request",
     "task",
@@ -716,3 +725,124 @@ class UserInteractionRepository:
                     str(org_id),
                 )
                 return detail
+
+    async def close_interactions_bulk(
+        self,
+        *,
+        interaction_ids: list[str | UUID],
+        org_id: str | UUID,
+        user_id: str | UUID,
+        status: str,
+    ) -> dict[str, Any]:
+        """Close many handoffs for one user, reporting per-item outcomes.
+
+        Every read and write is scoped by BOTH ``organization_id`` and the
+        effective ``user_id``, so an id owned by another user (or in another
+        organization) is indistinguishable from an id that does not exist:
+        both are reported ``not_found``. An id already in ``status`` is
+        reported ``unchanged`` rather than treated as an error, so retries are
+        safe and callers can report partial success honestly.
+
+        ``status`` is validated against ``VALID_INTERACTION_STATUSES`` (the
+        schema's real status enum) and then restricted to
+        ``CLOSE_INTERACTION_STATUSES``; an unknown or non-close value raises
+        ``ValueError`` instead of writing anything.
+        """
+        normalized = _validate_choice(status, VALID_INTERACTION_STATUSES, "status")
+        if normalized not in CLOSE_INTERACTION_STATUSES:
+            raise ValueError(
+                f"Status '{status}' is not a close status. Must be one of: "
+                f"{', '.join(sorted(CLOSE_INTERACTION_STATUSES))}"
+            )
+        if not interaction_ids:
+            raise ValueError("At least one interaction id is required")
+        if len(interaction_ids) > MAX_BULK_CLOSE_INTERACTIONS:
+            raise ValueError(
+                f"At most {MAX_BULK_CLOSE_INTERACTIONS} interactions can be "
+                "closed at once"
+            )
+
+        # Preserve the caller's order and original strings for reporting while
+        # dropping exact duplicates. A value that is not a UUID can never match
+        # a row, so it is reported not_found instead of being cast in SQL.
+        ordered: list[tuple[str, UUID | None]] = []
+        seen: set[str] = set()
+        for raw in interaction_ids:
+            original = str(raw)
+            if original in seen:
+                continue
+            seen.add(original)
+            try:
+                ordered.append((original, _uuid(original)))
+            except (TypeError, ValueError, AttributeError):
+                ordered.append((original, None))
+
+        scoped_ids = [parsed for _, parsed in ordered if parsed is not None]
+        timestamp_column = "resolved_at" if normalized == "resolved" else "dismissed_at"
+
+        async with scoped_acquire(organization_id=org_id, user_id=user_id) as conn:
+            async with conn.transaction():
+                current: dict[str, str] = {}
+                if scoped_ids:
+                    rows = await conn.fetch(
+                        """SELECT id::text AS id, status
+                           FROM user_interactions
+                           WHERE organization_id = $1::uuid
+                             AND user_id = $2::uuid
+                             AND id = ANY($3::uuid[])""",
+                        str(org_id),
+                        str(user_id),
+                        scoped_ids,
+                    )
+                    current = {row["id"]: row["status"] for row in rows}
+
+                to_update = [
+                    parsed
+                    for _, parsed in ordered
+                    if parsed is not None
+                    and current.get(str(parsed)) not in (None, normalized)
+                ]
+                updated_ids: set[str] = set()
+                if to_update:
+                    now = datetime.now(timezone.utc)
+                    rows = await conn.fetch(
+                        f"""UPDATE user_interactions
+                            SET status = $3,
+                                {timestamp_column} = $4,
+                                updated_at = $4
+                            WHERE organization_id = $1::uuid
+                              AND user_id = $2::uuid
+                              AND id = ANY($5::uuid[])
+                              AND status <> $3
+                            RETURNING id::text AS id""",
+                        str(org_id),
+                        str(user_id),
+                        normalized,
+                        now,
+                        to_update,
+                    )
+                    updated_ids = {row["id"] for row in rows}
+
+                results: list[dict[str, Any]] = []
+                for original, parsed in ordered:
+                    if parsed is None or str(parsed) not in current:
+                        outcome = "not_found"
+                    elif current[str(parsed)] == normalized:
+                        outcome = "unchanged"
+                    elif str(parsed) in updated_ids:
+                        outcome = "updated"
+                    else:
+                        # Found and not already closed, but the guarded UPDATE
+                        # did not touch it: a concurrent writer moved it to the
+                        # target status between the read and the write.
+                        outcome = "unchanged"
+                    results.append({"id": original, "outcome": outcome})
+
+                summary = {"updated": 0, "unchanged": 0, "not_found": 0}
+                for item in results:
+                    summary[item["outcome"]] += 1
+                return {
+                    "status": normalized,
+                    "results": results,
+                    "summary": summary,
+                }

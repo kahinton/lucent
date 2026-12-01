@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 from typing import Any
+from uuid import UUID
 
 from asyncpg import Pool
+
 from lucent.db.pool import scoped_acquire
 
 # Advisory-lock namespace for file-storage quota accounting ("LFQT" — Lucent
@@ -22,6 +24,19 @@ FILE_QUOTA_RESERVATION_TTL_SECONDS = 15 * 60
 # passes the org-scoped ``files.soft_delete_retention_days`` setting; this is
 # only the fallback for direct repository callers.
 DEFAULT_SOFT_DELETE_RETENTION_DAYS = 7
+
+# Same ceiling as the handoffs bulk-close route: one request may flip at most
+# this many files, so a bad client cannot turn a bulk archive into an
+# unbounded write.
+MAX_BULK_ARCHIVE_FILES = 100
+
+# Default page size for every files list (web UI, JSON API, direct callers).
+# Kept in one place so the three surfaces cannot drift apart.
+FILES_PAGE_SIZE = 25
+
+# Hard ceiling on a single page. The repository clamps to this, so no caller
+# can turn a paginated read into an unbounded one by passing a huge limit.
+FILES_MAX_PAGE_SIZE = 100
 
 
 class UserFileRepository:
@@ -549,32 +564,76 @@ class UserFileRepository:
         return [(row["provider"], row["storage_key"]) for row in rows]
 
     async def list_owned(
-        self, org_id: str, user_id: str, *, limit: int = 50, offset: int = 0
+        self,
+        org_id: str,
+        user_id: str,
+        *,
+        limit: int = FILES_PAGE_SIZE,
+        offset: int = 0,
+        include_archived: bool = False,
+        archived_only: bool = False,
     ) -> dict[str, Any]:
+        """List an owner's live files, excluding archived ones by default.
+
+        ``include_archived=True`` returns active and archived files together;
+        ``archived_only=True`` returns just the archived ones, for the
+        "Show archived" view. Neither surfaces deleted rows, which stay
+        invisible to every list. ``archived_only`` wins if both are set.
+        """
+        # Clamp before the values ever reach SQL. A page size below one or above
+        # the ceiling becomes the nearest legal bound; a negative offset becomes
+        # zero. A caller cannot widen a page past FILES_MAX_PAGE_SIZE or push
+        # OFFSET outside bigint's range.
+        limit = max(1, min(int(limit), FILES_MAX_PAGE_SIZE))
+        offset = max(0, min(int(offset), 2**63 - 1))
+
+        # A literal predicate (not a boolean parameter) so the partial index
+        # on ``(organization_id, user_id, updated_at) WHERE deleted_at IS NULL
+        # AND archived_at IS NULL`` remains eligible in a generic plan.
+        if archived_only:
+            archived_filter = " AND archived_at IS NOT NULL"
+            archived_filter_f = " AND f.archived_at IS NOT NULL"
+        elif include_archived:
+            archived_filter = ""
+            archived_filter_f = ""
+        else:
+            archived_filter = " AND archived_at IS NULL"
+            archived_filter_f = " AND f.archived_at IS NULL"
         async with scoped_acquire(organization_id=org_id, user_id=user_id) as conn:
             total = await conn.fetchval(
+                f"""SELECT COUNT(*) FROM user_files
+                   WHERE organization_id = $1::uuid AND user_id = $2::uuid
+                     AND deleted_at IS NULL{archived_filter}""",
+                org_id,
+                user_id,
+            )
+            # Unfiltered by the view so the "Show archived" control can say how
+            # many are waiting there even while the default view hides them.
+            archived_count = await conn.fetchval(
                 """SELECT COUNT(*) FROM user_files
                    WHERE organization_id = $1::uuid AND user_id = $2::uuid
+                     AND deleted_at IS NULL AND archived_at IS NOT NULL""",
+                org_id,
+                user_id,
+            )
+            # The badge counts files the owner has not marked seen, not files
+            # with an unviewed revision: it is fed by ``seen_at`` and stays in
+            # step with ``/files/bulk-seen``. Archived and deleted rows never
+            # count, and the predicates mirror the partial index.
+            unseen_count = await conn.fetchval(
+                """SELECT COUNT(*)
+                   FROM user_files
+                   WHERE organization_id = $1::uuid AND user_id = $2::uuid
+                     AND seen_at IS NULL
+                     AND archived_at IS NULL
                      AND deleted_at IS NULL""",
                 org_id,
                 user_id,
             )
-            unseen_count = await conn.fetchval(
-                                """SELECT COUNT(*)
-                                     FROM user_files f
-                                     LEFT JOIN user_file_views v
-                                         ON v.file_id = f.id
-                                        AND v.organization_id = f.organization_id
-                                        AND v.user_id = f.user_id
-                                     WHERE f.organization_id = $1::uuid AND f.user_id = $2::uuid
-                                         AND f.deleted_at IS NULL
-                                         AND f.current_revision > COALESCE(v.last_viewed_revision, 0)""",
-                                org_id,
-                                user_id,
-                        )
             rows = await conn.fetch(
-                                """SELECT f.*,
-                                                    f.current_revision > COALESCE(v.last_viewed_revision, 0)
+                                f"""SELECT f.*,
+                                                    f.current_revision
+                                                        > COALESCE(v.last_viewed_revision, 0)
                                                             AS has_unseen_revision
                                      FROM user_files f
                                      LEFT JOIN user_file_views v
@@ -582,8 +641,9 @@ class UserFileRepository:
                                         AND v.organization_id = f.organization_id
                                         AND v.user_id = f.user_id
                                      WHERE f.organization_id = $1::uuid AND f.user_id = $2::uuid
-                                         AND f.deleted_at IS NULL
-                                     ORDER BY has_unseen_revision DESC, f.updated_at DESC
+                                         AND f.deleted_at IS NULL{archived_filter_f}
+                                     ORDER BY has_unseen_revision DESC, f.updated_at DESC,
+                                              f.id DESC
                                      LIMIT $3 OFFSET $4""",
                 org_id,
                 user_id,
@@ -593,10 +653,275 @@ class UserFileRepository:
         return {
             "items": [self._to_dict(row) for row in rows],
             "total_count": int(total or 0),
+            "archived_count": int(archived_count or 0),
             "unseen_count": int(unseen_count or 0),
             "limit": limit,
             "offset": offset,
         }
+
+    async def set_archived_bulk(
+        self,
+        *,
+        file_ids: list[str],
+        org_id: str,
+        user_id: str,
+        archived: bool,
+    ) -> dict[str, Any]:
+        """Set or clear ``archived_at`` on many owned files, per-item outcomes.
+
+        Every read and write is scoped by BOTH ``organization_id`` and
+        ``user_id``, so an id owned by another user or organization is
+        indistinguishable from one that does not exist and is reported
+        ``not_found`` without being touched. A file already in the requested
+        state is ``unchanged``, which makes retries safe.
+
+        Only ``archived_at`` is written. ``updated_at``, the revisions, and
+        the stored objects are deliberately left alone: archiving is a
+        display state, not a mutation of content.
+        """
+        if not isinstance(archived, bool):
+            raise ValueError("archived must be a boolean")
+        if not file_ids:
+            raise ValueError("At least one file id is required")
+        if len(file_ids) > MAX_BULK_ARCHIVE_FILES:
+            raise ValueError(
+                f"At most {MAX_BULK_ARCHIVE_FILES} files can be archived at once"
+            )
+
+        # Preserve the caller's order and original strings for reporting while
+        # dropping exact duplicates. A value that is not a UUID can never match
+        # a row, so it is reported not_found instead of being cast in SQL.
+        ordered: list[tuple[str, UUID | None]] = []
+        seen: set[str] = set()
+        for raw in file_ids:
+            original = str(raw)
+            if original in seen:
+                continue
+            seen.add(original)
+            try:
+                ordered.append((original, UUID(original)))
+            except (TypeError, ValueError, AttributeError):
+                ordered.append((original, None))
+
+        scoped_ids = [parsed for _, parsed in ordered if parsed is not None]
+        target_predicate = "archived_at IS NULL" if archived else "archived_at IS NOT NULL"
+
+        async with scoped_acquire(organization_id=org_id, user_id=user_id) as conn:
+            async with conn.transaction():
+                current: dict[str, bool] = {}
+                if scoped_ids:
+                    rows = await conn.fetch(
+                        """SELECT id::text AS id, archived_at IS NOT NULL AS archived
+                           FROM user_files
+                           WHERE organization_id = $1::uuid
+                             AND user_id = $2::uuid
+                             AND id = ANY($3::uuid[])""",
+                        str(org_id),
+                        str(user_id),
+                        scoped_ids,
+                    )
+                    current = {row["id"]: bool(row["archived"]) for row in rows}
+
+                to_update = [
+                    parsed
+                    for _, parsed in ordered
+                    if parsed is not None
+                    and str(parsed) in current
+                    and current[str(parsed)] != archived
+                ]
+                updated_ids: set[str] = set()
+                if to_update:
+                    rows = await conn.fetch(
+                        f"""UPDATE user_files
+                            SET archived_at = CASE WHEN $3::boolean THEN NOW() ELSE NULL END
+                            WHERE organization_id = $1::uuid
+                              AND user_id = $2::uuid
+                              AND id = ANY($4::uuid[])
+                              AND {target_predicate}
+                            RETURNING id::text AS id""",
+                        str(org_id),
+                        str(user_id),
+                        archived,
+                        to_update,
+                    )
+                    updated_ids = {row["id"] for row in rows}
+
+                results: list[dict[str, Any]] = []
+                for original, parsed in ordered:
+                    if parsed is None or str(parsed) not in current:
+                        outcome = "not_found"
+                    elif current[str(parsed)] == archived:
+                        outcome = "unchanged"
+                    elif str(parsed) in updated_ids:
+                        outcome = "updated"
+                    else:
+                        # Found, but the guarded UPDATE did not touch it: a
+                        # concurrent writer moved it to the target state
+                        # between the read and the write.
+                        outcome = "unchanged"
+                    results.append({"id": original, "outcome": outcome})
+
+                summary = {"updated": 0, "unchanged": 0, "not_found": 0}
+                for item in results:
+                    summary[item["outcome"]] += 1
+                return {
+                    "action": "archive" if archived else "unarchive",
+                    "results": results,
+                    "summary": summary,
+                }
+
+    async def mark_seen_bulk(
+        self, org_id: str, user_id: str, file_ids: list[str]
+    ) -> dict[str, Any]:
+        """Mark many owned files seen, per-item outcomes.
+
+        Mirrors :meth:`set_archived_bulk`: every read and write is scoped by
+        BOTH ``organization_id`` and ``user_id``, so an id owned by another
+        user or organization is reported ``not_found`` exactly like a
+        nonexistent id and is never touched. A file that is already seen is
+        ``unchanged`` and keeps its original timestamp, which makes retries
+        safe.
+
+        Only ``seen_at`` is written. ``archived_at``, ``updated_at``, the
+        revisions, and the stored objects are deliberately left alone:
+        seeing a file is a display state, orthogonal to archiving.
+        """
+        return await self._set_seen_bulk(org_id, user_id, file_ids, seen=True)
+
+    async def mark_unseen_bulk(
+        self, org_id: str, user_id: str, file_ids: list[str]
+    ) -> dict[str, Any]:
+        """Clear the seen marker on many owned files, per-item outcomes.
+
+        The undo half of :meth:`mark_seen_bulk`, with the same scoping and the
+        same ``updated`` / ``unchanged`` / ``not_found`` contract. A file that
+        is already unseen is ``unchanged``.
+        """
+        return await self._set_seen_bulk(org_id, user_id, file_ids, seen=False)
+
+    async def _set_seen_bulk(
+        self, org_id: str, user_id: str, file_ids: list[str], *, seen: bool
+    ) -> dict[str, Any]:
+        if not file_ids:
+            raise ValueError("At least one file id is required")
+        if len(file_ids) > MAX_BULK_ARCHIVE_FILES:
+            raise ValueError(
+                f"At most {MAX_BULK_ARCHIVE_FILES} files can be marked at once"
+            )
+
+        # Preserve the caller's order and original strings for reporting while
+        # dropping exact duplicates. A value that is not a UUID can never match
+        # a row, so it is reported not_found instead of being cast in SQL.
+        ordered: list[tuple[str, UUID | None]] = []
+        seen_inputs: set[str] = set()
+        for raw in file_ids:
+            original = str(raw)
+            if original in seen_inputs:
+                continue
+            seen_inputs.add(original)
+            try:
+                ordered.append((original, UUID(original)))
+            except (TypeError, ValueError, AttributeError):
+                ordered.append((original, None))
+
+        scoped_ids = [parsed for _, parsed in ordered if parsed is not None]
+        # Guard the write on the current state so an idempotent call never
+        # rewrites an existing ``seen_at``; only a NULL transitions to NOW()
+        # and only a non-NULL transitions back to NULL.
+        target_predicate = "seen_at IS NULL" if seen else "seen_at IS NOT NULL"
+
+        async with scoped_acquire(organization_id=org_id, user_id=user_id) as conn:
+            async with conn.transaction():
+                current: dict[str, bool] = {}
+                if scoped_ids:
+                    rows = await conn.fetch(
+                        """SELECT id::text AS id, seen_at IS NOT NULL AS seen
+                           FROM user_files
+                           WHERE organization_id = $1::uuid
+                             AND user_id = $2::uuid
+                             AND id = ANY($3::uuid[])""",
+                        str(org_id),
+                        str(user_id),
+                        scoped_ids,
+                    )
+                    current = {row["id"]: bool(row["seen"]) for row in rows}
+
+                to_update = [
+                    parsed
+                    for _, parsed in ordered
+                    if parsed is not None
+                    and str(parsed) in current
+                    and current[str(parsed)] != seen
+                ]
+                updated_ids: set[str] = set()
+                if to_update:
+                    rows = await conn.fetch(
+                        f"""UPDATE user_files
+                            SET seen_at = CASE WHEN $3::boolean THEN NOW() ELSE NULL END
+                            WHERE organization_id = $1::uuid
+                              AND user_id = $2::uuid
+                              AND id = ANY($4::uuid[])
+                              AND {target_predicate}
+                            RETURNING id::text AS id""",
+                        str(org_id),
+                        str(user_id),
+                        seen,
+                        to_update,
+                    )
+                    updated_ids = {row["id"] for row in rows}
+
+                results: list[dict[str, Any]] = []
+                for original, parsed in ordered:
+                    if parsed is None or str(parsed) not in current:
+                        outcome = "not_found"
+                    elif current[str(parsed)] == seen:
+                        outcome = "unchanged"
+                    elif str(parsed) in updated_ids:
+                        outcome = "updated"
+                    else:
+                        # Found, but the guarded UPDATE did not touch it: a
+                        # concurrent writer moved it between read and write.
+                        outcome = "unchanged"
+                    results.append({"id": original, "outcome": outcome})
+
+                summary = {"updated": 0, "unchanged": 0, "not_found": 0}
+                for item in results:
+                    summary[item["outcome"]] += 1
+                return {
+                    "action": "mark_seen" if seen else "mark_unseen",
+                    "results": results,
+                    "summary": summary,
+                }
+
+    async def mark_all_unseen_seen(self, org_id: str, user_id: str) -> dict[str, Any]:
+        """Mark every unseen live file owned by ``(org_id, user_id)`` seen.
+
+        The scope is a fixed predicate over the row itself, never a request
+        parameter: there is no id list and no way to name another user's or
+        organization's rows, an archived row, or a soft-deleted one. One
+        statement, no row cap.
+
+        ``seen_at IS NULL`` is part of the predicate, so a second call affects
+        zero rows and never rewrites a timestamp that is already set.
+
+        Only ``seen_at`` is written; ``archived_at``, ``updated_at``, the
+        revisions, and the stored objects are left alone.
+        """
+        async with scoped_acquire(organization_id=org_id, user_id=user_id) as conn:
+            status = await conn.execute(
+                """UPDATE user_files
+                      SET seen_at = NOW()
+                    WHERE organization_id = $1::uuid
+                      AND user_id = $2::uuid
+                      AND seen_at IS NULL
+                      AND archived_at IS NULL
+                      AND deleted_at IS NULL""",
+                str(org_id),
+                str(user_id),
+            )
+        # asyncpg returns the command tag (``UPDATE <count>``); the trailing
+        # field is the number of rows the statement matched and changed.
+        return {"updated": int(status.rsplit(" ", 1)[-1])}
 
     async def count_unseen_current_revisions(self, org_id: str, user_id: str) -> int:
         """Count owner-visible files whose latest revision has not been viewed."""
@@ -611,6 +936,29 @@ class UserFileRepository:
                    WHERE f.organization_id = $1::uuid AND f.user_id = $2::uuid
                      AND f.deleted_at IS NULL
                      AND f.current_revision > COALESCE(v.last_viewed_revision, 0)""",
+                org_id,
+                user_id,
+            )
+        return int(count or 0)
+
+    async def count_unseen_files(self, org_id: str, user_id: str) -> int:
+        """Count the owner's live, unarchived files that have never been seen.
+
+        ``seen_at IS NULL`` means unseen; there is no backfill, so a freshly
+        migrated row counts until its owner marks it seen. Deleted and
+        archived rows never count, matching what the owner can actually act
+        on. The predicates mirror ``idx_user_files_owner_unseen`` so the
+        partial index is eligible.
+        """
+        async with scoped_acquire(organization_id=org_id, user_id=user_id) as conn:
+            count = await conn.fetchval(
+                """SELECT COUNT(*)
+                   FROM user_files
+                   WHERE organization_id = $1::uuid
+                     AND user_id = $2::uuid
+                     AND seen_at IS NULL
+                     AND archived_at IS NULL
+                     AND deleted_at IS NULL""",
                 org_id,
                 user_id,
             )

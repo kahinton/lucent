@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+from math import ceil
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -11,6 +12,7 @@ from pydantic import BaseModel, Field, field_validator
 
 from lucent.api.deps import AuthenticatedUser, get_pool
 from lucent.api.models import normalize_mime_type, safe_media_type
+from lucent.db.files import FILES_PAGE_SIZE
 from lucent.storage import UserFileService
 
 router = APIRouter(prefix="/files", tags=["files"])
@@ -101,15 +103,28 @@ async def create_file(
 @router.get("")
 async def list_files(
     user: AuthenticatedUser,
-    limit: int = 50,
+    limit: int = FILES_PAGE_SIZE,
     offset: int = 0,
+    include_archived: bool = False,
     pool=Depends(get_pool),
 ):
-    limit = max(1, min(limit, 100))
-    offset = max(0, offset)
-    return await UserFileService(pool).repository.list_owned(
-        str(user.organization_id), _owner_id(user), limit=limit, offset=offset
+    # The repository applies the same clamping to the one list path, so a
+    # caller cannot widen the page or pass a negative offset through to SQL.
+    result = await UserFileService(pool).repository.list_owned(
+        str(user.organization_id),
+        _owner_id(user),
+        limit=limit,
+        offset=offset,
+        include_archived=include_archived,
     )
+    # Additive pagination metadata; every pre-existing field stays intact.
+    page_size = result["limit"]
+    result["page"] = result["offset"] // page_size + 1
+    result["page_size"] = page_size
+    result["page_count"] = (
+        ceil(result["total_count"] / page_size) if result["total_count"] else 1
+    )
+    return result
 
 
 @router.get("/{file_id}")

@@ -2,66 +2,530 @@
 
 {% block title %}Files - Lucent{% endblock %}
 
+{% block extra_head %}
+<meta name="csrf-token" content="{{ csrf_token }}">
+{% endblock %}
+
 {% block content %}
 <div id="files-live-content" data-live-refresh
+    data-show-archived="{{ 'true' if show_archived else 'false' }}"
     hx-get="{{ request.url.path }}{% if request.url.query %}?{{ request.url.query }}{% endif %}"
     hx-trigger="lucent:live-refresh"
     hx-headers='{"X-Live-Refresh": "true"}'
     hx-select="#files-live-content"
     hx-target="this"
     hx-swap="outerHTML">
-<div class="mb-6 flex items-end justify-between gap-4">
+<div class="mb-6 flex flex-wrap items-end justify-between gap-4">
     <div>
-        <h1 class="text-2xl font-bold text-gray-900">Files</h1>
-        <p class="mt-1 text-sm text-gray-500">Documents and artifacts Lucent has stored for you.</p>
+        <h1 class="text-2xl font-bold text-gray-900">{% if show_archived %}Archived files{% else %}Files{% endif %}</h1>
+        <p class="mt-1 text-sm text-gray-500">{% if show_archived %}Files you archived are kept in full and can be restored at any time.{% else %}Documents and artifacts Lucent has stored for you.{% endif %}</p>
     </div>
-    <div class="flex items-center gap-3 text-sm text-gray-500">
-        {% if unseen_count %}<span class="rounded-full bg-primary-50 px-2.5 py-1 text-xs font-semibold text-primary-700">{{ unseen_count }} new</span>{% endif %}
-        <span>{{ total_count }} total</span>
+    <div class="flex flex-wrap items-center gap-3 text-sm text-gray-500">
+        {# The header badge is the client-updated copy of the unseen count:
+           /files/bulk-seen returns the refreshed total, so the number (and
+           visibility) move without a page reload. Hidden at zero. #}
+        {% if not show_archived %}<span data-file-unseen-badge data-file-unseen-count="{{ unseen_count or 0 }}" class="rounded-full bg-primary-50 px-2.5 py-1 text-xs font-semibold text-primary-700 {% if not unseen_count %}hidden{% endif %}">{{ unseen_count or 0 }} new</span>{% endif %}
+        <span><span data-file-count="total">{{ total_count }}</span> {% if show_archived %}archived{% else %}total{% endif %}</span>
+        {# A filter, not a second list: the archived view shows only archived
+           files, so one bulk action applies to everything selectable there. #}
+        <a href="/files?per_page={{ per_page }}{% if not show_archived %}&show_archived=1{% endif %}"
+           class="inline-flex min-h-9 items-center rounded-full border px-3 text-xs font-medium transition-colors
+                  {% if show_archived %}border-primary-500 bg-primary-50 text-primary-700 hover:bg-primary-100{% else %}border-gray-300 bg-white text-gray-700 hover:bg-gray-50{% endif %}">
+            {% if show_archived %}Show active files{% else %}Show archived{% if archived_count %} (<span data-file-count="archived">{{ archived_count }}</span>){% endif %}{% endif %}
+        </a>
     </div>
 </div>
 
 {% if files %}
-<div class="overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
+{# Selection controls live inside the live-refresh region so a filter change
+   replaces them together with the rows they act on. #}
+<div data-file-toolbar class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-2 py-1">
+    <div class="flex flex-wrap items-center gap-1">
+        <label class="inline-flex min-h-11 cursor-pointer items-center gap-2 pr-1 text-sm font-medium text-gray-700">
+            <input type="checkbox" data-file-select-all
+                   class="h-5 w-5 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                   aria-label="Select all files on this page">
+            Select all
+        </label>
+        {# Bulk backlog path: select exactly the unseen rows on this page,
+           leaving the ordinary select-all semantics untouched. #}
+        {% if not show_archived %}
+        <button type="button" data-file-select-unseen
+                class="inline-flex min-h-9 items-center rounded-lg px-2 text-xs font-medium text-primary-700 hover:bg-primary-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 disabled:cursor-not-allowed disabled:opacity-50">
+            Select unseen
+        </button>
+        {# The whole-set counterpart to Select unseen: an explicit, account-wide
+           action that ignores the checkbox selection entirely. It lives here,
+           in the toolbar, not in the per-selection bar. Shown only while the
+           global unseen count is above zero, and the script re-hides it when
+           a bulk action drops the count to zero. #}
+        <button type="button" data-file-seen-all
+                class="inline-flex min-h-9 items-center rounded-lg border border-gray-300 bg-white px-2 text-xs font-medium text-gray-700 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 disabled:cursor-not-allowed disabled:opacity-50 {% if not unseen_count %}hidden{% endif %}">
+            Mark all unseen as seen
+        </button>
+        {% endif %}
+    </div>
+    <span class="text-xs text-gray-500">{{ files|length }} on this page</span>
+</div>
+{% endif %}
+
+<div data-file-list class="{% if not files %}hidden{% endif %} overflow-hidden rounded-lg border border-gray-200 bg-white shadow-sm">
     <div class="divide-y divide-gray-100">
         {% for file in files %}
-        {# A row inside a divided list has no free-standing border to color, so
-           the left accent bar IS its border. Keep that accent in the state
-           color and leave the surface alone — tinting the row made the file
-           name and metadata harder to read. #}
-        <a href="/files/{{ file.id }}" class="grid gap-3 px-4 py-4 transition-colors sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center {% if file.has_unseen_revision %}border-l-[3px] border-primary-500 hover:bg-gray-50{% else %}hover:bg-gray-50{% endif %}">
-            <div class="flex min-w-0 items-start gap-3">
-                <span class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-pink-50 text-pink-700">
-                    <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5A3.375 3.375 0 0010.125 2.25H8.25m2.25 0H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.625a9.375 9.375 0 00-9.375-9.375z" /></svg>
-                </span>
-                <div class="min-w-0">
-                    <div class="flex min-w-0 items-center gap-2"><p class="truncate text-sm font-semibold text-gray-900">{{ file.display_name }}</p>{% if file.has_unseen_revision %}<span class="shrink-0 rounded-full bg-primary-100 px-2 py-0.5 text-[11px] font-semibold text-primary-700">New version</span>{% endif %}</div>
-                    <p class="mt-1 truncate text-xs text-gray-500">{{ file.filename }} · {{ file.mime_type }}</p>
-                    {% if file.request_id %}<p class="mt-1 text-xs text-primary-600">Request output</p>{% endif %}
+        {% set is_archived = file.archived_at %}
+        {# Open rows get a selection checkbox. The checkbox is a sibling of the
+           link, never inside it: a control nested in an anchor is unreachable
+           by keyboard and steals the row's click target. #}
+        <div data-file-row
+             data-file-id="{{ file.id }}"
+             data-file-archived="{{ 'true' if is_archived else 'false' }}"
+             data-file-unseen="{{ 'true' if (not is_archived and not file.seen_at) else 'false' }}"
+             class="flex items-start gap-1 px-2 py-1">
+            <label class="-my-1 flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg hover:bg-gray-100 focus-within:ring-2 focus-within:ring-primary-500">
+                <input type="checkbox" data-file-select data-file-id="{{ file.id }}"
+                       class="h-5 w-5 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+                       aria-label="Select {{ file.display_name }}">
+            </label>
+            <div class="min-w-0 flex-1">
+                {# A row inside a divided list has no free-standing border to
+                   color, so the left accent bar IS its border. Keep that accent
+                   in the state color and leave the surface alone. #}
+                <a href="/files/{{ file.id }}" class="grid gap-3 rounded-lg px-2 py-3 transition-colors sm:grid-cols-[minmax(0,1fr)_auto] sm:items-center {% if file.has_unseen_revision %}border-l-[3px] border-primary-500 hover:bg-gray-50{% else %}hover:bg-gray-50{% endif %}">
+                    <div class="flex min-w-0 items-start gap-3">
+                        <span class="inline-flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-pink-50 text-pink-700">
+                            <svg class="h-5 w-5" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5A3.375 3.375 0 0010.125 2.25H8.25m2.25 0H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.625a9.375 9.375 0 00-9.375-9.375z" /></svg>
+                        </span>
+                        <div class="min-w-0">
+                            <div class="flex min-w-0 flex-wrap items-center gap-2">
+                                {# Minimal unread indicator: a dot, no label or
+                                   tooltip. Archived rows keep their existing
+                                   appearance and never show it. #}
+                                <span data-file-unread aria-hidden="true"
+                                      class="h-1.5 w-1.5 shrink-0 rounded-full bg-primary-600 {% if is_archived or file.seen_at %}hidden{% endif %}"></span>
+                                <p class="truncate text-sm font-semibold text-gray-900">{{ file.display_name }}</p>
+                                {% if is_archived %}<span class="shrink-0 rounded-full bg-gray-100 px-2 py-0.5 text-[11px] font-semibold text-gray-600">Archived</span>{% endif %}
+                                {% if file.has_unseen_revision and not is_archived %}<span class="shrink-0 rounded-full bg-primary-100 px-2 py-0.5 text-[11px] font-semibold text-primary-700">New version</span>{% endif %}
+                            </div>
+                            <p class="mt-1 truncate text-xs text-gray-500">{{ file.filename }} · {{ file.mime_type }}</p>
+                            {% if file.request_id %}<p class="mt-1 text-xs text-primary-600">Request output</p>{% endif %}
+                        </div>
+                    </div>
+                    <div class="text-xs text-gray-500 sm:text-right">
+                        <p>{{ file.size_bytes }} bytes</p>
+                        <p class="mt-1">{{ file.created_at.strftime('%Y-%m-%d %H:%M') }}</p>
+                    </div>
+                </a>
+                {% if is_archived %}
+                <div class="flex justify-end px-2 pb-2">
+                    <button type="button" data-file-action="unarchive" data-file-id="{{ file.id }}"
+                            class="inline-flex min-h-11 items-center rounded-lg border border-gray-300 bg-white px-3 text-xs font-medium text-gray-700 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500">
+                        Unarchive
+                    </button>
                 </div>
+                {% endif %}
             </div>
-            <div class="text-xs text-gray-500 sm:text-right">
-                <p>{{ file.size_bytes }} bytes</p>
-                <p class="mt-1">{{ file.created_at.strftime('%Y-%m-%d %H:%M') }}</p>
-            </div>
-        </a>
+        </div>
         {% endfor %}
     </div>
 </div>
 
-{% if total_pages > 1 %}
-<div class="mt-5 flex items-center justify-between text-sm">
-    {% if page > 1 %}<a href="/files?page={{ page - 1 }}&per_page={{ per_page }}" class="font-medium text-primary-600 hover:text-primary-700">Previous</a>{% else %}<span></span>{% endif %}
-    <span class="text-gray-500">Page {{ page }} of {{ total_pages }}</span>
-    {% if page < total_pages %}<a href="/files?page={{ page + 1 }}&per_page={{ per_page }}" class="font-medium text-primary-600 hover:text-primary-700">Next</a>{% else %}<span></span>{% endif %}
-</div>
-{% endif %}
-{% else %}
-<div class="border-y border-gray-200 py-16 text-center">
+{# Shown by the script when a bulk action removes the last row, and by the
+   server when the requested page is past the end of the list. An out-of-range
+   page must never masquerade as an empty account: it says so and offers the
+   way back instead of looking like data loss. #}
+<div data-file-empty class="{% if files %}hidden{% endif %} border-y border-gray-200 py-16 text-center">
     <svg class="mx-auto h-10 w-10 text-gray-300" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" d="M19.5 14.25v-2.625a3.375 3.375 0 00-3.375-3.375h-1.5A1.125 1.125 0 0113.5 7.125v-1.5A3.375 3.375 0 0010.125 2.25H8.25m2.25 0H5.625c-.621 0-1.125.504-1.125 1.125v17.25c0 .621.504 1.125 1.125 1.125h12.75c.621 0 1.125-.504 1.125-1.125V11.625a9.375 9.375 0 00-9.375-9.375z" /></svg>
+    {% if total_count == 0 %}
+    {% if show_archived %}
+    <p class="mt-3 text-sm font-medium text-gray-700">No archived files</p>
+    <p class="mt-1 text-sm text-gray-500">Files you archive appear here, untouched and restorable at any time.</p>
+    {% else %}
     <p class="mt-3 text-sm font-medium text-gray-700">No files yet</p>
     <p class="mt-1 text-sm text-gray-500">Files created by Lucent will appear here.</p>
+    {% endif %}
+    {% elif page > total_pages %}
+    <p class="mt-3 text-sm font-medium text-gray-700">No files on this page</p>
+    <p class="mt-1 text-sm text-gray-500">This page is past the end of the list — you asked for page {{ page }} of {{ total_pages }}.</p>
+    <p class="mt-3"><a data-file-page-first href="/files?page=1&per_page={{ per_page }}{% if show_archived %}&show_archived=1{% endif %}" class="font-medium text-primary-600 hover:text-primary-700">Go to page 1</a></p>
+    {% else %}
+    <p class="mt-3 text-sm font-medium text-gray-700">No files on this page</p>
+    <p class="mt-1 text-sm text-gray-500">Nothing is left on this page right now.</p>
+    {% endif %}
 </div>
+
+{% if total_count %}
+{# Previous/Next stay in place and go disabled at the ends, so the control
+   never shifts under the cursor. The page links are real navigations that
+   carry the current view (per_page + the archived filter). #}
+<nav data-file-pager aria-label="File pages" class="mt-5 flex flex-wrap items-center justify-between gap-3 text-sm">
+    {% if page > 1 %}
+    <a data-file-page-prev href="/files?page={{ page - 1 }}&per_page={{ per_page }}{% if show_archived %}&show_archived=1{% endif %}" class="font-medium text-primary-600 hover:text-primary-700">Previous</a>
+    {% else %}
+    <span data-file-page-prev aria-disabled="true" class="cursor-not-allowed font-medium text-gray-300">Previous</span>
+    {% endif %}
+    <span data-file-page-label class="text-gray-500">Page {{ page }} of {{ total_pages }}</span>
+    {% if page < total_pages %}
+    <a data-file-page-next href="/files?page={{ page + 1 }}&per_page={{ per_page }}{% if show_archived %}&show_archived=1{% endif %}" class="font-medium text-primary-600 hover:text-primary-700">Next</a>
+    {% else %}
+    <span data-file-page-next aria-disabled="true" class="cursor-not-allowed font-medium text-gray-300">Next</span>
+    {% endif %}
+    <span data-file-page-total class="text-gray-500">{{ total_count }} {{ 'file' if total_count == 1 else 'files' }}</span>
+</nav>
 {% endif %}
+
+{# Sticky but still in the document flow: when it is showing, its normal
+   position is after the last row, so it never covers that row. Hidden until a
+   row is selected. Archiving is a move, not a delete — the copy says so. #}
+<div data-file-bulk-bar role="region" aria-label="Bulk file actions"
+     class="sticky bottom-0 z-20 mt-4 hidden rounded-xl border border-gray-300 bg-white p-3 shadow-lg">
+    <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <p data-file-selection-count class="text-sm font-medium text-gray-800" aria-live="polite">0 files selected</p>
+        <div class="flex flex-wrap gap-2">
+            {% if show_archived %}
+            <button type="button" data-file-action="unarchive"
+                    class="inline-flex min-h-11 flex-1 items-center justify-center rounded-lg border border-transparent bg-primary-600 px-4 text-sm font-semibold text-white hover:bg-primary-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none">
+                Unarchive
+            </button>
+            {% else %}
+            {# Seen is the light, frequent action: primary and no confirm.
+               Archive is the heavier, hiding action: secondary, still
+               confirmed. Mark unseen appears only for an all-seen selection
+               so the undo lives in the same place. #}
+            <button type="button" data-file-action="seen"
+                    class="inline-flex min-h-11 flex-1 items-center justify-center rounded-lg border border-transparent bg-primary-600 px-4 text-sm font-semibold text-white hover:bg-primary-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none">
+                Mark as seen
+            </button>
+            <button type="button" data-file-action="unseen"
+                    class="hidden min-h-11 flex-1 items-center justify-center rounded-lg border border-primary-300 bg-white px-4 text-sm font-medium text-primary-700 hover:bg-primary-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none">
+                Mark unseen
+            </button>
+            <button type="button" data-file-action="archive"
+                    class="inline-flex min-h-11 flex-1 items-center justify-center rounded-lg border border-gray-300 bg-white px-4 text-sm font-medium text-gray-700 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none">
+                Archive
+            </button>
+            {% endif %}
+        </div>
+    </div>
+    <p class="mt-2 text-xs text-gray-500">{% if show_archived %}Unarchiving returns files to your active list. Nothing is deleted.{% else %}Marking files seen is reversible and does not remove them — they stay in this list. Archiving is also reversible: files are kept in full and can be unarchived at any time. Nothing is deleted.{% endif %}</p>
+    <p data-file-bulk-status role="status" aria-live="polite" class="mt-2 hidden text-xs text-gray-600"></p>
 </div>
+</div>
+<script nonce="{{ request.state.csp_nonce }}">
+(function () {
+    // Delegated listeners survive the live-refresh swap; the guard stops a
+    // refresh from stacking a second set on document.
+    if (window.__fileBulkInit) { return; }
+    window.__fileBulkInit = true;
+
+    var inFlight = false;
+
+    function resultsRegion() { return document.getElementById('files-live-content'); }
+    function fileRows() {
+        var region = resultsRegion();
+        return region ? Array.prototype.slice.call(region.querySelectorAll('[data-file-row]')) : [];
+    }
+    function selectionBoxes() {
+        return fileRows()
+            .map(function (row) { return row.querySelector('[data-file-select]'); })
+            .filter(function (box) { return !!box; });
+    }
+    function bar() { return document.querySelector('[data-file-bulk-bar]'); }
+    function rowForBox(box) { return box.closest ? box.closest('[data-file-row]') : null; }
+    function isUnseen(box) {
+        var row = rowForBox(box);
+        return !!row && row.getAttribute('data-file-unseen') === 'true';
+    }
+    function setRowSeen(row, seen) {
+        if (!row) { return; }
+        row.setAttribute('data-file-unseen', seen ? 'false' : 'true');
+        var marker = row.querySelector('[data-file-unread]');
+        if (marker) { marker.classList.toggle('hidden', seen); }
+    }
+    function updateUnseenBadge(total) {
+        var value = Math.max(0, total);
+        // The whole-set action is offered only while something is unseen.
+        var seenAll = document.querySelector('[data-file-seen-all]');
+        if (seenAll) { seenAll.classList.toggle('hidden', value <= 0); }
+        var badge = document.querySelector('[data-file-unseen-badge]');
+        if (!badge) { return; }
+        badge.setAttribute('data-file-unseen-count', String(value));
+        badge.textContent = value + ' new';
+        badge.classList.toggle('hidden', value <= 0);
+    }
+    function setStatus(message, isError) {
+        var status = document.querySelector('[data-file-bulk-status]');
+        if (!status) { return; }
+        status.textContent = message || '';
+        status.classList.toggle('hidden', !message);
+        status.classList.toggle('text-red-600', !!isError);
+        status.classList.toggle('text-gray-600', !isError);
+    }
+    function sync() {
+        var boxes = selectionBoxes();
+        var checked = boxes.filter(function (box) { return box.checked; });
+        var all = document.querySelector('[data-file-select-all]');
+        if (all) {
+            all.disabled = boxes.length === 0;
+            all.checked = boxes.length > 0 && checked.length === boxes.length;
+            all.indeterminate = checked.length > 0 && checked.length < boxes.length;
+        }
+        var count = document.querySelector('[data-file-selection-count]');
+        if (count) {
+            count.textContent = checked.length + (checked.length === 1 ? ' file selected' : ' files selected');
+        }
+        // Select-unseen is only useful while some visible row is unseen.
+        var selectUnseen = document.querySelector('[data-file-select-unseen]');
+        if (selectUnseen) {
+            selectUnseen.disabled = boxes.filter(isUnseen).length === 0;
+        }
+        // Seen and unseen are two directions of the same reversible action:
+        // offer "Mark unseen" only when every selected row is already seen,
+        // otherwise "Mark as seen" applies to the mixed selection.
+        var seenButton = document.querySelector('[data-file-action="seen"]');
+        var unseenButton = document.querySelector('[data-file-action="unseen"]');
+        if (seenButton && unseenButton) {
+            var allSeen = checked.length > 0 && checked.every(function (box) { return !isUnseen(box); });
+            seenButton.classList.toggle('hidden', allSeen);
+            unseenButton.classList.toggle('hidden', !allSeen);
+        }
+        var actionBar = bar();
+        if (actionBar) { actionBar.classList.toggle('hidden', checked.length === 0); }
+        // The global chat launcher is fixed to the same corner the action bar
+        // uses; at 360px it sits on top of the primary action. Hide it while a
+        // selection is active and restore whatever it was before.
+        var fab = document.getElementById('chat-fab');
+        if (fab) {
+            if (checked.length > 0) {
+                if (fab.dataset.fileHidden === undefined) {
+                    fab.dataset.fileHidden = fab.style.display || '';
+                }
+                fab.style.display = 'none';
+            } else if (fab.dataset.fileHidden !== undefined) {
+                fab.style.display = fab.dataset.fileHidden;
+                delete fab.dataset.fileHidden;
+            }
+        }
+    }
+    function adjustCount(name, delta) {
+        var el = document.querySelector('[data-file-count="' + name + '"]');
+        if (!el) { return; }
+        var current = parseInt(el.textContent, 10);
+        if (!isNaN(current)) { el.textContent = String(Math.max(0, current + delta)); }
+    }
+    function showEmptyIfNeeded() {
+        if (fileRows().length > 0) { return; }
+        var list = document.querySelector('[data-file-list]');
+        var toolbar = document.querySelector('[data-file-toolbar]');
+        var empty = document.querySelector('[data-file-empty]');
+        if (list) { list.classList.add('hidden'); }
+        if (toolbar) { toolbar.classList.add('hidden'); }
+        if (empty) { empty.classList.remove('hidden'); }
+    }
+    function esc(value) {
+        return (window.CSS && CSS.escape) ? CSS.escape(value) : String(value).replace(/["\\]/g, '\\$&');
+    }
+    function applyResults(payload, action, scrollY) {
+        var summary = payload.summary || {};
+        // Seen/unseen is a display toggle, not a move: every row stays in the
+        // list, in the same order. Only the marker and the badge change.
+        if (action === 'seen' || action === 'unseen') {
+            payload.results.forEach(function (item) {
+                if (item.outcome === 'updated' || item.outcome === 'unchanged') {
+                    var row = document.querySelector('[data-file-row][data-file-id="' + esc(item.id) + '"]');
+                    if (row) { setRowSeen(row, action === 'seen'); }
+                }
+            });
+            if (typeof payload.unseen_count === 'number') {
+                updateUnseenBadge(payload.unseen_count);
+            }
+            var unchanged = summary.unchanged || 0;
+            var notFound = summary.not_found || 0;
+            var message = 'Marked ' + (summary.updated || 0) +
+                (action === 'seen' ? ' as seen' : ' unseen');
+            if (unchanged > 0) {
+                message += '. ' + unchanged +
+                    (unchanged === 1 ? ' was already ' : ' were already ') +
+                    (action === 'seen' ? 'seen' : 'unseen');
+            }
+            if (notFound > 0) {
+                message += '. ' + notFound + ' could not be updated and stay selected';
+            }
+            setStatus(message + '.', notFound > 0);
+            return;
+        }
+
+        var moved = 0;
+        var failed = 0;
+        payload.results.forEach(function (item) {
+            // "unchanged" means the server confirmed the item is already in the
+            // target state; retries are safe, so it behaves like an update.
+            if (item.outcome === 'updated' || item.outcome === 'unchanged') {
+                var row = document.querySelector('[data-file-row][data-file-id="' + esc(item.id) + '"]');
+                if (row) { row.remove(); }
+                moved += 1;
+            } else {
+                failed += 1;
+            }
+        });
+        // The current view loses the rows that moved out of it; the archived
+        // total moves the other way.
+        adjustCount('total', -moved);
+        adjustCount('archived', action === 'archive' ? moved : -moved);
+        showEmptyIfNeeded();
+        // Rows above the viewport may have been removed; put the scroll back.
+        window.scrollTo(0, Math.min(scrollY, document.body.scrollHeight));
+        if (failed > 0) {
+            var verb = action === 'archive' ? 'archived' : 'unarchived';
+            // Failed rows were never unchecked, so they stay selected and the
+            // bar stays up for a retry.
+            setStatus('Moved ' + moved + '. ' + failed + ' could not be ' + verb + ' and stay selected.', true);
+        } else {
+            setStatus('');
+        }
+    }
+
+    document.addEventListener('change', function (event) {
+        var target = event.target;
+        if (!target || !target.matches) { return; }
+        if (target.matches('input[data-file-select-all]')) {
+            selectionBoxes().forEach(function (box) { box.checked = target.checked; });
+            target.indeterminate = false;
+            sync();
+        } else if (target.matches('input[data-file-select]')) {
+            sync();
+        }
+    });
+
+    // A live refresh replaces the rows and the bar; re-run sync so the count,
+    // the bar and the chat launcher match the freshly rendered markup.
+    document.addEventListener('htmx:afterSwap', sync);
+
+    document.addEventListener('click', function (event) {
+        // Paging is a real navigation, but clear the selection before leaving
+        // so it cannot survive — the browser's back/forward cache snapshots
+        // the DOM as it was, and the bulk endpoints are id-based. This also
+        // drops the sticky bar and the select-all indeterminate state.
+        var pageLink = event.target.closest
+            ? event.target.closest('[data-file-pager] a, [data-file-page-first]')
+            : null;
+        if (pageLink) {
+            selectionBoxes().forEach(function (box) { box.checked = false; });
+            var selectAll = document.querySelector('[data-file-select-all]');
+            if (selectAll) { selectAll.checked = false; selectAll.indeterminate = false; }
+            sync();
+            return;
+        }
+        var seenAllButton = event.target.closest ? event.target.closest('[data-file-seen-all]') : null;
+        if (seenAllButton) {
+            event.preventDefault();
+            // A separate, explicit account-wide action: it deliberately does
+            // NOT read the checkbox selection. Confirm copy names the true
+            // scope (every page) and the reverse action.
+            if (inFlight) { return; }
+            if (!window.confirm(
+                'Mark all unseen files as seen?\n\n' +
+                'This affects every unseen file in your account, across all pages — not just this page. ' +
+                'It is reversible: files can be marked unseen again with Mark unseen. Nothing is deleted.'
+            )) {
+                return;
+            }
+            var seenAllCsrf = document.querySelector('meta[name="csrf-token"]');
+            inFlight = true;
+            seenAllButton.disabled = true;
+            setStatus('Saving…', false);
+            fetch('/files/bulk-seen-all', {
+                method: 'POST',
+                headers: {
+                    'X-CSRF-Token': seenAllCsrf ? seenAllCsrf.getAttribute('content') : ''
+                }
+            }).then(function (response) {
+                return response.json().catch(function () { return null; }).then(function (data) {
+                    if (!response.ok || !data || typeof data.updated !== 'number') {
+                        throw new Error((data && data.detail) || 'The server did not accept the change.');
+                    }
+                    return data;
+                });
+            }).then(function (data) {
+                // Every row on this page is now seen: clear the markers in
+                // place, then move the badge and hide the whole-set action.
+                fileRows().forEach(function (row) { setRowSeen(row, true); });
+                updateUnseenBadge(typeof data.unseen_count === 'number' ? data.unseen_count : 0);
+                setStatus('Marked ' + data.updated +
+                    (data.updated === 1 ? ' file' : ' files') + ' seen across all pages.', false);
+            }).catch(function (error) {
+                setStatus(error && error.message ? error.message : 'Could not mark all files seen.', true);
+            }).finally(function () {
+                inFlight = false;
+                seenAllButton.disabled = false;
+                sync();
+            });
+            return;
+        }
+        var selectUnseen = event.target.closest ? event.target.closest('[data-file-select-unseen]') : null;
+        if (selectUnseen) {
+            event.preventDefault();
+            // Replace the selection with exactly the unseen rows on this page;
+            // ordinary select-all is untouched by this path.
+            selectionBoxes().forEach(function (box) { box.checked = isUnseen(box); });
+            sync();
+            return;
+        }
+        var button = event.target.closest ? event.target.closest('[data-file-action]') : null;
+        if (!button) { return; }
+        event.preventDefault();
+        // The in-flight flag is the real double-click guard; disabling the
+        // buttons is the visible signal of the same state.
+        if (inFlight) { return; }
+        var action = button.getAttribute('data-file-action');
+        var rowId = button.getAttribute('data-file-id');
+        var boxes = rowId ? [] : selectionBoxes().filter(function (box) { return box.checked; });
+        var ids = rowId ? [rowId] : boxes.map(function (box) { return box.getAttribute('data-file-id'); });
+        if (!ids.length) { return; }
+        if (action === 'archive' && !window.confirm(
+            'Archive ' + ids.length + (ids.length === 1 ? ' file' : ' files') + '?\n\n' +
+            'Archived files leave this list but are kept in full — you can unarchive them at any time. Nothing is deleted.'
+        )) {
+            return;
+        }
+
+        var controls = Array.prototype.slice.call(document.querySelectorAll('[data-file-action]'));
+        var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+        var scrollY = window.scrollY;
+
+        inFlight = true;
+        controls.forEach(function (control) { control.disabled = true; });
+        setStatus('Saving…', false);
+
+        var endpoint = (action === 'seen' || action === 'unseen')
+            ? '/files/bulk-seen'
+            : '/files/bulk-archive';
+        fetch(endpoint, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRF-Token': csrfMeta ? csrfMeta.getAttribute('content') : ''
+            },
+            body: JSON.stringify({ ids: ids, action: action })
+        }).then(function (response) {
+            return response.json().catch(function () { return null; }).then(function (data) {
+                if (!response.ok || !data || !Array.isArray(data.results)) {
+                    throw new Error((data && data.detail) || 'The server did not accept the change.');
+                }
+                return data;
+            });
+        }).then(function (data) {
+            applyResults(data, action, scrollY);
+        }).catch(function (error) {
+            // Nothing was removed, so the selection stays exactly as it was.
+            setStatus(error && error.message ? error.message : 'Could not update the selected files.', true);
+        }).finally(function () {
+            inFlight = false;
+            controls.forEach(function (control) { control.disabled = false; });
+            sync();
+        });
+    });
+
+    sync();
+})();
+</script>
 {% endblock %}

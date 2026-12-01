@@ -1282,3 +1282,330 @@ async def test_state_filter_narrows_results(interaction_user, db_pool, web_clien
 
     assert resp.status_code == 200
     assert waiting["title"] in resp.text
+
+
+async def _bulk_close(web_client, ids, status, *, csrf=True):
+    headers = {"X-CSRF-Token": web_client._csrf_token} if csrf else {}
+    return await web_client.post(
+        "/handoffs/bulk-close",
+        json={"interaction_ids": [str(i) for i in ids], "status": status},
+        headers=headers,
+    )
+
+
+@pytest.mark.asyncio
+async def test_bulk_close_dismisses_many(interaction_user, db_pool, web_client):
+    repo = UserInteractionRepository(db_pool)
+    marker = uuid4().hex[:8]
+    items = [
+        await _make_handoff(repo, interaction_user, title=f"Bulk dismiss {marker} {i}")
+        for i in range(3)
+    ]
+    ids = [str(item["id"]) for item in items]
+
+    resp = await _bulk_close(web_client, ids, "dismissed")
+
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["status"] == "dismissed"
+    assert payload["summary"] == {"updated": 3, "unchanged": 0, "not_found": 0}
+    assert [r["outcome"] for r in payload["results"]] == ["updated"] * 3
+    assert [r["id"] for r in payload["results"]] == ids
+    for item in items:
+        detail = await repo.get_interaction(
+            item["id"],
+            interaction_user["organization_id"],
+            user_id=interaction_user["id"],
+        )
+        assert detail["status"] == "dismissed"
+        assert detail["dismissed_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_bulk_close_completes_many(interaction_user, db_pool, web_client):
+    repo = UserInteractionRepository(db_pool)
+    marker = uuid4().hex[:8]
+    items = [
+        await _make_handoff(repo, interaction_user, title=f"Bulk complete {marker} {i}")
+        for i in range(4)
+    ]
+    ids = [str(item["id"]) for item in items]
+
+    resp = await _bulk_close(web_client, ids, "resolved")
+
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["summary"] == {"updated": 4, "unchanged": 0, "not_found": 0}
+    for item in items:
+        detail = await repo.get_interaction(
+            item["id"],
+            interaction_user["organization_id"],
+            user_id=interaction_user["id"],
+        )
+        assert detail["status"] == "resolved"
+        assert detail["resolved_at"] is not None
+
+
+@pytest.mark.asyncio
+async def test_bulk_close_is_idempotent(interaction_user, db_pool, web_client):
+    repo = UserInteractionRepository(db_pool)
+    marker = uuid4().hex[:8]
+    items = [
+        await _make_handoff(repo, interaction_user, title=f"Idempotent {marker} {i}")
+        for i in range(2)
+    ]
+    ids = [str(item["id"]) for item in items]
+
+    first = await _bulk_close(web_client, ids, "dismissed")
+    assert first.status_code == 200
+    assert first.json()["summary"]["updated"] == 2
+    before = []
+    for item in items:
+        detail = await repo.get_interaction(
+            item["id"],
+            interaction_user["organization_id"],
+            user_id=interaction_user["id"],
+        )
+        before.append(detail["dismissed_at"])
+
+    second = await _bulk_close(web_client, ids, "dismissed")
+
+    assert second.status_code == 200
+    payload = second.json()
+    assert payload["summary"] == {"updated": 0, "unchanged": 2, "not_found": 0}
+    assert [r["outcome"] for r in payload["results"]] == ["unchanged", "unchanged"]
+    for item, timestamp in zip(items, before):
+        detail = await repo.get_interaction(
+            item["id"],
+            interaction_user["organization_id"],
+            user_id=interaction_user["id"],
+        )
+        assert detail["dismissed_at"] == timestamp
+
+
+@pytest.mark.asyncio
+async def test_bulk_close_rejects_unknown_status(interaction_user, db_pool, web_client):
+    repo = UserInteractionRepository(db_pool)
+    item = await _make_handoff(repo, interaction_user, title="Unknown status probe")
+
+    unknown = await _bulk_close(web_client, [str(item["id"])], "closed")
+
+    assert unknown.status_code == 422
+    assert "Invalid status" in unknown.json()["detail"]
+
+    # A real schema status that is not a close target is refused too.
+    not_close = await _bulk_close(web_client, [str(item["id"])], "open")
+    assert not_close.status_code == 422
+    assert "not a close status" in not_close.json()["detail"]
+
+    detail = await repo.get_interaction(
+        item["id"],
+        interaction_user["organization_id"],
+        user_id=interaction_user["id"],
+    )
+    assert detail["status"] == "open"
+
+
+@pytest.mark.asyncio
+async def test_bulk_close_reports_mixed_outcomes(interaction_user, db_pool, web_client):
+    repo = UserInteractionRepository(db_pool)
+    marker = uuid4().hex[:8]
+    already = await _make_handoff(repo, interaction_user, title=f"Mixed done {marker}")
+    pending = await _make_handoff(repo, interaction_user, title=f"Mixed open {marker}")
+    await repo.dismiss_interaction(
+        interaction_id=already["id"],
+        org_id=interaction_user["organization_id"],
+        user_id=interaction_user["id"],
+    )
+    missing = str(uuid4())
+
+    resp = await _bulk_close(web_client, [already["id"], pending["id"], missing], "dismissed")
+
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["summary"] == {"updated": 1, "unchanged": 1, "not_found": 1}
+    outcomes = {r["id"]: r["outcome"] for r in payload["results"]}
+    assert outcomes == {
+        str(already["id"]): "unchanged",
+        str(pending["id"]): "updated",
+        missing: "not_found",
+    }
+
+
+@pytest.mark.asyncio
+async def test_bulk_close_cross_user_id_does_not_leak(interaction_user, db_pool, web_client):
+    repo = UserInteractionRepository(db_pool)
+    other = await UserRepository(db_pool).create(
+        external_id=f"{interaction_user['external_id']}-other",
+        provider="local",
+        organization_id=interaction_user["organization_id"],
+        email=f"{interaction_user['external_id']}-other@test.com",
+        display_name="Other User",
+    )
+    foreign = await _make_handoff(repo, other, title="Belongs to another user")
+    foreign_id = str(foreign["id"])
+    nonexistent_id = str(uuid4())
+
+    resp = await _bulk_close(web_client, [foreign_id, nonexistent_id], "dismissed")
+
+    assert resp.status_code == 200
+    payload = resp.json()
+    assert payload["summary"] == {"updated": 0, "unchanged": 0, "not_found": 2}
+    # A foreign id and a nonexistent id are indistinguishable: identical keys,
+    # same outcome, and no status/title/existence detail either way.
+    for result in payload["results"]:
+        assert set(result.keys()) == {"id", "outcome"}
+        assert result["outcome"] == "not_found"
+    assert {r["id"] for r in payload["results"]} == {foreign_id, nonexistent_id}
+
+    unchanged = await repo.get_interaction(
+        foreign_id,
+        interaction_user["organization_id"],
+        user_id=other["id"],
+    )
+    assert unchanged["status"] == "open"
+    assert unchanged["dismissed_at"] is None
+
+
+@pytest.mark.asyncio
+async def test_bulk_close_batch_of_one_matches_single_item_path(
+    interaction_user, db_pool, web_client
+):
+    repo = UserInteractionRepository(db_pool)
+    marker = uuid4().hex[:8]
+    via_bulk = await _make_handoff(repo, interaction_user, title=f"Batch one {marker}")
+    via_single = await _make_handoff(repo, interaction_user, title=f"Single one {marker}")
+
+    bulk_resp = await _bulk_close(web_client, [str(via_bulk["id"])], "resolved")
+    single_resp = await web_client.post(
+        f"/handoffs/{via_single['id']}/resolve",
+        data=_csrf_data(web_client),
+    )
+
+    assert bulk_resp.status_code == 200
+    assert single_resp.status_code == 303
+
+    bulk_detail = await repo.get_interaction(
+        via_bulk["id"],
+        interaction_user["organization_id"],
+        user_id=interaction_user["id"],
+    )
+    single_detail = await repo.get_interaction(
+        via_single["id"],
+        interaction_user["organization_id"],
+        user_id=interaction_user["id"],
+    )
+    assert bulk_detail["status"] == single_detail["status"] == "resolved"
+    assert bulk_detail["resolved_at"] is not None
+    assert single_detail["resolved_at"] is not None
+    assert bulk_detail["dismissed_at"] is None
+    assert single_detail["dismissed_at"] is None
+    assert bulk_detail["message_count"] == single_detail["message_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_bulk_close_rejects_oversized_and_empty_batches(
+    interaction_user, db_pool, web_client
+):
+    oversized = await _bulk_close(web_client, [str(uuid4()) for _ in range(101)], "dismissed")
+    empty = await _bulk_close(web_client, [], "dismissed")
+
+    assert oversized.status_code == 400
+    assert "At most 100" in oversized.json()["detail"]
+    assert empty.status_code == 400
+    assert "At least one" in empty.json()["detail"]
+
+
+@pytest.mark.asyncio
+async def test_bulk_close_requires_csrf(interaction_user, db_pool, web_client):
+    repo = UserInteractionRepository(db_pool)
+    item = await _make_handoff(repo, interaction_user, title="CSRF probe")
+
+    resp = await _bulk_close(web_client, [str(item["id"])], "dismissed", csrf=False)
+
+    assert resp.status_code == 403
+    detail = await repo.get_interaction(
+        item["id"],
+        interaction_user["organization_id"],
+        user_id=interaction_user["id"],
+    )
+    assert detail["status"] == "open"
+
+# --- Selection UI: server-rendered markers -------------------------------
+# The select-all / indeterminate behaviour is JavaScript; this repo has no JS
+# test harness, so these tests pin the markup contract the script relies on.
+
+ROW_CHECKBOX = '<input type="checkbox" data-handoff-select data-handoff-id='
+SELECT_ALL_CHECKBOX = '<input type="checkbox" data-handoff-select-all'
+BULK_BAR_HIDDEN = 'sticky bottom-0 z-20 mt-4 hidden'
+
+
+@pytest.mark.asyncio
+async def test_handoffs_list_renders_selection_controls_and_bulk_bar(
+    interaction_user, db_pool, web_client
+):
+    repo = UserInteractionRepository(db_pool)
+    marker = uuid4().hex[:8]
+    first = await _make_handoff(repo, interaction_user, title=f"Open one {marker}")
+    second = await _make_handoff(
+        repo,
+        interaction_user,
+        title=f"Open two {marker}",
+        requires_response=True,
+    )
+
+    resp = await web_client.get("/handoffs")
+
+    assert resp.status_code == 200
+    # One checkbox per open row, carrying the id the script sends back.
+    assert resp.text.count(ROW_CHECKBOX) == 2
+    assert f'data-handoff-id="{first["id"]}"' in resp.text
+    assert f'data-handoff-id="{second["id"]}"' in resp.text
+    # Header checkbox and the page-level open count.
+    assert SELECT_ALL_CHECKBOX in resp.text
+    assert 'aria-label="Select all open handoffs on this page"' in resp.text
+    # Empty selection: the bar is rendered but hidden until a row is selected.
+    assert 'data-handoff-bulk-bar' in resp.text
+    assert BULK_BAR_HIDDEN in resp.text
+    assert 'data-handoff-selection-count' in resp.text
+    assert '0 handoffs selected' in resp.text
+    assert 'data-handoff-action="dismiss"' in resp.text
+    assert 'data-handoff-action="resolve"' in resp.text
+    assert 'Mark completed' in resp.text
+    # CSRF travels in the meta tag the script reads and the header it sends.
+    assert '<meta name="csrf-token" content="test-csrf-inbox-token">' in resp.text
+    assert 'X-CSRF-Token' in resp.text
+
+
+@pytest.mark.asyncio
+async def test_handoffs_list_empty_view_has_no_selection_controls(
+    interaction_user, db_pool, web_client
+):
+    resp = await web_client.get("/handoffs")
+
+    assert resp.status_code == 200
+    assert "No handoffs" in resp.text
+    assert SELECT_ALL_CHECKBOX not in resp.text
+    assert ROW_CHECKBOX not in resp.text
+    # The bar still ships (hidden) so the script has a stable target.
+    assert 'data-handoff-bulk-bar' in resp.text
+    assert BULK_BAR_HIDDEN in resp.text
+
+
+@pytest.mark.asyncio
+async def test_handoffs_list_resolved_view_has_no_selectable_rows(
+    interaction_user, db_pool, web_client
+):
+    repo = UserInteractionRepository(db_pool)
+    marker = uuid4().hex[:8]
+    item = await _make_handoff(repo, interaction_user, title=f"Finished item {marker}")
+    await _bulk_close(web_client, [item["id"]], "resolved")
+
+    resp = await web_client.get("/handoffs", params={"status": "resolved"})
+
+    assert resp.status_code == 200
+    assert f"Finished item {marker}" in resp.text
+    # Closed rows are not selectable, so neither control should render.
+    assert SELECT_ALL_CHECKBOX not in resp.text
+    assert ROW_CHECKBOX not in resp.text
+    assert 'data-handoff-section' in resp.text

@@ -4,10 +4,15 @@ from math import ceil
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, Form, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
+from pydantic import BaseModel, Field
 
+from lucent.auth_providers import CSRF_COOKIE_NAME
 from lucent.db import get_pool
-from lucent.db.user_interactions import UserInteractionRepository
+from lucent.db.user_interactions import (
+    MAX_BULK_CLOSE_INTERACTIONS,
+    UserInteractionRepository,
+)
 
 from ._shared import (
     _check_csrf,
@@ -20,6 +25,11 @@ from ._shared import (
 router = APIRouter()
 
 ALLOWED_PER_PAGE = {10, 25, 50}
+
+
+class _BulkCloseBody(BaseModel):
+    interaction_ids: list[str] = Field(default_factory=list)
+    status: str = Field(..., description="Target close status: resolved or dismissed")
 
 
 def _reference_url(ref: dict) -> str:
@@ -272,6 +282,9 @@ async def handoffs_list(
             "per_page": per_page,
             "total_pages": total_pages,
             "total_count": total_count,
+            # Read the double-submit token the page will send back as
+            # X-CSRF-Token, mirroring the other session-cookie list routes.
+            "csrf_token": request.cookies.get(CSRF_COOKIE_NAME, ""),
         },
     )
 
@@ -401,3 +414,50 @@ async def handoff_dismiss(
     if not result:
         raise HTTPException(404, "Handoff not found")
     return RedirectResponse("/handoffs", status_code=303)
+
+
+@router.post("/handoffs/bulk-close")
+async def handoffs_bulk_close(request: Request, body: _BulkCloseBody):
+    """Close many handoffs for the current user, with per-item outcomes.
+
+    This is a session-cookie route (not the bearer-key API) and CSRF travels in
+    the ``X-CSRF-Token`` header, matching the other session-cookie JSON routes:
+    the caller is the handoffs page itself, not a machine client. Every item is
+    scoped to the effective user, so a cross-user id is reported ``not_found``
+    exactly like an id that does not exist.
+    """
+    token = (
+        request.headers.get("X-CSRF-Token")
+        or request.headers.get("X-CSRFToken")
+        or ""
+    )
+    await _check_csrf(request, form_token=token)
+    user = await get_user_context(request)
+    if not user.organization_id:
+        return JSONResponse({"detail": "Organization context required"}, status_code=400)
+    if not body.interaction_ids:
+        return JSONResponse(
+            {"detail": "At least one interaction id is required"}, status_code=400
+        )
+    if len(body.interaction_ids) > MAX_BULK_CLOSE_INTERACTIONS:
+        return JSONResponse(
+            {
+                "detail": (
+                    f"At most {MAX_BULK_CLOSE_INTERACTIONS} interactions can be "
+                    "closed at once"
+                )
+            },
+            status_code=400,
+        )
+
+    pool = await get_pool()
+    repo = UserInteractionRepository(pool)
+    try:
+        return await repo.close_interactions_bulk(
+            interaction_ids=body.interaction_ids,
+            org_id=str(user.organization_id),
+            user_id=str(user.id),
+            status=body.status,
+        )
+    except ValueError as exc:
+        return JSONResponse({"detail": str(exc)}, status_code=422)

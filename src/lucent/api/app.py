@@ -612,7 +612,7 @@ def create_app() -> FastAPI:
                         from lucent.db.files import UserFileRepository
 
                         request.state.user_file_unseen_count = (
-                            await UserFileRepository(pool).count_unseen_current_revisions(
+                            await UserFileRepository(pool).count_unseen_files(
                                 str(org_id), str(effective_user.id)
                             )
                         )

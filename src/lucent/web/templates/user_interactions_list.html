@@ -2,6 +2,10 @@
 
 {% block title %}Handoffs - Lucent{% endblock %}
 
+{% block extra_head %}
+<meta name="csrf-token" content="{{ csrf_token }}">
+{% endblock %}
+
 {% macro type_label(item) %}
 {% if item.interaction_type == 'clarification' %}Question{% elif item.interaction_type == 'workflow_output' %}Workflow update{% elif item.interaction_type == 'review' %}Review{% elif item.interaction_type == 'decision' %}Decision{% elif item.interaction_type == 'handoff' %}Handoff{% else %}Message{% endif %}
 {% endmacro %}
@@ -35,14 +39,32 @@
 
 {% macro interaction_card(item, lane='default') %}
 {% set has_state = item.needs_response or item.is_unread %}
+{# Open rows get a selection checkbox. The checkbox is a sibling of the link,
+   never inside it: a control nested in an anchor is unreachable by keyboard
+   and steals the card's click target. #}
+{% set is_open = item.status not in ('resolved', 'dismissed') %}
 {# State is carried by the BORDER only — see activity_list.html request_card.
    Reply-needed uses the theme pink so the whole product speaks one language.
    State cards carry .lucent-state-card so base.html's neutral-card border
    override does not swallow the accent. #}
-<a href="/handoffs/{{ item.id }}" class="block rounded-xl border p-4 shadow-sm transition-all hover:shadow-md
+<div data-handoff-row
+     data-handoff-id="{{ item.id }}"
+     data-handoff-status="{{ item.status }}"
+     data-handoff-title="{{ item.title }}"
+     data-handoff-needs-response="{{ 'true' if item.needs_response else 'false' }}"
+     data-handoff-unread="{{ 'true' if item.is_unread else 'false' }}"
+     class="flex items-start gap-2 rounded-xl border p-4 shadow-sm transition-all hover:shadow-md
     {% if has_state %}lucent-state-card {% endif %}{% if item.needs_response %}border-pink-500 bg-white hover:border-pink-400
     {% elif item.is_unread %}border-primary-400 bg-white hover:border-primary-500
     {% else %}border-gray-200 bg-white hover:border-gray-300{% endif %}">
+    {% if is_open %}
+    <label class="-my-1 -ml-1 flex h-11 w-11 shrink-0 cursor-pointer items-center justify-center rounded-lg hover:bg-gray-100 focus-within:ring-2 focus-within:ring-primary-500">
+        <input type="checkbox" data-handoff-select data-handoff-id="{{ item.id }}"
+               class="h-5 w-5 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+               aria-label="Select {{ item.title }}">
+    </label>
+    {% endif %}
+    <a href="/handoffs/{{ item.id }}" class="min-w-0 flex-1 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500">
     <div class="flex items-start justify-between gap-4">
         <div class="min-w-0 flex-1">
             <div class="flex items-center gap-2 flex-wrap">
@@ -72,7 +94,8 @@
             <div>{{ item.updated_at.strftime('%H:%M') if item.updated_at }}</div>
         </div>
     </div>
-</a>
+    </a>
+</div>
 {% endmacro %}
 
 {% block content %}
@@ -94,17 +117,17 @@
                class="flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors hover:bg-gray-100 hover:text-gray-800"
                title="Handoffs waiting for your reply">
                 <span class="h-1.5 w-1.5 rounded-full bg-pink-500"></span>
-                <span>{{ needs_response|length }}</span><span class="hidden sm:inline">need reply</span>
+                <span data-handoff-count="needs_response">{{ needs_response|length }}</span><span class="hidden sm:inline">need reply</span>
             </a>
             <a href="/handoffs"
                class="flex items-center gap-1.5 rounded-md px-2 py-1 transition-colors hover:bg-gray-100 hover:text-gray-800"
                title="Handoffs you have not opened yet">
                 <span class="h-1.5 w-1.5 rounded-full bg-primary-500"></span>
-                <span>{{ unread|length }}</span><span class="hidden sm:inline">new</span>
+                <span data-handoff-count="new">{{ unread|length }}</span><span class="hidden sm:inline">new</span>
             </a>
             <span class="flex items-center gap-1.5 px-2 py-1" title="Handoffs in this view">
                 <span class="h-1.5 w-1.5 rounded-full bg-gray-400"></span>
-                <span>{{ total_count }}</span><span class="hidden sm:inline">total</span>
+                <span data-handoff-count="total">{{ total_count }}</span><span class="hidden sm:inline">total</span>
             </span>
         </div>
     </div>
@@ -148,8 +171,24 @@
 
 <div id="handoff-results">
 
+{# Selection controls live inside the HTMX-swapped results region so a filter
+   change replaces them together with the rows they act on. Only open rows can
+   be selected; a resolved/dismissed-only view shows no selector at all. #}
+{% set open_items = items | rejectattr('status', 'in', ['resolved', 'dismissed']) | list %}
+{% if open_items %}
+<div class="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-gray-200 bg-white px-2 py-1">
+    <label class="inline-flex min-h-11 cursor-pointer items-center gap-2 pr-1 text-sm font-medium text-gray-700">
+        <input type="checkbox" data-handoff-select-all
+               class="h-5 w-5 rounded border-gray-300 text-primary-600 focus:ring-primary-500"
+               aria-label="Select all open handoffs on this page">
+        Select all open
+    </label>
+    <span class="text-xs text-gray-500">{{ open_items|length }} open on this page</span>
+</div>
+{% endif %}
+
 {% if needs_response %}
-<section class="mb-6" aria-labelledby="needs-response-heading">
+<section class="mb-6" data-handoff-section aria-labelledby="needs-response-heading">
     <div class="mb-3 rounded-xl border border-pink-200 bg-pink-50 px-4 py-3">
         <h2 id="needs-response-heading" class="text-sm font-semibold text-pink-950">Waiting on you</h2>
         <p class="mt-0.5 text-sm text-pink-800">Lucent needs an answer or decision before moving on.</p>
@@ -161,7 +200,7 @@
 {% endif %}
 
 {% if unread %}
-<section class="mb-6" aria-labelledby="unread-heading">
+<section class="mb-6" data-handoff-section aria-labelledby="unread-heading">
     <div class="mb-3 rounded-xl border border-primary-200 bg-primary-50 px-4 py-3">
         <h2 id="unread-heading" class="text-sm font-semibold text-primary-950">New from Lucent</h2>
         <p class="mt-0.5 text-sm text-primary-800">Updates you can read or discuss right here.</p>
@@ -173,13 +212,13 @@
 {% endif %}
 
 {% if other %}
-<section aria-labelledby="other-heading">
+<section data-handoff-section aria-labelledby="other-heading">
     <div class="mb-3 flex items-center justify-between gap-3">
         <div>
             <h2 id="other-heading" class="text-sm font-semibold text-gray-900">{% if needs_response or unread %}Other handoffs{% else %}Handoffs{% endif %}</h2>
             <p class="mt-0.5 text-sm text-gray-500">Use the filters above to see older or finished items.</p>
         </div>
-        <span class="rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-600">{{ other|length }}</span>
+        <span data-handoff-count="other" class="rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-600">{{ other|length }}</span>
     </div>
     <div class="space-y-3">
         {% for item in other %}{{ interaction_card(item) }}{% endfor %}
@@ -204,6 +243,201 @@
     {% endfor %}
 </div>
 {% endif %}
+
+{# Revealed by the script when a bulk close removes the last row, so the page
+   says what happened without a reload. #}
+<div data-handoff-empty class="hidden rounded-xl border border-gray-200 bg-white p-10 text-center">
+    <h2 class="text-lg font-semibold text-gray-900">All caught up</h2>
+    <p class="mt-1 text-sm text-gray-500">Every open handoff on this page is closed.</p>
 </div>
+
+{# Sticky but still in the document flow: when it is showing, its normal
+   position is after the last row, so it never covers that row. Hidden until a
+   row is selected. #}
+<div data-handoff-bulk-bar role="region" aria-label="Bulk handoff actions"
+     class="sticky bottom-0 z-20 mt-4 hidden rounded-xl border border-gray-300 bg-white p-3 shadow-lg">
+    <div class="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+        <p data-handoff-selection-count class="text-sm font-medium text-gray-800" aria-live="polite">0 handoffs selected</p>
+        <div class="flex flex-wrap gap-2">
+            <button type="button" data-handoff-action="dismiss"
+                    class="inline-flex min-h-11 flex-1 items-center justify-center rounded-lg border border-gray-300 bg-white px-4 text-sm font-medium text-gray-700 hover:bg-gray-50 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none">
+                Dismiss
+            </button>
+            <button type="button" data-handoff-action="resolve"
+                    class="inline-flex min-h-11 flex-1 items-center justify-center rounded-lg border border-transparent bg-primary-600 px-4 text-sm font-semibold text-white hover:bg-primary-700 focus:outline-none focus-visible:ring-2 focus-visible:ring-primary-500 disabled:cursor-not-allowed disabled:opacity-50 sm:flex-none">
+                Mark completed
+            </button>
+        </div>
+    </div>
+    <p data-handoff-bulk-status role="status" aria-live="polite" class="mt-2 hidden text-xs text-gray-600"></p>
+</div>
+</div>
+<script nonce="{{ request.state.csp_nonce }}">
+(function () {
+    // Delegated listeners survive both the results swap and a live refresh;
+    // the guard stops a live refresh from stacking a second set on document.
+    if (window.__handoffBulkInit) { return; }
+    window.__handoffBulkInit = true;
+
+    var inFlight = false;
+
+    function resultsRegion() { return document.getElementById('handoff-results'); }
+    function selectionBoxes() {
+        var region = resultsRegion();
+        return region ? Array.prototype.slice.call(region.querySelectorAll('[data-handoff-select]')) : [];
+    }
+    function bar() { return document.querySelector('[data-handoff-bulk-bar]'); }
+    function setStatus(message, isError) {
+        var status = document.querySelector('[data-handoff-bulk-status]');
+        if (!status) { return; }
+        status.textContent = message || '';
+        status.classList.toggle('hidden', !message);
+        status.classList.toggle('text-red-600', !!isError);
+        status.classList.toggle('text-gray-600', !isError);
+    }
+    function sync() {
+        var boxes = selectionBoxes();
+        var checked = boxes.filter(function (box) { return box.checked; });
+        var all = document.querySelector('[data-handoff-select-all]');
+        if (all) {
+            all.disabled = boxes.length === 0;
+            all.checked = boxes.length > 0 && checked.length === boxes.length;
+            all.indeterminate = checked.length > 0 && checked.length < boxes.length;
+        }
+        var count = document.querySelector('[data-handoff-selection-count]');
+        if (count) {
+            count.textContent = checked.length + (checked.length === 1 ? ' handoff selected' : ' handoffs selected');
+        }
+        var actionBar = bar();
+        if (actionBar) { actionBar.classList.toggle('hidden', checked.length === 0); }
+        // The global chat launcher is fixed to the same corner the action bar
+        // uses; at 360px it sits on top of "Mark completed". Hide it while a
+        // selection is active and restore whatever it was before.
+        var fab = document.getElementById('chat-fab');
+        if (fab) {
+            if (checked.length > 0) {
+                if (fab.dataset.handoffHidden === undefined) {
+                    fab.dataset.handoffHidden = fab.style.display || '';
+                }
+                fab.style.display = 'none';
+            } else if (fab.dataset.handoffHidden !== undefined) {
+                fab.style.display = fab.dataset.handoffHidden;
+                delete fab.dataset.handoffHidden;
+            }
+        }
+    }
+    function decrement(name) {
+        var el = document.querySelector('[data-handoff-count="' + name + '"]');
+        if (!el) { return; }
+        var current = parseInt(el.textContent, 10);
+        if (!isNaN(current) && current > 0) { el.textContent = String(current - 1); }
+    }
+    function dropRow(row) {
+        if (row.dataset.handoffNeedsResponse === 'true') { decrement('needs_response'); }
+        else if (row.dataset.handoffUnread === 'true') { decrement('new'); }
+        else { decrement('other'); }
+        decrement('total');
+        row.remove();
+    }
+    function esc(value) {
+        return (window.CSS && CSS.escape) ? CSS.escape(value) : String(value).replace(/["\\]/g, '\\$&');
+    }
+    function applyResults(payload, scrollY) {
+        var closed = 0;
+        var failed = 0;
+        payload.results.forEach(function (item) {
+            // "unchanged" means the server confirmed the item is already in the
+            // target state; retries are safe, so it behaves like an update.
+            if (item.outcome === 'updated' || item.outcome === 'unchanged') {
+                var row = document.querySelector('[data-handoff-row][data-handoff-id="' + esc(item.id) + '"]');
+                if (row) { dropRow(row); }
+                closed += 1;
+            } else {
+                failed += 1;
+            }
+        });
+        Array.prototype.slice.call(document.querySelectorAll('[data-handoff-section]')).forEach(function (section) {
+            if (!section.querySelector('[data-handoff-row]')) { section.remove(); }
+        });
+        var region = resultsRegion();
+        if (region && !region.querySelector('[data-handoff-row]')) {
+            var empty = region.querySelector('[data-handoff-empty]');
+            if (empty) { empty.classList.remove('hidden'); }
+        }
+        // Rows above the viewport may have been removed; put the scroll back.
+        window.scrollTo(0, Math.min(scrollY, document.body.scrollHeight));
+        if (failed > 0) {
+            var verb = payload.status === 'resolved' ? 'completed' : 'dismissed';
+            setStatus('Closed ' + closed + '. ' + failed + ' could not be ' + verb + ' and stay selected.', true);
+        } else {
+            setStatus('');
+        }
+    }
+
+    document.addEventListener('change', function (event) {
+        var target = event.target;
+        if (!target || !target.matches) { return; }
+        if (target.matches('input[data-handoff-select-all]')) {
+            selectionBoxes().forEach(function (box) { box.checked = target.checked; });
+            target.indeterminate = false;
+            sync();
+        } else if (target.matches('input[data-handoff-select]')) {
+            sync();
+        }
+    });
+
+    // A filter change or live refresh replaces the results (and with them the
+    // selection and the bar). Re-run sync so the count, the bar and the chat
+    // launcher match the freshly rendered markup.
+    document.addEventListener('htmx:afterSwap', sync);
+
+    document.addEventListener('click', function (event) {
+        var button = event.target.closest ? event.target.closest('[data-handoff-action]') : null;
+        if (!button) { return; }
+        event.preventDefault();
+        // The in-flight flag is the real double-click guard; disabling the
+        // buttons is the visible signal of the same state.
+        if (inFlight) { return; }
+        var boxes = selectionBoxes().filter(function (box) { return box.checked; });
+        if (!boxes.length) { return; }
+        var status = button.getAttribute('data-handoff-action') === 'resolve' ? 'resolved' : 'dismissed';
+        var ids = boxes.map(function (box) { return box.getAttribute('data-handoff-id'); });
+        var controls = Array.prototype.slice.call(document.querySelectorAll('[data-handoff-action]'));
+        var csrfMeta = document.querySelector('meta[name="csrf-token"]');
+        var scrollY = window.scrollY;
+
+        inFlight = true;
+        controls.forEach(function (control) { control.disabled = true; });
+        setStatus('Saving…', false);
+
+        fetch('/handoffs/bulk-close', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'X-CSRF-Token': csrfMeta ? csrfMeta.getAttribute('content') : ''
+            },
+            body: JSON.stringify({ interaction_ids: ids, status: status })
+        }).then(function (response) {
+            return response.json().catch(function () { return null; }).then(function (data) {
+                if (!response.ok || !data || !Array.isArray(data.results)) {
+                    throw new Error((data && data.detail) || 'The server did not accept the change.');
+                }
+                return data;
+            });
+        }).then(function (data) {
+            applyResults(data, scrollY);
+        }).catch(function (error) {
+            // Nothing was removed, so the selection stays exactly as it was.
+            setStatus(error && error.message ? error.message : 'Could not close the selected handoffs.', true);
+        }).finally(function () {
+            inFlight = false;
+            controls.forEach(function (control) { control.disabled = false; });
+            sync();
+        });
+    });
+
+    sync();
+})();
+</script>
 </div>
 {% endblock %}
