@@ -88,6 +88,9 @@ regardless of what verdict you wrote. You do not get to skip this step.
   attestation explaining why no substantive change was needed (e.g.
   "Reviewed; no update required because X"). This proves you considered
   the memory rather than ignoring it.
+- If an update would push a memory past its limit (12,000 technical, 40,000
+  any), do not trim it to fit: move the detail into `store_user_file` and keep
+  the memory concise with a reference to that file id/path.
 
 **For NEW memories created by tasks (mentioned in task outputs):**
 - Call `link_task_memory(task_id, memory_id, "created")` to attach them

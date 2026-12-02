@@ -67,6 +67,17 @@ Execute these steps in order when performing a maintenance pass:
 | Completely new topic with no existing memory | `create_memory` |
 | Different angle on existing topic (genuinely distinct) | `create_memory` — both have value |
 
+## Size Limits and Large Material
+
+Every memory is capped at 40,000 characters; technical memories at 12,000. A
+memory pressing against its cap is usually several subjects in one entry — split
+it into focused memories first. If a single coherent subject genuinely needs
+more room, it is too big for a memory: store the full artifact with
+`store_user_file` (or as a repo doc for code work), then keep a concise memory
+that names the file id/path, resolved later with `read_user_file(file_id)` or
+`list_user_files`. Never trim detail until the memory is useless, and never pad
+one large memory to avoid splitting.
+
 ## Consolidation Procedure
 
 Consolidation isn't just about removing duplicates. It's about building a long-term knowledge base where each memory represents the best current understanding of a topic, enriched over time by new observations.

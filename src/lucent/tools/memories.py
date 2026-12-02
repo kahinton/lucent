@@ -25,17 +25,20 @@ from lucent.db import (
 from lucent.integrations.github_repo_access_service import GitHubRepoAccessService
 from lucent.logging import get_logger
 from lucent.models.memory import (
+    MAX_MEMORY_CONTENT_CHARS,
     CreateMemoryInput,
     MemoryType,
     SearchMemoriesInput,
     UpdateMemoryInput,
 )
 from lucent.models.validation import (
-    MEMORY_MAX_CONTENT_CHARS,
+    MEMORY_CONTENT_LIMIT_REMEDY,
     TECHNICAL_MEMORY_ANCHOR_FIELDS,
     TECHNICAL_MEMORY_MAX_CONTENT_CHARS,
+    MemoryContentTooLargeError,
     normalize_tags,
     validate_memory_content_quality,
+    validate_memory_content_size,
     validate_metadata,
 )
 from lucent.security import scan_content_for_injection
@@ -309,9 +312,12 @@ Technical anchor requirement (enforced on create and update):
 
 Length limits (enforced on create and update):
     Technical memories: {TECHNICAL_MEMORY_MAX_CONTENT_CHARS:,} characters.
-    Any memory type: {MEMORY_MAX_CONTENT_CHARS:,} characters absolute.
-    If your content is larger, persist the artifact externally (target
-    repo/docs or a task output) and keep a concise summary in the memory.
+    Any memory type: {MAX_MEMORY_CONTENT_CHARS:,} characters absolute.
+    Do not trim real detail just to fit the cap — if the subject genuinely
+    needs more room, it is too big for a memory. If your content is larger:
+    {MEMORY_CONTENT_LIMIT_REMEDY}
+    Keep one memory per distinct subject: split into focused memories rather
+    than padding one large memory.
 
 Returns:
     JSON string with the created memory including its ID.
@@ -346,14 +352,10 @@ Returns:
                     "Invalid memory type. Must be one of: experience, technical, goal"
                 )
 
-            if len(content) > MEMORY_MAX_CONTENT_CHARS:
-                return _error_response(
-                    f"Content is {len(content):,} characters; the absolute limit "
-                    f"for any memory is {MEMORY_MAX_CONTENT_CHARS:,} characters. "
-                    "Persist the full artifact externally (in the target "
-                    "repo/docs or as a task output) and keep a concise summary "
-                    "in the memory."
-                )
+            try:
+                validate_memory_content_size(memory_type, content)
+            except MemoryContentTooLargeError as e:
+                return _error_response(str(e))
 
             # Validate and normalize metadata for the memory type
             validated_metadata = validate_metadata(memory_type, metadata)
@@ -988,7 +990,58 @@ Returns:
             logger.error("search_memories_full failed", exc_info=e)
             return _error_response(f"Full search failed: {str(e)}")
 
-    @mcp.tool(annotations=MUTATING)
+    # Built explicitly (not from __doc__) so the advertised numbers and remedy
+    # are derived from the single source-of-truth constants.
+    update_memory_description = f"""Update an existing memory.
+
+    CONTENT IS REPLACED WHOLESALE. update_memory overwrites `content`; it
+    does not append. The shrink guard (ContentShrinkError) rejects an
+    unguarded replacement that materially shortens the stored content.
+    The safe form is append-first: re-read the memory with get_memory, then
+    pass the existing content plus a dated addition, e.g.
+    existing_content + "\\n\\n## 2026-11-04\\n" + new_note. Pass
+    `expected_version` only for an intentional rewrite, and only with the
+    version you just read (a stale value raises a version conflict).
+
+    Args:
+        memory_id: The UUID of the memory to update.
+        content: Optional new content. Replaces the stored content
+            wholesale; see the note above before using it.
+        tags: Optional new list of tags (replaces existing tags).
+        importance: Optional new importance rating (1-10).
+        related_memory_ids: Optional new list of related memory UUIDs
+            (replaces existing). Every id must exist and must not be
+            soft-deleted; one invalid entry aborts the whole update, and
+            the error names that entry so you can remove or replace it
+            and retry.
+        metadata: Optional new metadata for non-goal memories. Must match
+            the memory's type schema (see create_memory). Technical
+            memories must keep at least one non-empty anchor field in
+            metadata: category, repo, directory, filename, language,
+            code_snippet, or version_info — this is enforced against the
+            resulting metadata, including the stored metadata when you
+            omit this argument. Goal metadata is protected; use
+            update_goal_milestone (passing this memory_id) for milestones.
+        expected_version: Optional optimistic lock. If provided, the update only succeeds
+            if the memory's current version matches this value. Use this to prevent
+            concurrent updates from overwriting each other, or to confirm an
+            intentional destructive rewrite of `content`. Get the current version
+            from the memory's "version" field.
+
+    Length limits: technical memories are capped at
+    {TECHNICAL_MEMORY_MAX_CONTENT_CHARS:,} characters; any memory's content
+    is capped at {MAX_MEMORY_CONTENT_CHARS:,} characters absolute. Do not trim
+    real detail just to fit the cap — if the subject genuinely needs more
+    room, it is too big for a memory. If your content is larger:
+    {MEMORY_CONTENT_LIMIT_REMEDY}
+    Keep one memory per distinct subject: split into focused memories rather
+    than padding one large memory.
+
+    Returns:
+        JSON string with the updated memory, or an error if not found or version conflict.
+    """
+
+    @mcp.tool(description=update_memory_description, annotations=MUTATING)
     async def update_memory(
         memory_id: str,
         content: str | None = None,
@@ -998,50 +1051,7 @@ Returns:
         metadata: dict[str, Any] | None = None,
         expected_version: int | None = None,
     ) -> str:
-        """Update an existing memory.
-
-        CONTENT IS REPLACED WHOLESALE. update_memory overwrites `content`; it
-        does not append. The shrink guard (ContentShrinkError) rejects an
-        unguarded replacement that materially shortens the stored content.
-        The safe form is append-first: re-read the memory with get_memory, then
-        pass the existing content plus a dated addition, e.g.
-        existing_content + "\\n\\n## 2026-11-04\\n" + new_note. Pass
-        `expected_version` only for an intentional rewrite, and only with the
-        version you just read (a stale value raises a version conflict).
-
-        Args:
-            memory_id: The UUID of the memory to update.
-            content: Optional new content. Replaces the stored content
-                wholesale; see the note above before using it.
-            tags: Optional new list of tags (replaces existing tags).
-            importance: Optional new importance rating (1-10).
-            related_memory_ids: Optional new list of related memory UUIDs
-                (replaces existing). Every id must exist and must not be
-                soft-deleted; one invalid entry aborts the whole update, and
-                the error names that entry so you can remove or replace it
-                and retry.
-            metadata: Optional new metadata for non-goal memories. Must match
-                the memory's type schema (see create_memory). Technical
-                memories must keep at least one non-empty anchor field in
-                metadata: category, repo, directory, filename, language,
-                code_snippet, or version_info — this is enforced against the
-                resulting metadata, including the stored metadata when you
-                omit this argument. Goal metadata is protected; use
-                update_goal_milestone (passing this memory_id) for milestones.
-            expected_version: Optional optimistic lock. If provided, the update only succeeds
-                if the memory's current version matches this value. Use this to prevent
-                concurrent updates from overwriting each other, or to confirm an
-                intentional destructive rewrite of `content`. Get the current version
-                from the memory's "version" field.
-
-        Length limits: technical memories are capped at 12,000 characters; any
-        memory's content is capped at 100,000 characters absolute. If content
-        is larger, persist the artifact externally (target repo/docs or a task
-        output) and keep a concise summary here.
-
-        Returns:
-            JSON string with the updated memory, or an error if not found or version conflict.
-        """
+        """Update an existing memory (contract in update_memory_description)."""
         try:
             uuid_id = UUID(memory_id)
 
@@ -1085,16 +1095,15 @@ Returns:
                     "to update one goal milestone."
                 )
 
-            if content is not None and len(content) > MEMORY_MAX_CONTENT_CHARS:
-                current_length = len(old_memory.get("content") or "")
-                return _error_response(
-                    f"Content is {len(content):,} characters; the absolute limit "
-                    f"for any memory is {MEMORY_MAX_CONTENT_CHARS:,} characters. "
-                    f"Memory {memory_id} currently stores {current_length:,} "
-                    "characters. Persist the full artifact externally (in the "
-                    "target repo/docs or as a task output) and keep a concise "
-                    "summary in the memory."
+            # Enforce on the resulting content: a tags/metadata-only update of
+            # a grandfathered over-limit row must fail with the same error.
+            try:
+                validate_memory_content_size(
+                    old_memory["type"],
+                    content if content is not None else old_memory.get("content"),
                 )
+            except MemoryContentTooLargeError as e:
+                return _error_response(str(e))
 
             # Validate metadata if provided
             validated_metadata = metadata
@@ -1258,6 +1267,8 @@ Returns:
                 f"Expected version {e.expected_version}, current version {e.actual_version}. "
                 f"Re-read the memory and retry."
             )
+        except MemoryContentTooLargeError as e:
+            return _error_response(str(e))
         except ValueError as e:
             return _error_response(f"Invalid input: {str(e)}")
         except Exception as e:

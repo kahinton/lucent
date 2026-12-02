@@ -17,7 +17,11 @@ from lucent.db import (
     get_pool,
 )
 from lucent.integrations.github_repo_access_service import GitHubRepoAccessService
-from lucent.models.validation import normalize_tags, validate_memory_content_quality
+from lucent.models.validation import (
+    MemoryContentTooLargeError,
+    normalize_tags,
+    validate_memory_content_quality,
+)
 from lucent.rbac import Role
 from lucent.services.memory_access_service import MemoryAccessService
 
@@ -637,15 +641,18 @@ async def memory_edit_submit(
         raise HTTPException(status_code=400, detail=str(e)) from e
 
     # Update
-    result = await repo.update(
-        memory_id=memory_id,
-        content=content,
-        tags=tag_list if tag_list else None,
-        importance=importance,
-        metadata=metadata if metadata else None,
-        organization_id=user.organization_id,
-        user_id=user.id,
-    )
+    try:
+        result = await repo.update(
+            memory_id=memory_id,
+            content=content,
+            tags=tag_list if tag_list else None,
+            importance=importance,
+            metadata=metadata if metadata else None,
+            organization_id=user.organization_id,
+            user_id=user.id,
+        )
+    except MemoryContentTooLargeError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     # Log the update with version snapshot
     await audit_repo.log(
@@ -951,16 +958,19 @@ async def memory_restore(request: Request, memory_id: UUID, version: int):
     }
 
     # Apply the restore
-    result = await repo.update(
-        memory_id=memory_id,
-        content=snapshot.get("content"),
-        tags=snapshot.get("tags"),
-        importance=snapshot.get("importance"),
-        metadata=snapshot.get("metadata"),
-        related_memory_ids=[UUID(uid) for uid in snapshot.get("related_memory_ids", [])],
-        organization_id=user.organization_id,
-        user_id=user.id,
-    )
+    try:
+        result = await repo.update(
+            memory_id=memory_id,
+            content=snapshot.get("content"),
+            tags=snapshot.get("tags"),
+            importance=snapshot.get("importance"),
+            metadata=snapshot.get("metadata"),
+            related_memory_ids=[UUID(uid) for uid in snapshot.get("related_memory_ids", [])],
+            organization_id=user.organization_id,
+            user_id=user.id,
+        )
+    except MemoryContentTooLargeError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
     if result is None:
         raise HTTPException(status_code=500, detail="Failed to apply restore")

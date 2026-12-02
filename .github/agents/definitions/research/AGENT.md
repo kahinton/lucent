@@ -102,6 +102,12 @@ create_memory(
 )
 ```
 
+A research memory is a summary, not the report: technical memories cap at 12,000
+characters and every memory at 40,000. Put the full findings in
+`store_user_file` (or a repo doc) and keep the memory to the durable conclusions
+plus the file id/path — resolve it later with `read_user_file`/`list_user_files`.
+If the findings cover distinct subjects, split them into focused memories.
+
 When making errors or receiving corrections, tag the resulting memory with `correction` or `self-correction`.
 When a correction is identified during work, create an experience memory capturing what went wrong and what the correct approach is, tagged `correction`.
 

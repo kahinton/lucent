@@ -8,6 +8,7 @@ from pydantic import ValidationError
 from pydantic.fields import FieldInfo
 
 from lucent.models.memory import (
+    MAX_MEMORY_CONTENT_CHARS,
     ExperienceMetadata,
     GoalMetadata,
     IndividualMetadata,
@@ -271,11 +272,81 @@ PROHIBITED_TAG_MAP: dict[str, str] = {
 }
 
 TECHNICAL_MEMORY_MAX_CONTENT_CHARS = 12_000
-# Absolute ceiling on any memory's content, mirrored by the max_length on
-# CreateMemoryInput.content / UpdateMemoryInput.content. Tools check this
-# before model construction so the rejection can name the stored length and
-# the remedy instead of surfacing a bare Pydantic string_too_long error.
-MEMORY_MAX_CONTENT_CHARS = 100_000
+# Every memory type shares MAX_MEMORY_CONTENT_CHARS as its absolute ceiling;
+# technical memories keep the stricter tier above. The remedy below is part of
+# the error contract so every write path tells the caller how to keep the full
+# artifact retrievable instead of merely rejecting the write.
+MEMORY_CONTENT_LIMIT_REMEDY = (
+    "Persist the full content with store_user_file (or as a repo doc for "
+    "code work), then store a concise memory that references that file by "
+    "id/path so it can be retrieved later — read_user_file by id, or "
+    "list_user_files to find it."
+)
+
+
+class MemoryContentTooLargeError(ValueError):
+    """Raised when memory content exceeds the limit for its type."""
+
+
+def memory_content_char_limit(memory_type: str | MemoryType) -> int:
+    """Return the content-character limit that applies to a memory type."""
+    type_str = (
+        memory_type.value
+        if isinstance(memory_type, MemoryType)
+        else str(memory_type).lower()
+    )
+    if type_str == MemoryType.TECHNICAL.value:
+        return TECHNICAL_MEMORY_MAX_CONTENT_CHARS
+    return MAX_MEMORY_CONTENT_CHARS
+
+
+def validate_memory_content_length(
+    memory_type: str | MemoryType,
+    content_length: int,
+    *,
+    memory_id: object | None = None,
+) -> None:
+    """Reject content over its type's limit with an actionable error.
+
+    Raises:
+        MemoryContentTooLargeError: if ``content_length`` exceeds the limit.
+    """
+    limit = memory_content_char_limit(memory_type)
+    if content_length <= limit:
+        return
+
+    type_str = (
+        memory_type.value
+        if isinstance(memory_type, MemoryType)
+        else str(memory_type).lower()
+    )
+    if type_str == MemoryType.TECHNICAL.value:
+        limit_label = "technical memories"
+        ceiling = (
+            f" (the ceiling for all memory types is "
+            f"{MAX_MEMORY_CONTENT_CHARS:,} characters)"
+        )
+    else:
+        limit_label = "any memory"
+        ceiling = ""
+
+    subject = f"Memory {memory_id}" if memory_id is not None else "Memory"
+    raise MemoryContentTooLargeError(
+        f"{subject} content is {content_length:,} characters, exceeding the "
+        f"{limit:,}-character limit for {limit_label}{ceiling}. "
+        f"{MEMORY_CONTENT_LIMIT_REMEDY}"
+    )
+
+
+def validate_memory_content_size(
+    memory_type: str | MemoryType,
+    content: str | None,
+) -> None:
+    """Reject ``content`` when it exceeds its type's character limit."""
+    if content is None:
+        return
+    validate_memory_content_length(memory_type, len(content))
+
 TECHNICAL_MEMORY_ANCHOR_FIELDS = (
     "category",
     "repo",
@@ -405,14 +476,9 @@ def _validate_technical_memory_quality(
             "or session narratives."
         )
 
-    if len(stripped) > TECHNICAL_MEMORY_MAX_CONTENT_CHARS:
-        raise ValueError(
-            "Technical memories must be concise reference notes, not full "
-            f"deliverables. Limit is {TECHNICAL_MEMORY_MAX_CONTENT_CHARS} "
-            "characters. Persist long artifacts to the target repo/docs and "
-            "record them as task outputs, or summarize the lesson as an "
-            "experience memory."
-        )
+    # The technical tier's stricter limit uses the same actionable error as
+    # the absolute ceiling, so the caller always gets the file-reference remedy.
+    validate_memory_content_length("technical", len(stripped))
 
     preview = stripped[:2_000].lower()
     marker_count = sum(1 for marker in TECHNICAL_MEMORY_TASK_REPORT_MARKERS if marker in preview)

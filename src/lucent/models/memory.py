@@ -9,6 +9,12 @@ from pydantic import BaseModel, Field, field_validator
 
 from lucent.models.repo_names import normalize_repository_full_name
 
+# Single source of truth for the largest content any memory may store.
+# Import this constant — never restate the number. Technical memories carry a
+# stricter limit (see TECHNICAL_MEMORY_MAX_CONTENT_CHARS) but share this
+# ceiling, which is enforced for every write path in MemoryRepository.
+MAX_MEMORY_CONTENT_CHARS = 40_000
+
 
 class MemoryType(str, Enum):
     """Types of memories that can be stored."""
@@ -250,7 +256,10 @@ class CreateMemoryInput(BaseModel):
     )
     type: MemoryType = Field(..., description="Type of memory to create")
     content: str = Field(
-        ..., min_length=1, max_length=100_000, description="Main content of the memory"
+        ...,
+        min_length=1,
+        max_length=MAX_MEMORY_CONTENT_CHARS,
+        description="Main content of the memory",
     )
     tags: list[str] = Field(default_factory=list, description="Tags for categorization")
     importance: int = Field(default=5, ge=1, le=10, description="Importance rating 1-10")
@@ -272,7 +281,10 @@ class UpdateMemoryInput(BaseModel):
     """Input for updating an existing memory."""
 
     content: str | None = Field(
-        default=None, min_length=1, max_length=100_000, description="Updated content"
+        default=None,
+        min_length=1,
+        max_length=MAX_MEMORY_CONTENT_CHARS,
+        description="Updated content",
     )
     tags: list[str] | None = Field(default=None, description="Updated tags")
     importance: int | None = Field(default=None, ge=1, le=10, description="Updated importance")

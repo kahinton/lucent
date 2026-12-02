@@ -93,6 +93,12 @@ Write a memory only when the run produced a genuinely reusable fact about a
 specific system, file, or failure — and then keep it small and scoped to that one
 subject.
 
+If that fact needs more than 40,000 characters — 12,000 for a technical memory —
+it is too big for a memory: store the full artifact with `store_user_file`, then
+keep a concise memory that summarizes the durable fact and names the file
+id/path so a later cycle can read it back with `read_user_file` or
+`list_user_files`. Split into focused memories; never pad one large one.
+
 Produce exactly one of two outcomes in your text output:
 
 **Outcome A — Change made:**

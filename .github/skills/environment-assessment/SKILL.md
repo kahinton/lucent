@@ -99,6 +99,12 @@ create_memory(
 )
 ```
 
+The profile is technical and concise: the 12,000-character technical cap (40,000
+for any memory) is enforced. If the assessment gathered more detail than fits,
+store the full artifact with `store_user_file` and have the profile memory name
+its id/path — read it back with `read_user_file(file_id)` or find it with
+`list_user_files`. Do not trim the profile into uselessness.
+
 If a previous profile exists, `update_memory` instead of creating a duplicate.
 
 ## Rules

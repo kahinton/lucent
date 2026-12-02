@@ -114,6 +114,11 @@ dispatch time. Set an explicit `model` only when the task has a concrete need:
 - Every created memory must capture genuine insight, decision, or non-obvious outcome.
 - Do not create memories that only restate "cycle ran" or "nothing happened."
 - Prefer updating an existing relevant memory when adding small incremental context.
+- Size limits: technical memories cap at 12,000 characters, any memory at
+  40,000. If the material needs more room it is too big for a memory — store it
+  with `store_user_file` and keep a concise memory naming the file id/path
+  (`read_user_file`/`list_user_files`), splitting per subject rather than
+  trimming detail into uselessness.
 
 **Tag conventions** (see workflow-conventions skill for complete list):
 - All daemon-created memories: tag with `daemon`

@@ -25,6 +25,10 @@ from lucent.db.pool import (
 )
 from lucent.metrics import metrics
 from lucent.models.repo_names import normalize_repository_full_name
+from lucent.models.validation import (
+    validate_memory_content_length,
+    validate_memory_content_size,
+)
 from lucent.settings import (
     search_exclude_archived_enabled,
     search_vector_enabled,
@@ -682,7 +686,16 @@ class MemoryRepository:
 
         Returns:
             The created memory record.
+
+        Raises:
+            MemoryContentTooLargeError: If content exceeds the limit for its
+                type. Raised before the embedding call, so no vector is
+                computed and no row is written.
         """
+        # Size is enforced here, in the single choke point every writer passes
+        # through, and before the embedding/INSERT below. Metadata is exempt.
+        validate_memory_content_size(type, content)
+
         # Attribution is derived here and cannot be supplied by the caller:
         # this is the single choke point every memory writer passes through.
         resolved_username = await resolve_memory_username(self.pool, user_id)
@@ -1400,7 +1413,32 @@ class MemoryRepository:
 
         Raises:
             VersionConflictError: If expected_version is provided and doesn't match.
+            MemoryContentTooLargeError: If the resulting content exceeds the
+                limit for the memory's type. Raised before any embedding or
+                UPDATE, so an over-limit row (including a grandfathered one
+                that this update does not shrink) is left untouched.
         """
+        # Enforce the cap on the *resulting* content, not just an explicitly
+        # supplied one: an update that only changes tags/metadata still leaves
+        # a grandfathered over-limit row over its limit and must fail with the
+        # same actionable error. Metadata is exempt. This read runs before the
+        # embedding computation and the UPDATE below.
+        size_row = None
+        async with scoped_acquire_on(
+            self.pool, organization_id=organization_id, user_id=user_id
+        ) as size_conn:
+            size_row = await size_conn.fetchrow(
+                "SELECT type, char_length(content) AS content_length "
+                "FROM memories WHERE id = $1 AND deleted_at IS NULL",
+                str(memory_id),
+            )
+        if size_row is not None:
+            validate_memory_content_length(
+                size_row["type"],
+                len(content) if content is not None else size_row["content_length"],
+                memory_id=memory_id,
+            )
+
         if metadata is not None:
             metadata_param = metadata
         else:
@@ -3195,13 +3233,13 @@ class MemoryRepository:
                     if not content or not isinstance(content, str) or not content.strip():
                         errors.append({"index": str(idx), "error": "Missing or empty content"})
                         continue
-                    if len(content) > 100_000:
-                        errors.append(
-                            {"index": str(idx), "error": "Content exceeds 100,000 character limit"}
-                        )
-                        continue
                     if mem_type not in valid_types:
                         errors.append({"index": str(idx), "error": f"Invalid type: {mem_type}"})
+                        continue
+                    try:
+                        validate_memory_content_size(mem_type, content)
+                    except ValueError as exc:
+                        errors.append({"index": str(idx), "error": str(exc)})
                         continue
 
                     username = _coerce_memory_username(

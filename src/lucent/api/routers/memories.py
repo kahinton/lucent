@@ -35,6 +35,7 @@ from lucent.db import (
 from lucent.integrations.github_repo_access_service import GitHubRepoAccessService
 from lucent.logging import get_logger
 from lucent.models.validation import (
+    MemoryContentTooLargeError,
     normalize_tags,
     validate_memory_content_quality,
     validate_metadata,
@@ -501,16 +502,22 @@ async def update_memory(
             detail=str(e),
         ) from e
 
-    result = await repo.update(
-        memory_id=memory_id,
-        content=data.content,
-        tags=data.tags,
-        importance=data.importance,
-        related_memory_ids=data.related_memory_ids,
-        metadata=validated_metadata,
-        organization_id=user.organization_id,
-        user_id=effective_user_id,
-    )
+    try:
+        result = await repo.update(
+            memory_id=memory_id,
+            content=data.content,
+            tags=data.tags,
+            importance=data.importance,
+            related_memory_ids=data.related_memory_ids,
+            metadata=validated_metadata,
+            organization_id=user.organization_id,
+            user_id=effective_user_id,
+        )
+    except MemoryContentTooLargeError as e:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=str(e),
+        ) from e
 
     if result is None:
         raise HTTPException(

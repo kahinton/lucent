@@ -98,6 +98,12 @@ create_memory(
 )
 ```
 
+Keep that memory to the durable design facts: technical memories cap at 12,000
+characters and every memory at 40,000. If a definition's evidence needs more
+room, store the full artifact with `store_user_file` and have the memory name
+that file id/path (retrieve with `read_user_file`/`list_user_files`); do not pad
+the memory.
+
 ## Decision Framework
 
 1. **Skill exists but is weak vs. creating new:** Improve the existing skill. Don't fragment capability across similar skills.

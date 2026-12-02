@@ -107,6 +107,12 @@ makes the knowledge tree worse. Only call `create_memory` when the task explicit
 allows creation and you discovered a genuine missing canonical memory that cannot
 be represented by updating an existing one. Reusable workflows belong in skills.
 
+When creation is warranted, the size limits still apply: 40,000 characters for
+any memory, 12,000 for a technical one. If the content needs more room, it is
+too big for a memory — store the full artifact with `store_user_file`, then keep
+a concise memory naming the file id/path (`read_user_file`/`list_user_files`).
+Prefer splitting into one focused memory per subject; never pad a single large one.
+
 Your final response should include:
 - scope surveyed
 - memories updated/deleted/left unchanged

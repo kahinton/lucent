@@ -31,6 +31,7 @@ from lucent.auth_providers import (
     set_user_password,
 )
 from lucent.db import MemoryRepository, OrganizationRepository, UserRepository
+from lucent.models.memory import MAX_MEMORY_CONTENT_CHARS
 
 TEST_PASSWORD = "TestPass1"
 
@@ -1074,3 +1075,123 @@ class TestMemoryRestore:
             follow_redirects=False,
         )
         assert resp.status_code == 403
+
+
+# ============================================================================
+# Content-size cap (web create + edit forms)
+# ============================================================================
+
+
+class TestMemoryContentLimitWeb:
+    """The 40,000-char cap is enforced on the HTML form write surface."""
+
+    async def test_create_accepts_exactly_the_limit(
+        self, client, db_pool, web_user
+    ):
+        user, _org, _token = web_user
+        content = "x" * MAX_MEMORY_CONTENT_CHARS
+
+        resp = await client.post(
+            "/memories/new",
+            data=_csrf_data(
+                client,
+                {
+                    "type": "experience",
+                    "content": content,
+                    "tags": "content-limit",
+                    "importance": "5",
+                },
+            ),
+            follow_redirects=False,
+        )
+
+        assert resp.status_code == 303
+        async with db_pool.acquire() as conn:
+            stored = await conn.fetchval(
+                "SELECT content FROM memories WHERE user_id = $1 "
+                "AND deleted_at IS NULL ORDER BY created_at DESC LIMIT 1",
+                str(user["id"]),
+            )
+        assert stored == content
+        assert len(stored) == MAX_MEMORY_CONTENT_CHARS
+
+    async def test_create_over_limit_returns_actionable_400(
+        self, client, db_pool, web_user
+    ):
+        user, _org, _token = web_user
+        content = "x" * (MAX_MEMORY_CONTENT_CHARS + 1)
+
+        resp = await client.post(
+            "/memories/new",
+            data=_csrf_data(
+                client,
+                {"type": "experience", "content": content, "importance": "5"},
+            ),
+            follow_redirects=False,
+        )
+
+        assert resp.status_code == 400
+        assert f"{MAX_MEMORY_CONTENT_CHARS + 1:,}" in resp.text
+        assert f"{MAX_MEMORY_CONTENT_CHARS:,}" in resp.text
+        assert "store_user_file" in resp.text
+
+        async with db_pool.acquire() as conn:
+            stored = await conn.fetchval(
+                "SELECT count(*) FROM memories WHERE user_id = $1 "
+                "AND char_length(content) > $2",
+                str(user["id"]),
+                MAX_MEMORY_CONTENT_CHARS,
+            )
+        assert stored == 0
+
+    async def test_edit_accepts_exactly_the_limit(
+        self, client, db_pool, web_user, web_memory
+    ):
+        _user, org, _token = web_user
+        content = "x" * MAX_MEMORY_CONTENT_CHARS
+
+        resp = await client.post(
+            f"/memories/{web_memory['id']}/edit",
+            data=_csrf_data(
+                client,
+                {"content": content, "tags": "content-limit", "importance": "5"},
+            ),
+            follow_redirects=False,
+        )
+
+        assert resp.status_code == 303
+        updated = await MemoryRepository(db_pool).get(
+            web_memory["id"], organization_id=org["id"]
+        )
+        assert updated["content"] == content
+        assert len(updated["content"]) == MAX_MEMORY_CONTENT_CHARS
+
+    async def test_edit_over_limit_returns_actionable_400_and_leaves_row(
+        self, client, db_pool, web_user, web_memory
+    ):
+        _user, org, _token = web_user
+        original = web_memory["content"]
+
+        resp = await client.post(
+            f"/memories/{web_memory['id']}/edit",
+            data=_csrf_data(
+                client,
+                {
+                    "content": "x" * (MAX_MEMORY_CONTENT_CHARS + 1),
+                    "tags": "should-not-apply",
+                    "importance": "9",
+                },
+            ),
+            follow_redirects=False,
+        )
+
+        assert resp.status_code == 400
+        assert f"{MAX_MEMORY_CONTENT_CHARS + 1:,}" in resp.text
+        assert f"{MAX_MEMORY_CONTENT_CHARS:,}" in resp.text
+        assert "store_user_file" in resp.text
+
+        stored = await MemoryRepository(db_pool).get(
+            web_memory["id"], organization_id=org["id"]
+        )
+        assert stored["content"] == original
+        assert "should-not-apply" not in stored["tags"]

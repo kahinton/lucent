@@ -19,6 +19,7 @@ from httpx import ASGITransport
 
 from lucent.api.app import create_app
 from lucent.api.deps import CurrentUser, get_current_user
+from lucent.models.memory import MAX_MEMORY_CONTENT_CHARS
 
 # ============================================================================
 # Fixtures
@@ -850,3 +851,69 @@ class TestMemoryTags:
         data = resp.json()
         assert "suggestions" in data
         assert data["query"] == "python"
+
+
+# ============================================================================
+# Content-size cap (POST / PATCH /api/memories)
+# ============================================================================
+
+
+class TestMemoryContentLimitAPI:
+    """The 40,000-char cap is enforced on the API write surface."""
+
+    async def test_create_accepts_exactly_the_limit(self, mem_client, mem_prefix):
+        content = "x" * MAX_MEMORY_CONTENT_CHARS
+
+        resp = await _create_memory(mem_client, mem_prefix, content=content)
+
+        assert resp.status_code == 201
+        assert resp.json()["content"] == content
+        assert len(resp.json()["content"]) == MAX_MEMORY_CONTENT_CHARS
+
+    async def test_create_over_limit_returns_actionable_400(
+        self, mem_client, mem_prefix
+    ):
+        content = "x" * (MAX_MEMORY_CONTENT_CHARS + 1)
+
+        resp = await _create_memory(mem_client, mem_prefix, content=content)
+
+        assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        assert f"{len(content):,}" in detail
+        assert f"{MAX_MEMORY_CONTENT_CHARS:,}" in detail
+        assert "store_user_file" in detail
+        assert "id/path" in detail
+
+    async def test_update_accepts_exactly_the_limit(self, mem_client, mem_prefix):
+        created = await _create_memory(mem_client, mem_prefix)
+        memory_id = created.json()["id"]
+        content = "x" * MAX_MEMORY_CONTENT_CHARS
+
+        resp = await mem_client.patch(
+            f"/api/memories/{memory_id}", json={"content": content}
+        )
+
+        assert resp.status_code == 200
+        assert resp.json()["content"] == content
+        assert len(resp.json()["content"]) == MAX_MEMORY_CONTENT_CHARS
+
+    async def test_update_over_limit_returns_actionable_400_and_change_is_unchanged(
+        self, mem_client, mem_prefix
+    ):
+        created = await _create_memory(mem_client, mem_prefix)
+        memory_id = created.json()["id"]
+        original = created.json()["content"]
+
+        resp = await mem_client.patch(
+            f"/api/memories/{memory_id}",
+            json={"content": "x" * (MAX_MEMORY_CONTENT_CHARS + 1)},
+        )
+
+        assert resp.status_code == 400
+        detail = resp.json()["detail"]
+        assert f"{MAX_MEMORY_CONTENT_CHARS + 1:,}" in detail
+        assert f"{MAX_MEMORY_CONTENT_CHARS:,}" in detail
+        assert "store_user_file" in detail
+
+        fetched = await mem_client.get(f"/api/memories/{memory_id}")
+        assert fetched.json()["content"] == original

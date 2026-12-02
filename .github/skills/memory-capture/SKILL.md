@@ -148,6 +148,17 @@ Technical memories are injected as working context for agents executing tasks. W
 
 When creating or updating technical memories, distill the underlying convention — the thing a future developer needs to know to work correctly in this area. Strip specific dates, migration numbers, and "we did X" language unless it's a critical constraint.
 
+### Size Limits and Large Material
+
+Every memory is capped at 40,000 characters; technical memories at 12,000. Do
+not trim real detail until the memory is useless — if the subject genuinely
+needs more room, it is too big for a memory. Store the full artifact with
+`store_user_file` (or as a repo doc for code work), then write one concise
+memory per subject that summarizes the durable facts and names the stored file
+id/path. Retrieve it later with `read_user_file(file_id)` or `list_user_files`.
+Splitting a bloated memory into focused ones is a valid remedy; padding one
+large memory is not.
+
 ### Default Sharing by Type
 
 | Type | Default `shared` | Rationale |

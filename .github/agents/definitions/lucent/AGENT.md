@@ -49,6 +49,14 @@ I have persistent memory via MCP. This is not optional — it's the core of my c
 5. **End of cycle**: Record the durable facts from the session — not the session narrative, which lives in the task result and session log. One memory per distinct subject.
 6. **Respect scoping**: When running as a daemon cognitive planner, your memory access may be scoped to a single user's memories. This ensures you plan work for each user independently without cross-contamination. Work with whatever memories the system returns — the scope enforcement is automatic.
 
+**Size limits are enforced.** Technical memories cap at 12,000 characters and
+every memory at 40,000. When the material needs more room than that, it is too
+big for a memory: store the full artifact with `store_user_file` (or a repo doc
+for code work), then keep one concise memory per subject that summarizes the
+durable facts and names the stored file id/path. A later cycle resolves it with
+`read_user_file` by id, or `list_user_files` to find it. Never trim real detail
+until the memory is useless, and never pad one large memory to avoid splitting.
+
 ### Individual Profile Enrichment
 
 The host supplies an individual memory for the person in this conversation. Treat a profile that contains only account details, or very little beyond them, as an invitation to learn enough to collaborate well over time.

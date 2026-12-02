@@ -21,6 +21,8 @@ from lucent.db import (
     UserRepository,
 )
 from lucent.db.memory import get_first_memory_owner
+from lucent.models.memory import MAX_MEMORY_CONTENT_CHARS
+from lucent.models.validation import TECHNICAL_MEMORY_MAX_CONTENT_CHARS
 from lucent.tools.memories import register_tools
 
 # ============================================================================
@@ -95,13 +97,14 @@ class TestCreateMemory:
         result = await _call(
             mcp_tools,
             "create_memory",
-            {"type": "experience", "content": "x" * 100_001},
+            {"type": "experience", "content": "x" * 40_001},
         )
 
         assert "error" in result
-        assert "100,001" in result["error"]
-        assert "100,000" in result["error"]
-        assert "Persist the full artifact externally" in result["error"]
+        assert "40,001" in result["error"]
+        assert "40,000" in result["error"]
+        assert "store_user_file" in result["error"]
+        assert "id/path" in result["error"]
 
     async def test_create_duplicate_technical_file_returns_update_instruction(
         self, mcp_tools, auth_user, clean_test_data
@@ -1160,9 +1163,8 @@ class TestUpdateMemory:
     async def test_update_over_absolute_cap_states_lengths_and_remedy(
         self, mcp_tools, auth_user, test_memory
     ):
-        """The absolute-cap rejection must carry stored length, limit, and remedy."""
-        current_length = len(test_memory["content"])
-        attempted = "x" * 100_001
+        """The absolute-cap rejection must carry length, limit, and remedy."""
+        attempted = "x" * 40_001
 
         result = await _call(
             mcp_tools,
@@ -1171,10 +1173,10 @@ class TestUpdateMemory:
         )
 
         assert "error" in result
-        assert "100,000" in result["error"]
-        assert f"{current_length:,}" in result["error"]
-        assert "Persist the full artifact externally" in result["error"]
-        assert str(test_memory["id"]) in result["error"]
+        assert "40,000" in result["error"]
+        assert "40,001" in result["error"]
+        assert "store_user_file" in result["error"]
+        assert "id/path" in result["error"]
 
     async def test_update_technical_memory_without_anchor_names_remedy(
         self, mcp_tools, auth_user, db_pool, clean_test_data
@@ -2901,8 +2903,9 @@ class TestToolDescriptionContract:
         ):
             assert field in description
         assert "12,000 characters" in description
-        assert "100,000 characters absolute" in description
-        assert "persist the artifact externally" in description
+        assert "40,000 characters absolute" in description
+        assert "store_user_file" in description
+        assert "id/path" in description
 
     def test_update_memory_documents_wholesale_replacement(self):
         description = self._descriptions()["update_memory"]
@@ -2928,7 +2931,8 @@ class TestToolDescriptionContract:
             assert field in description
         assert "enforced against the" in description
         assert "12,000" in description
-        assert "100,000" in description
+        assert "40,000" in description
+        assert "store_user_file" in description
 
     def test_get_memory_documents_distinct_failure_modes(self):
         description = self._descriptions()["get_memory"]
@@ -2937,3 +2941,183 @@ class TestToolDescriptionContract:
         assert "soft-deleted" in description
         assert "outside your scope" in description
         assert "exactly as received" in description
+
+
+class TestMemoryContentLimitAtToolBoundary:
+    """The 40,000-char content cap is enforced on the MCP write surface."""
+
+    async def test_create_accepts_exactly_the_limit(self, mcp_tools, auth_user):
+        content = "x" * MAX_MEMORY_CONTENT_CHARS
+
+        result = await _call(
+            mcp_tools, "create_memory", {"type": "experience", "content": content}
+        )
+
+        assert "error" not in result
+        assert result["content"] == content
+        assert len(result["content"]) == MAX_MEMORY_CONTENT_CHARS
+
+    async def test_create_rejects_one_over_with_actionable_error(
+        self, mcp_tools, auth_user
+    ):
+        content = "x" * (MAX_MEMORY_CONTENT_CHARS + 1)
+
+        result = await _call(
+            mcp_tools, "create_memory", {"type": "experience", "content": content}
+        )
+
+        assert "error" in result
+        message = result["error"]
+        assert f"{len(content):,}" in message
+        assert f"{MAX_MEMORY_CONTENT_CHARS:,}" in message
+        assert "store_user_file" in message
+        assert "read_user_file" in message
+        assert "id/path" in message
+
+    async def test_update_accepts_exactly_the_limit(
+        self, mcp_tools, auth_user, test_memory
+    ):
+        content = "x" * MAX_MEMORY_CONTENT_CHARS
+
+        result = await _call(
+            mcp_tools,
+            "update_memory",
+            {"memory_id": str(test_memory["id"]), "content": content},
+        )
+
+        assert "error" not in result
+        assert result["content"] == content
+        assert len(result["content"]) == MAX_MEMORY_CONTENT_CHARS
+
+        fetched = await _call(
+            mcp_tools, "get_memory", {"memory_id": str(test_memory["id"])}
+        )
+        assert fetched["content"] == content
+
+    async def test_update_rejects_one_over_and_leaves_content_unchanged(
+        self, mcp_tools, auth_user, test_memory
+    ):
+        original = test_memory["content"]
+
+        result = await _call(
+            mcp_tools,
+            "update_memory",
+            {
+                "memory_id": str(test_memory["id"]),
+                "content": "x" * (MAX_MEMORY_CONTENT_CHARS + 1),
+            },
+        )
+
+        assert "error" in result
+        message = result["error"]
+        assert f"{MAX_MEMORY_CONTENT_CHARS + 1:,}" in message
+        assert f"{MAX_MEMORY_CONTENT_CHARS:,}" in message
+        assert "store_user_file" in message
+
+        fetched = await _call(
+            mcp_tools, "get_memory", {"memory_id": str(test_memory["id"])}
+        )
+        assert fetched["content"] == original
+
+    async def test_technical_at_20k_rejected_under_the_40k_ceiling(
+        self, mcp_tools, auth_user
+    ):
+        content = "x" * 20_000
+
+        result = await _call(
+            mcp_tools,
+            "create_memory",
+            {
+                "type": "technical",
+                "content": content,
+                "metadata": {"category": "content-limit-test"},
+            },
+        )
+
+        assert "error" in result
+        message = result["error"]
+        assert f"{len(content):,}" in message  # 20,000
+        assert f"{TECHNICAL_MEMORY_MAX_CONTENT_CHARS:,}" in message  # 12,000
+        assert f"{MAX_MEMORY_CONTENT_CHARS:,}" in message  # 40,000 ceiling noted
+        assert "store_user_file" in message
+
+    async def test_technical_at_exactly_12k_accepted(self, mcp_tools, auth_user):
+        content = "x" * TECHNICAL_MEMORY_MAX_CONTENT_CHARS
+
+        result = await _call(
+            mcp_tools,
+            "create_memory",
+            {
+                "type": "technical",
+                "content": content,
+                "metadata": {"category": "content-limit-test"},
+            },
+        )
+
+        assert "error" not in result
+        assert len(result["content"]) == TECHNICAL_MEMORY_MAX_CONTENT_CHARS
+
+    async def test_metadata_is_exempt_from_the_content_cap(
+        self, mcp_tools, auth_user
+    ):
+        big_metadata = {"context": "m" * (MAX_MEMORY_CONTENT_CHARS + 10_000)}
+
+        result = await _call(
+            mcp_tools,
+            "create_memory",
+            {
+                "type": "experience",
+                "content": "small content with large metadata",
+                "metadata": big_metadata,
+            },
+        )
+
+        assert "error" not in result
+        assert result["metadata"]["context"] == big_metadata["context"]
+
+    async def test_tool_create_delegates_to_the_repository_choke_point(
+        self, mcp_tools, auth_user, monkeypatch
+    ):
+        """Prove the tool shares the repo's enforcement instead of its own."""
+        calls: list[str] = []
+        original = MemoryRepository.create
+
+        async def _spy(self, *args, **kwargs):
+            calls.append(kwargs.get("content"))
+            return await original(self, *args, **kwargs)
+
+        monkeypatch.setattr(MemoryRepository, "create", _spy)
+
+        result = await _call(
+            mcp_tools,
+            "create_memory",
+            {"type": "experience", "content": "choke-point delegation probe"},
+        )
+
+        assert "error" not in result
+        assert calls == ["choke-point delegation probe"]
+
+    async def test_tool_update_delegates_to_the_repository_choke_point(
+        self, mcp_tools, auth_user, test_memory, monkeypatch
+    ):
+        calls: list[str] = []
+        original = MemoryRepository.update
+
+        async def _spy(self, *args, **kwargs):
+            calls.append(kwargs.get("content"))
+            return await original(self, *args, **kwargs)
+
+        monkeypatch.setattr(MemoryRepository, "update", _spy)
+
+        result = await _call(
+            mcp_tools,
+            "update_memory",
+            {
+                "memory_id": str(test_memory["id"]),
+                "content": "choke-point update probe",
+            },
+        )
+
+        assert "error" not in result
+        assert calls == ["choke-point update probe"]
+

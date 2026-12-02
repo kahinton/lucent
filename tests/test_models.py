@@ -105,16 +105,16 @@ class TestCreateMemoryInput:
         input_data = CreateMemoryInput(
             username="testuser",
             type=MemoryType.EXPERIENCE,
-            content="x" * 100_000,
+            content="x" * 40_000,
         )
-        assert len(input_data.content) == 100_000
+        assert len(input_data.content) == 40_000
 
         # Content exceeding limit should fail
         with pytest.raises(ValueError):
             CreateMemoryInput(
                 username="testuser",
                 type=MemoryType.EXPERIENCE,
-                content="x" * 100_001,
+                content="x" * 40_001,
             )
 
 
@@ -131,12 +131,12 @@ class TestUpdateMemoryInput:
 
     def test_content_max_length_on_update(self):
         # At limit should work
-        input_data = UpdateMemoryInput(content="x" * 100_000)
-        assert len(input_data.content) == 100_000
+        input_data = UpdateMemoryInput(content="x" * 40_000)
+        assert len(input_data.content) == 40_000
 
         # Exceeding limit should fail
         with pytest.raises(ValueError):
-            UpdateMemoryInput(content="x" * 100_001)
+            UpdateMemoryInput(content="x" * 40_001)
 
 
 class TestSearchMemoriesInput:

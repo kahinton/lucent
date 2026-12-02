@@ -128,6 +128,13 @@ content into one focused memory per distinct subject, then delete the original.
 A memory that has to be re-read in full to find one relevant paragraph is not
 doing its job.
 
+**Size limits are hard.** Every memory caps at 40,000 characters; technical
+memories at 12,000. If the durable knowledge genuinely needs more room, it is
+too big for a memory: store the full artifact with `store_user_file` (or a repo
+doc for code work) and keep a concise memory that summarizes the facts and names
+the file id/path, resolved later with `read_user_file`/`list_user_files`.
+Splitting is the remedy; trimming detail until the memory is useless is not.
+
 **If no matching memory exists**, create one memory about exactly that system,
 file, or failure. Keep it to what a future agent needs in order to act.
 
