@@ -305,6 +305,7 @@ async def record_managed_tool_usage(
     task_id: str | None = None,
     request_id: str | None = None,
     organization_name: str | None = None,
+    user_id: str | None = None,
 ) -> dict[str, Any] | None:
     """Close one tool invocation in the ledger.
 
@@ -359,6 +360,7 @@ async def record_managed_tool_usage(
             } else "unknown",
             task_id=task_id,
             request_id=request_id,
+            user_id=user_id,
         )
     except Exception:  # noqa: BLE001 — a usage write must not change tool behaviour
         logger.warning(
@@ -394,6 +396,43 @@ def _interval_source(config: Any) -> tuple[str, str | None, str | None]:
     return "interactive", task_id, request_id
 
 
+async def _warn_unattributed_usage(
+    pool: asyncpg.Pool, organization_id: Any, sandbox_id: str
+) -> None:
+    """Warn when an org-only interval lands in a per-user-capped organization.
+
+    A close with no member id is legitimate — a sweeper acting after the
+    sandbox row lost its creator, or an orphan destroy with no tenant at all —
+    and it is recorded as org-only usage. We never invent an attribution to
+    make it look per-user. But when the organization has a policy that does
+    meter individuals, the gap means this interval escapes every member's cap,
+    so it is surfaced explicitly.
+
+    Best effort: a policy probe failing must never prevent the ledger write.
+    """
+    try:
+        from lucent.db.sandbox_quota import SandboxQuotaRepository
+
+        if not await SandboxQuotaRepository(pool).has_user_scoped_policies(
+            organization_id
+        ):
+            return
+        logger.warning(
+            "Usage for sandbox %s has no user attribution; recorded as org-only. "
+            "Organization %s has a per-user sandbox quota policy, so this "
+            "interval counts toward the organization pool but not any member's "
+            "cap.",
+            str(sandbox_id)[:12],
+            str(organization_id),
+        )
+    except Exception:  # noqa: BLE001 — a warning must not fail teardown
+        logger.debug(
+            "Could not check per-user policy state for organization %s",
+            str(organization_id),
+            exc_info=True,
+        )
+
+
 async def record_sandbox_usage(
     pool: asyncpg.Pool,
     *,
@@ -412,7 +451,10 @@ async def record_sandbox_usage(
 
     ``started_at`` comes from the sandbox row's ``created_at`` (or
     ``ready_at``), not from process memory, so a teardown in a *different*
-    process than the create still produces a correct interval.
+    process than the create still produces a correct interval. Attribution is
+    read the same way: ``config`` is the DB-row view built by the teardown path,
+    so ``user_id``/``template_id`` reflect ``sandboxes.created_by`` and
+    ``sandboxes.template_id`` at close, not a caller-local object.
 
     Returns the ledger row, or ``None`` when nothing was recorded (no org, no
     start time, or a write error).
@@ -437,6 +479,14 @@ async def record_sandbox_usage(
         ended = started_at
 
     source, task_id, request_id = _interval_source(config)
+    user_id = getattr(config, "user_id", None)
+    template_id = getattr(config, "template_id", None)
+    if user_id is None:
+        # Never invent an attribution. A close with no member is legitimate
+        # (a sweeper after the sandbox row lost its creator, an orphan destroy),
+        # and it is recorded as org-only usage; but if this tenant is actually
+        # running a per-user cap, the gap matters and must be visible.
+        await _warn_unattributed_usage(pool, organization_id, sandbox_id)
     try:
         name = organization_name
         if not name:
@@ -460,6 +510,8 @@ async def record_sandbox_usage(
             } else "unknown",
             task_id=task_id,
             request_id=request_id,
+            user_id=user_id,
+            template_id=template_id,
         )
     except Exception:  # noqa: BLE001 — a usage write must not fail a teardown
         logger.warning(
@@ -502,7 +554,7 @@ async def backfill_from_sandboxes(
         where.append(f"organization_id = ${len(params)}")
     query = f"""
         SELECT id, organization_id, created_at, ready_at, stopped_at,
-               destroyed_at, status, config
+               destroyed_at, status, config, created_by, template_id
         FROM sandboxes s
         WHERE {' AND '.join(where)}
           AND NOT EXISTS (
@@ -558,6 +610,8 @@ async def backfill_from_sandboxes(
                 }.get(row["status"], "unknown"),
                 "task_id": config.get("task_id"),
                 "request_id": config.get("request_id"),
+                "user_id": row["created_by"],
+                "template_id": row["template_id"],
             }
         )
 
@@ -574,6 +628,12 @@ async def backfill_from_sandboxes(
     recorded = 0
     for item in reconstructed:
         try:
+            if item["user_id"] is None:
+                # Legacy rows whose sandbox lost its creator are recorded as
+                # org-only; surface that when the tenant meters individuals.
+                await _warn_unattributed_usage(
+                    pool, item["organization_id"], item["sandbox_id"]
+                )
             name = ""
             org = await OrganizationRepository(pool).get_by_id(item["organization_id"])
             name = (org or {}).get("name") or ""
@@ -590,6 +650,8 @@ async def backfill_from_sandboxes(
                 outcome=item["outcome"],
                 task_id=item["task_id"],
                 request_id=item["request_id"],
+                user_id=item["user_id"],
+                template_id=item["template_id"],
             )
             recorded += 1
         except Exception:  # noqa: BLE001 — report, keep going

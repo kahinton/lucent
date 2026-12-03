@@ -681,6 +681,10 @@ async def test_launch_sandbox_with_custom_name(client, db_pool, web_user, web_pr
     # Verify the custom name was passed to the config
     config_arg = mock_manager.create.call_args[0][0]
     assert config_arg.name == "my-custom-sandbox"
+    # The acting member and the template are the durable attribution the usage
+    # ledger reads back at teardown.
+    assert config_arg.requesting_user_id == str(user["id"])
+    assert config_arg.template_id == str(tpl["id"])
 
 
 @pytest.mark.asyncio

@@ -250,11 +250,34 @@ async def _create_task_sandbox(
         request_id=request_id or sandbox_config.get("request_id"),
         organization_id=org_id,
         requesting_user_id=requesting_user_id,
+        template_id=sandbox_template_id,
     )
     manager = get_sandbox_manager()
-    info, reused = await manager.get_or_create_for_request(
-        config, sequence_order=sequence_order
-    )
+    try:
+        info, reused = await manager.get_or_create_for_request(
+            config, sequence_order=sequence_order
+        )
+    except Exception as exc:
+        # The manager raises the dedicated refusal; carry its figures into the
+        # failure meta so the dispatch site can emit a legible task event and
+        # fail the task instead of provisioning anything.
+        from lucent.services.sandbox_quota import SandboxQuotaExceeded
+
+        if not isinstance(exc, SandboxQuotaExceeded):
+            raise
+        runtime.log(
+            f"Sandbox compute limit refused task {task_id[:8]}: {exc}", "WARN"
+        )
+        return None, None, {
+            "stage": "sandbox_quota_exceeded",
+            "detail": str(exc),
+            "error_code": exc.code,
+            "used_cpu_hours": exc.used_cpu_hours,
+            "limit_cpu_hours": exc.limit_cpu_hours,
+            "scope": exc.scope,
+            "mode": exc.mode,
+            "resets_at": exc.resets_at_iso,
+        }, False
     if info.status.value in {"ready", "running"}:
         action = "reused" if reused else "created"
         runtime.log(f"Sandbox {info.id[:12]} {action} for task {task_id[:8]}")

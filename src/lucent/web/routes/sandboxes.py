@@ -718,6 +718,7 @@ async def launch_sandbox_web(
         timeout_seconds=tpl.get("timeout_seconds", 1800),
         organization_id=str(user.organization_id),
         requesting_user_id=str(user.id),
+        template_id=template_id,
     )
     manager = get_sandbox_manager()
     await manager.create(config)

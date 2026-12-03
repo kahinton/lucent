@@ -1,0 +1,409 @@
+{% extends "settings_layout.html" %}
+
+{% set settings_section = "sandbox_limits" %}
+{% set settings_title = "Sandbox Limits" %}
+{% set settings_subtitle = "Monthly CPU-hour budgets for sandboxes — shared by the organization or set per person." %}
+
+{% block title %}Sandbox Limits - Lucent{% endblock %}
+
+{% macro scope_label(mode) -%}
+    {{- 'Shared organization pool' if mode == 'global' else 'Per-person pool' -}}
+{%- endmacro %}
+
+{% macro enforcement_label(mode) -%}
+    {%- if mode == 'off' -%}Off — staged, no effect
+    {%- elif mode == 'warn' -%}Warn — allow, log at the threshold
+    {%- elif mode == 'block_new' -%}Block new — running finish, new creates refused
+    {%- elif mode == 'hard' -%}Hard — block new, sweep running sandboxes
+    {%- else -%}{{ mode }}{%- endif -%}
+{%- endmacro %}
+
+{% macro number(value, places=1) -%}
+    {{- ("%." ~ places ~ "f") | format(value) -}}
+{%- endmacro %}
+
+{% block settings_actions %}
+    <span class="text-xs text-gray-500">{{ policies | length }} polic{{ 'y' if policies | length == 1 else 'ies' }}</span>
+{% endblock %}
+
+{% block settings_content %}
+
+{% if not enforcement_enabled %}
+<div class="mb-4 bg-pink-50 border border-pink-200 rounded-xl p-4">
+    <p class="text-sm font-medium text-pink-900">Sandbox limit enforcement is switched off.</p>
+    <p class="mt-1 text-sm text-pink-800">
+        Policies and grants below are saved but not checked when a sandbox is created. Turn the master switch on under
+        <a href="/settings/runtime" class="underline">Runtime Settings</a> → Sandbox limits → <em>Enable sandbox limits</em>.
+    </p>
+</div>
+{% endif %}
+
+{% if not policies %}
+<div class="mb-4 bg-white rounded-xl border border-gray-200 p-6 sm:p-8">
+    <p class="text-sm font-medium text-gray-900">No sandbox limits configured</p>
+    <p class="mt-1 text-sm text-gray-500">
+        Nothing is capped for this organization. Sandbox usage is still recorded and shown below and on the
+        <a href="/settings/usage" class="text-primary-600 underline">Usage</a> page.
+    </p>
+</div>
+{% endif %}
+
+<!-- ── This month ─────────────────────────────────────────────────────── -->
+<div class="bg-white rounded-xl border border-gray-200 overflow-hidden" id="summary">
+    <div class="px-5 py-4 border-b border-gray-100">
+        <h3 class="text-base font-semibold text-gray-900">This month</h3>
+        <p class="mt-1 text-sm text-gray-500">
+            Calendar month in <span class="font-mono">{{ tz_name }}</span>, read live from the usage ledger.
+        </p>
+    </div>
+
+    <div class="grid grid-cols-2 gap-px bg-gray-100 sm:grid-cols-3 lg:grid-cols-4">
+        <div class="bg-white px-5 py-4 min-w-0">
+            <p class="text-xs font-medium uppercase tracking-wide text-gray-500">CPU-hours used</p>
+            <p class="mt-1 text-lg font-semibold text-gray-900 break-words">
+                {{ number(org_usage.cpu_hours) }}
+                {% if org_limit is not none %}
+                <span class="text-sm font-normal text-gray-400">/ {{ number(org_limit) }}</span>
+                {% endif %}
+            </p>
+            {% if limit_kind == 'per_person' %}
+            <p class="mt-1 text-xs text-gray-500">Per-person limits apply; see the policies below.</p>
+            {% elif limit_kind == 'uncapped' %}
+            <p class="mt-1 text-xs text-gray-500">Not capped.</p>
+            {% endif %}
+        </div>
+
+        <div class="bg-white px-5 py-4 min-w-0">
+            <p class="text-xs font-medium uppercase tracking-wide text-gray-500">Used of org ceiling</p>
+            <p class="mt-1 text-lg font-semibold text-gray-900">
+                {% if percent is not none %}{{ number(percent) }}%{% else %}<span class="text-gray-400">—</span>{% endif %}
+            </p>
+            {% if grants_total %}
+            <p class="mt-1 text-xs text-gray-500">Includes {{ number(grants_total) }} granted CPU-hours.</p>
+            {% endif %}
+        </div>
+
+        <div class="bg-white px-5 py-4 min-w-0">
+            <p class="text-xs font-medium uppercase tracking-wide text-gray-500">Sandbox intervals</p>
+            <p class="mt-1 text-lg font-semibold text-gray-900">{{ org_usage.intervals }}</p>
+            <p class="mt-1 text-xs text-gray-500">{{ number(org_usage.sandbox_hours) }} wall-clock sandbox hours.</p>
+        </div>
+
+        <div class="bg-white px-5 py-4 min-w-0 col-span-2 sm:col-span-1">
+            <p class="text-xs font-medium uppercase tracking-wide text-gray-500">Resets</p>
+            <p class="mt-1 text-sm font-semibold text-gray-900 break-words">
+                {{ reset_display or '—' }}
+            </p>
+            <p class="mt-1 text-xs text-gray-500">Start of next month in {{ tz_name }}.</p>
+        </div>
+    </div>
+
+    <!-- Per-source breakdown -->
+    <div class="border-t border-gray-100">
+        <div class="px-5 py-3">
+            <p class="text-xs font-medium uppercase tracking-wide text-gray-500">Usage by source</p>
+        </div>
+        {% if by_source %}
+        <div class="overflow-x-auto">
+            <table class="w-full text-sm">
+                <thead class="bg-gray-50">
+                    <tr>
+                        <th class="text-left text-xs font-medium text-gray-500 uppercase px-5 py-2">Source</th>
+                        <th class="text-right text-xs font-medium text-gray-500 uppercase px-5 py-2 whitespace-nowrap">CPU-hours</th>
+                        <th class="text-right text-xs font-medium text-gray-500 uppercase px-5 py-2 whitespace-nowrap">Sandbox hours</th>
+                        <th class="text-right text-xs font-medium text-gray-500 uppercase px-5 py-2 whitespace-nowrap">Intervals</th>
+                    </tr>
+                </thead>
+                <tbody class="divide-y divide-gray-100">
+                    {% set source_labels = {'task': 'Tasks', 'interactive': 'Interactive', 'managed_tool': 'Managed tools', 'unknown': 'Unattributed'} %}
+                    {% for row in by_source %}
+                    <tr>
+                        <td class="px-5 py-2 text-gray-800">{{ source_labels.get(row.source, row.source) }}</td>
+                        <td class="px-5 py-2 text-right font-mono text-gray-900 whitespace-nowrap">{{ number(row.cpu_hours) }}</td>
+                        <td class="px-5 py-2 text-right font-mono text-gray-700 whitespace-nowrap">{{ number(row.sandbox_hours) }}</td>
+                        <td class="px-5 py-2 text-right font-mono text-gray-700 whitespace-nowrap">{{ row.intervals }}</td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% else %}
+        <p class="px-5 pb-4 text-sm text-gray-500">No sandbox usage recorded this month.</p>
+        {% endif %}
+    </div>
+
+    <!-- Attribution note: the org total is complete; a per-user view is not. -->
+    <div class="border-t border-gray-100 px-5 py-4">
+        <p class="text-sm text-gray-600">
+            <span class="font-medium text-gray-900">About unattributed usage:</span>
+            ledger rows that could not be attributed to a person are counted toward the organization total above and
+            against the shared organization pool. They are <em>not</em> visible per person and do not count against any
+            individual's per-person limit. A per-person figure would therefore understate real usage, so this page does
+            not show one.
+        </p>
+        {% if has_user_scope %}
+        <p class="mt-2 text-sm text-amber-800 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
+            This organization has per-person limits. Usage that could not be attributed to a person escapes those
+            individual caps even though it counts toward the organization total.
+        </p>
+        {% endif %}
+    </div>
+</div>
+
+<!-- ── Grants ─────────────────────────────────────────────────────────── -->
+<div class="bg-white rounded-xl border border-gray-200 overflow-hidden" id="grants">
+    <div class="px-5 py-4 border-b border-gray-100">
+        <h3 class="text-base font-semibold text-gray-900">Active grants</h3>
+        <p class="mt-1 text-sm text-gray-500">
+            Extra CPU-hours added on top of the tightest applicable policy until they expire.
+            {% if grants_total %}Currently {{ number(grants_total) }} CPU-hours in effect.{% endif %}
+        </p>
+    </div>
+
+    {% if grants %}
+    <div class="overflow-x-auto">
+        <table class="w-full text-sm">
+            <thead class="bg-gray-50">
+                <tr>
+                    <th class="text-left text-xs font-medium text-gray-500 uppercase px-5 py-2">Reason</th>
+                    <th class="text-right text-xs font-medium text-gray-500 uppercase px-5 py-2 whitespace-nowrap">CPU-hours</th>
+                    <th class="text-left text-xs font-medium text-gray-500 uppercase px-5 py-2 whitespace-nowrap">Expires</th>
+                </tr>
+            </thead>
+            <tbody class="divide-y divide-gray-100">
+                {% for grant in grants %}
+                <tr>
+                    <td class="px-5 py-2 text-gray-800 break-words">{{ grant.reason or '—' }}</td>
+                    <td class="px-5 py-2 text-right font-mono text-gray-900 whitespace-nowrap">{{ number(grant.cpu_hours) }}</td>
+                    <td class="px-5 py-2 text-gray-700 whitespace-nowrap">{{ grant.expires_display or '—' }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p class="px-5 py-4 text-sm text-gray-500">No active grants.</p>
+    {% endif %}
+
+    <form method="POST" action="/settings/sandbox-limits/grants" class="p-5 space-y-4 border-t border-gray-100">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="grid gap-4 md:grid-cols-3">
+            <div class="min-w-0">
+                <label for="grant_cpu_hours" class="block text-xs font-medium text-gray-600 mb-1">CPU-hours</label>
+                <input id="grant_cpu_hours" name="cpu_hours" type="number" min="0.001" step="0.001" required
+                       class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary-500">
+            </div>
+            <div class="min-w-0">
+                <label for="grant_expires_at" class="block text-xs font-medium text-gray-600 mb-1">Expires</label>
+                <input id="grant_expires_at" name="expires_at" type="datetime-local" required value="{{ default_grant_expiry }}"
+                       class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-primary-500">
+            </div>
+            <div class="min-w-0">
+                <label for="grant_reason" class="block text-xs font-medium text-gray-600 mb-1">Reason <span class="text-gray-400 font-normal">(required)</span></label>
+                <input id="grant_reason" name="reason" required maxlength="1000" placeholder="e.g. release-week load"
+                       class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-primary-500">
+            </div>
+        </div>
+        <div class="flex justify-end">
+            <button type="submit" class="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 text-sm font-medium">
+                Add grant
+            </button>
+        </div>
+    </form>
+</div>
+
+<!-- ── Policies ───────────────────────────────────────────────────────── -->
+<h3 class="text-base font-semibold text-gray-700 mt-2" id="policies">Policies</h3>
+
+<div class="bg-white rounded-xl border border-gray-200 overflow-hidden">
+    <div class="px-5 py-4 border-b border-gray-100">
+        <h3 class="text-base font-semibold text-gray-900">New policy</h3>
+        <p class="mt-1 text-sm text-gray-500">The tightest applicable policy wins. A policy with no assignment enforces nothing.</p>
+    </div>
+    <form method="POST" action="/settings/sandbox-limits/create" class="p-5 space-y-4">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <div class="grid gap-4 md:grid-cols-3">
+            <div class="min-w-0">
+                <label for="create_limit" class="block text-xs font-medium text-gray-600 mb-1">Monthly CPU-hours limit</label>
+                <input id="create_limit" name="monthly_cpu_hours_limit" type="number" min="0" step="0.001" required
+                       placeholder="e.g. 100"
+                       class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary-500">
+            </div>
+            <div class="min-w-0">
+                <label for="create_scope" class="block text-xs font-medium text-gray-600 mb-1">Pool</label>
+                <select id="create_scope" name="scope_mode"
+                        class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-primary-500">
+                    <option value="global">Shared — one budget for the assigned principal</option>
+                    <option value="individual">Per person — each covered person gets this much</option>
+                </select>
+            </div>
+            <div class="min-w-0">
+                <label for="create_mode" class="block text-xs font-medium text-gray-600 mb-1">When exceeded</label>
+                <select id="create_mode" name="enforcement_mode"
+                        class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-primary-500">
+                    {% for mode in enforcement_modes %}
+                    <option value="{{ mode }}" {% if mode == 'block_new' %}selected{% endif %}>{{ enforcement_label(mode) }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+        </div>
+        <div class="grid gap-4 md:grid-cols-3">
+            <div class="min-w-0">
+                <label for="create_warn" class="block text-xs font-medium text-gray-600 mb-1">Warn at percent</label>
+                <input id="create_warn" name="warn_percent" type="number" min="1" max="100"
+                       placeholder="{{ warn_default }} (runtime default)"
+                       class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary-500">
+            </div>
+            <div class="min-w-0">
+                <label for="create_tz" class="block text-xs font-medium text-gray-600 mb-1">Month timezone</label>
+                <input id="create_tz" name="month_timezone" value="{{ tz_name }}" required maxlength="64"
+                       class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm font-mono focus:ring-2 focus:ring-primary-500">
+            </div>
+            <div class="min-w-0">
+                <label for="create_assign" class="block text-xs font-medium text-gray-600 mb-1">Apply to</label>
+                <select id="create_assign" name="assign_principal"
+                        class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm focus:ring-2 focus:ring-primary-500">
+                    <option value="">Nobody yet — I'll apply it below</option>
+                    <option value="org">Everyone in the organization</option>
+                    {% for member in users %}
+                    <option value="{{ member.id }}">{{ member.display_name or member.email or member.id }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+        </div>
+        <div class="flex justify-end">
+            <button type="submit" class="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 text-sm font-medium">
+                Create policy
+            </button>
+        </div>
+    </form>
+</div>
+
+{% for policy in policies %}
+<div class="bg-white rounded-xl border border-gray-200 overflow-hidden {% if not policy.enabled %}opacity-70{% endif %}">
+    <div class="px-5 py-4 border-b border-gray-100 flex flex-wrap items-start justify-between gap-3">
+        <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+                <h4 class="text-base font-semibold text-gray-900">
+                    {{ number(policy.monthly_cpu_hours_limit, 1) }} CPU-hours / month
+                </h4>
+                <span class="px-2 py-0.5 rounded text-xs {% if policy.scope_mode == 'global' %}bg-blue-100 text-blue-700{% else %}bg-teal-100 text-teal-700{% endif %}">
+                    {{ scope_label(policy.scope_mode) }}
+                </span>
+                <span class="px-2 py-0.5 rounded text-xs bg-gray-100 text-gray-600">{{ enforcement_label(policy.enforcement_mode) }}</span>
+                {% if not policy.enabled %}
+                <span class="px-2 py-0.5 rounded text-xs bg-pink-100 text-pink-800">disabled</span>
+                {% endif %}
+            </div>
+            <p class="mt-1 text-xs text-gray-500 break-words">
+                Warn at {{ policy.warn_percent if policy.warn_percent is not none else warn_default }}% ·
+                Resets {{ policy.resets_display or '—' }} · <span class="font-mono">{{ policy.month_timezone }}</span>
+            </p>
+        </div>
+        <form method="POST" action="/settings/sandbox-limits/{{ policy.id }}/delete" class="inline"
+              data-confirm="Delete this policy? Its assignments go with it. Usage already recorded is kept.">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <button type="submit" class="px-3 py-1.5 text-xs border border-red-200 text-red-700 rounded-lg hover:bg-red-50 font-medium">
+                Delete
+            </button>
+        </form>
+    </div>
+
+    <div class="px-5 py-4">
+        <p class="text-xs font-medium uppercase text-gray-500 mb-2">Applies to</p>
+        {% if policy.assignments %}
+        <ul class="space-y-1.5 mb-3">
+            {% for assignment in policy.assignments %}
+            <li class="flex flex-wrap items-center justify-between gap-2 text-sm">
+                <span class="flex items-center gap-2 min-w-0">
+                    <span class="px-1.5 py-0.5 rounded text-[10px] uppercase font-medium
+                        {% if assignment.principal_type == 'org' %}bg-purple-100 text-purple-700{% else %}bg-teal-100 text-teal-700{% endif %}">
+                        {{ assignment.principal_type }}
+                    </span>
+                    <span class="text-gray-800 break-words">{{ assignment.label }}</span>
+                </span>
+                <form method="POST" action="/settings/sandbox-limits/{{ policy.id }}/assignments/{{ assignment.id }}/remove" class="inline">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <button type="submit" class="text-xs text-red-600 hover:underline">Remove</button>
+                </form>
+            </li>
+            {% endfor %}
+        </ul>
+        {% else %}
+        <p class="mb-3 text-sm text-pink-700">Not applied to anyone yet — this policy enforces nothing.</p>
+        {% endif %}
+
+        <form method="POST" action="/settings/sandbox-limits/{{ policy.id }}/assign" class="flex flex-wrap gap-2">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <select name="principal" required
+                    class="min-w-0 flex-1 px-2 py-1.5 border border-gray-300 rounded-lg text-sm">
+                <option value="org">Everyone in the organization</option>
+                {% for member in users %}
+                <option value="{{ member.id }}">{{ member.display_name or member.email or member.id }}</option>
+                {% endfor %}
+            </select>
+            <button type="submit" class="px-3 py-1.5 text-sm bg-primary-600 text-white rounded-lg hover:bg-primary-700 font-medium">
+                Apply
+            </button>
+        </form>
+    </div>
+
+    <details class="border-t border-gray-100">
+        <summary class="px-5 py-3 text-sm font-medium text-primary-700 cursor-pointer hover:bg-gray-50">
+            Edit policy
+        </summary>
+        <form method="POST" action="/settings/sandbox-limits/{{ policy.id }}/update" class="p-5 space-y-4 bg-gray-50">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+            <div class="grid gap-4 md:grid-cols-3">
+                <div class="min-w-0">
+                    <label class="block text-xs font-medium text-gray-600 mb-1">Monthly CPU-hours limit</label>
+                    <input name="monthly_cpu_hours_limit" type="number" min="0" step="0.001" required
+                           value="{{ policy.monthly_cpu_hours_limit }}"
+                           class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm font-mono">
+                </div>
+                <div class="min-w-0">
+                    <label class="block text-xs font-medium text-gray-600 mb-1">Pool</label>
+                    <select name="scope_mode" class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm">
+                        <option value="global" {% if policy.scope_mode == 'global' %}selected{% endif %}>Shared</option>
+                        <option value="individual" {% if policy.scope_mode == 'individual' %}selected{% endif %}>Per person</option>
+                    </select>
+                </div>
+                <div class="min-w-0">
+                    <label class="block text-xs font-medium text-gray-600 mb-1">When exceeded</label>
+                    <select name="enforcement_mode" class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm">
+                        {% for mode in enforcement_modes %}
+                        <option value="{{ mode }}" {% if policy.enforcement_mode == mode %}selected{% endif %}>{{ enforcement_label(mode) }}</option>
+                        {% endfor %}
+                    </select>
+                </div>
+            </div>
+            <div class="grid gap-4 md:grid-cols-2">
+                <div class="min-w-0">
+                    <label class="block text-xs font-medium text-gray-600 mb-1">Warn at percent</label>
+                    <input name="warn_percent" type="number" min="1" max="100"
+                           value="{{ policy.warn_percent if policy.warn_percent is not none else '' }}"
+                           placeholder="{{ warn_default }} (runtime default)"
+                           class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm font-mono">
+                </div>
+                <div class="min-w-0">
+                    <label class="block text-xs font-medium text-gray-600 mb-1">Month timezone</label>
+                    <input name="month_timezone" required maxlength="64" value="{{ policy.month_timezone }}"
+                           class="w-full min-w-0 px-3 py-2 border border-gray-300 rounded-lg text-sm font-mono">
+                </div>
+            </div>
+            <label class="flex items-center gap-2 text-sm text-gray-700">
+                <input type="checkbox" name="is_enabled" {% if policy.enabled %}checked{% endif %}
+                       class="rounded border-gray-300 text-primary-600 focus:ring-primary-500">
+                Enabled
+            </label>
+            <div class="flex justify-end">
+                <button type="submit" class="px-4 py-2 bg-primary-600 text-white rounded-lg hover:bg-primary-700 text-sm font-medium">
+                    Save changes
+                </button>
+            </div>
+        </form>
+    </details>
+</div>
+{% endfor %}
+
+{% endblock %}

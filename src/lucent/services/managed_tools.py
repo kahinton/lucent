@@ -458,6 +458,7 @@ class ManagedToolExecutor:
                 started_at=run_started_at,
                 duration_ms=int((time.monotonic() - started) * 1000),
                 outcome=run_outcome,
+                user_id=user_id,
             )
             if sandbox_id:
                 try:
@@ -475,12 +476,17 @@ class ManagedToolExecutor:
         started_at: datetime,
         duration_ms: int,
         outcome: str,
+        user_id: str,
     ) -> None:
         """Write this invocation to the usage ledger. Best effort.
 
         The ledger records the *invocation* only; the CPU and memory for a tool
         run live on the sandbox row it created (``source='managed_tool'``), and
         duplicating them here would double-bill any tenant that sums compute.
+
+        ``user_id`` is the invoking member (the caller that authorized this run),
+        so a per-user invocation count is attributable without joining back to
+        the operational ``managed_tool_runs`` row, which is deleted with the org.
         """
         try:
             from lucent.db import get_pool
@@ -495,6 +501,7 @@ class ManagedToolExecutor:
                 ended_at=started_at + timedelta(milliseconds=max(0, duration_ms)),
                 outcome=outcome,
                 task_id=tool.get("_task_id"),
+                user_id=user_id,
             )
         except Exception:  # noqa: BLE001 — must never change how a run is reported
             logger.warning(

@@ -379,6 +379,29 @@ async def lifespan(app: FastAPI):
                 "but leftover turns may not have been finalized"
             )
 
+    # Reconcile the sandboxes table against the containers that actually exist,
+    # then keep it reconciled on the idle sweep. A row whose container is gone
+    # is closed at zero duration (it must never accrue phantom usage), an
+    # abandoned container is recorded and destroyed, and the confirmed-live set
+    # is refreshed for admission. A failure here is logged and must not stop the
+    # API from booting.
+    if database_url:
+        try:
+            from lucent.sandbox.manager import get_sandbox_manager
+
+            _sandbox_manager = get_sandbox_manager()
+            _reconcile_result = await _sandbox_manager.reconcile()
+            _sandbox_manager.start_background_sweep()
+            if _reconcile_result.closed_count or _reconcile_result.orphan_count:
+                logger.warning(
+                    "Sandbox startup reconciliation: %s", _reconcile_result.summary()
+                )
+        except Exception:
+            logger.exception(
+                "Sandbox startup reconciliation failed; the API will start, but "
+                "stale sandbox rows may remain active"
+            )
+
     # Start daemon-independent server-side system schedule runner. Boot
     # tenant context for the seeding/runner paths is managed inside
     # system_schedules (system-infra scope around DB work, cleared before
@@ -935,6 +958,42 @@ def create_app() -> FastAPI:
             500: "Server Error",
         }
         return titles.get(status_code, "Something Went Wrong")
+
+    from lucent.services.sandbox_quota import SandboxQuotaExceeded
+
+    @app.exception_handler(SandboxQuotaExceeded)
+    async def sandbox_quota_exceeded_handler(
+        request: Request, exc: SandboxQuotaExceeded
+    ):
+        """Render a compute-budget refusal, mirroring the token convention.
+
+        Every create path funnels through ``SandboxManager.create``, so one
+        handler covers the REST API, direct web launches, and managed-tool
+        runtimes. Machine callers get JSON plus the stable error-code header;
+        browser requests get the normal error page with the same header.
+        """
+        headers = {"X-Lucent-Error-Code": exc.code}
+        payload = {"detail": str(exc), **exc.as_dict()}
+        if _is_web_request(request):
+            from lucent.web.routes._shared import templates
+
+            ctx = {
+                "request": request,
+                "status_code": 403,
+                "title": "Sandbox Limit Reached",
+                "detail": str(exc),
+                "user": None,
+                "is_admin": False,
+                "deployment_label": deployment_label,
+            }
+            return templates.TemplateResponse(
+                request,
+                "error.html",
+                ctx,
+                status_code=403,
+                headers=headers,
+            )
+        return JSONResponse(status_code=403, content=payload, headers=headers)
 
     @app.exception_handler(HTTPException)
     async def http_exception_handler(request: Request, exc: HTTPException):

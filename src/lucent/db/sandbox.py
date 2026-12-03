@@ -49,15 +49,29 @@ class SandboxRepository:
         request_id: str | None = None,
         organization_id: str | None = None,
         created_by: str | None = None,
+        template_id: str | None = None,
     ) -> dict:
-        """Insert a new sandbox record."""
+        """Insert a new sandbox record.
+
+        ``created_by`` and ``template_id`` are the durable attribution the usage
+        ledger reads back at teardown (possibly from another process). They are
+        explicit parameters, but fall back to the same fields already carried in
+        ``config`` so a caller that only builds a ``SandboxConfig`` cannot
+        silently lose attribution on the way to persistence.
+        """
+        runtime_config = _sanitize_runtime_config(config)
+        if created_by is None:
+            created_by = runtime_config.get("requesting_user_id") or None
+        if template_id is None:
+            template_id = runtime_config.get("template_id") or None
         async with scoped_acquire(organization_id=organization_id) as conn:
             row = await conn.fetchrow(
                 """
                 INSERT INTO sandboxes
                     (id, name, status, image, repo_url, branch, config,
-                     container_id, task_id, request_id, organization_id, created_by)
-                VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12)
+                     container_id, task_id, request_id, organization_id,
+                     template_id, created_by)
+                VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, $10, $11, $12, $13)
                 RETURNING *
                 """,
                 UUID(id),
@@ -66,11 +80,12 @@ class SandboxRepository:
                 image,
                 repo_url,
                 branch,
-                _sanitize_runtime_config(config),
+                runtime_config,
                 container_id,
                 UUID(task_id) if task_id else None,
                 UUID(request_id) if request_id else None,
                 UUID(organization_id) if organization_id else None,
+                UUID(template_id) if template_id else None,
                 UUID(created_by) if created_by else None,
             )
             return dict(row)

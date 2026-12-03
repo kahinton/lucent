@@ -2411,6 +2411,32 @@ class LucentDaemon(
         except Exception as e:
             log(f"Startup recovery failed (non-fatal): {e}", "WARN")
 
+        # Reconcile the sandboxes table against the containers that actually
+        # exist, then keep reconciling on the idle sweep. Stale rows are closed
+        # at zero duration so they can never bill phantom hours, abandoned
+        # containers are recorded and destroyed, and the confirmed-live set is
+        # refreshed. The two processes (API and daemon) serialise through an
+        # advisory lock, so whichever boots first wins this startup round.
+        try:
+            from lucent.sandbox.manager import get_sandbox_manager
+
+            _sandbox_manager = get_sandbox_manager()
+            _reconcile_result = await _sandbox_manager.reconcile()
+            _sandbox_manager.start_background_sweep()
+            if _reconcile_result.closed_count or _reconcile_result.orphan_count:
+                log(
+                    f"Sandbox reconciliation: {_reconcile_result.summary()}",
+                    "WARN",
+                )
+            elif not _reconcile_result.ok:
+                log(
+                    "Sandbox reconciliation skipped: "
+                    f"{_reconcile_result.skipped_reason}",
+                    "WARN",
+                )
+        except Exception as e:
+            log(f"Sandbox startup reconciliation failed (non-fatal): {e}", "WARN")
+
         # Seed system schedules — built-in schedules that drive autonomous work.
         # On a brand-new instance no real organization may exist yet (the user
         # hasn't signed up). Seeding then defers; the scheduler loop retries it
@@ -5925,6 +5951,7 @@ class LucentDaemon(
             elif sandbox_config:
                 sandbox_failed_reason = None
                 sandbox_failure_meta: dict | None = None
+                sandbox_quota_exceeded = False
                 try:
                     (
                         sandbox_id,
@@ -5949,7 +5976,17 @@ class LucentDaemon(
                             (sandbox_failure_meta or {}).get("detail")
                             or "Sandbox manager returned no sandbox_id"
                         )
-                        sandbox_failed_reason = f"Sandbox creation failed: {detail}"
+                        if (sandbox_failure_meta or {}).get("stage") == (
+                            "sandbox_quota_exceeded"
+                        ):
+                            # The refusal is already a complete, human message;
+                            # do not bury it behind a generic prefix.
+                            sandbox_failed_reason = detail
+                            sandbox_quota_exceeded = True
+                        else:
+                            sandbox_failed_reason = (
+                                f"Sandbox creation failed: {detail}"
+                            )
                     else:
                         # Inject sandbox context into the task description
                         description = (
@@ -5992,6 +6029,18 @@ class LucentDaemon(
                 # run it locally. Sandboxes are a security boundary; silent
                 # fallback to local execution defeats the purpose.
                 if sandbox_failed_reason:
+                    if sandbox_quota_exceeded:
+                        # Dedicated event and exact reason: the user needs the
+                        # numbers and the reset date, not a security wrapper.
+                        await RequestAPI.add_event(
+                            task_id,
+                            "sandbox_quota_exceeded",
+                            sandbox_failed_reason,
+                            sandbox_failure_meta,
+                        )
+                        await _fail_owned(task_id, sandbox_failed_reason)
+                        dispatched += 1
+                        continue
                     event_detail = sandbox_failed_reason
                     if sandbox_failure_meta and sandbox_failure_meta.get("image"):
                         event_detail = (

@@ -112,6 +112,8 @@ class ResourceUsageRepository:
         outcome: ResourceOutcome = "unknown",
         task_id: UUID | str | None = None,
         request_id: UUID | str | None = None,
+        user_id: UUID | str | None = None,
+        template_id: UUID | str | None = None,
     ) -> dict[str, Any]:
         """Close one sandbox interval, idempotently.
 
@@ -136,6 +138,10 @@ class ResourceUsageRepository:
         invocation. A tool row carries **no** cpu/memory — its compute lives on
         its own sandbox row, and duplicating it here would let a careless SUM bill
         the same resources twice.
+
+        ``user_id`` attributes the interval to the member who caused it. It is
+        optional and a plain UUID on the ledger (no FK), so it survives deletion
+        of the user; callers that do not know a member may omit it.
         """
         if managed_tool_run_id is not None:
             return await self._record_tool_run(
@@ -149,6 +155,8 @@ class ResourceUsageRepository:
                 outcome=outcome,
                 task_id=task_id,
                 request_id=request_id,
+                user_id=user_id,
+                template_id=template_id,
             )
         if not sandbox_id:
             raise ValueError(
@@ -161,9 +169,10 @@ class ResourceUsageRepository:
                 (organization_id, organization_name, resource_type, source,
                  sandbox_id, task_id, request_id, managed_tool_run_id,
                  cpu_limit, memory_limit_mb, disk_limit,
-                 started_at, ended_at, duration_seconds, outcome)
+                 started_at, ended_at, duration_seconds, outcome, user_id,
+                 template_id)
             VALUES ($1, $2, 'sandbox', $3, $4, $5, $6, $7,
-                    $8, $9, $10, $11, $12, $13, $14)
+                    $8, $9, $10, $11, $12, $13, $14, $15, $16)
             ON CONFLICT (sandbox_id) DO UPDATE SET
                 organization_id = COALESCE(
                     EXCLUDED.organization_id, resource_usage_events.organization_id
@@ -182,6 +191,12 @@ class ResourceUsageRepository:
                 END,
                 task_id = COALESCE(EXCLUDED.task_id, resource_usage_events.task_id),
                 request_id = COALESCE(EXCLUDED.request_id, resource_usage_events.request_id),
+                -- Known attribution is never blanked by a later close that
+                -- knows less (a sweeper, a destroy with no caller context).
+                user_id = COALESCE(EXCLUDED.user_id, resource_usage_events.user_id),
+                template_id = COALESCE(
+                    EXCLUDED.template_id, resource_usage_events.template_id
+                ),
                 managed_tool_run_id = COALESCE(
                     EXCLUDED.managed_tool_run_id, resource_usage_events.managed_tool_run_id
                 ),
@@ -206,7 +221,8 @@ class ResourceUsageRepository:
             RETURNING id, organization_id, organization_name, resource_type, source,
                       sandbox_id, task_id, request_id, managed_tool_run_id, tool_id,
                       cpu_limit, memory_limit_mb, disk_limit,
-                      started_at, ended_at, duration_seconds, outcome, recorded_at
+                      started_at, ended_at, duration_seconds, outcome, user_id,
+                      template_id, recorded_at
         """
         async with scoped_acquire(organization_id=organization_id) as conn:
             row = await conn.fetchrow(
@@ -225,6 +241,8 @@ class ResourceUsageRepository:
                 ended_at,
                 duration,
                 outcome,
+                UUID(str(user_id)) if user_id else None,
+                UUID(str(template_id)) if template_id else None,
             )
         return dict(row)
 
@@ -241,6 +259,8 @@ class ResourceUsageRepository:
         outcome: ResourceOutcome,
         task_id: UUID | str | None,
         request_id: UUID | str | None,
+        user_id: UUID | str | None,
+        template_id: UUID | str | None = None,
     ) -> dict[str, Any]:
         """Close one tool invocation, keyed on its run id.
 
@@ -253,6 +273,14 @@ class ResourceUsageRepository:
         refuses to pass them here, but writing NULL explicitly means a future
         caller cannot smuggle a reservation onto an invocation row and inflate the
         cpu/memory totals of its own sandbox.
+
+        ``user_id`` attributes the invocation to the member who caused it. Like
+        the sandbox path it is optional, a plain UUID, and preserved in preference
+        to a later close that knows less.
+
+        ``template_id`` is always NULL here: tool runs are not launched from a
+        sandbox template. The parameter exists so ``record_interval`` can pass
+        its full attribution set through one call shape.
         """
         duration = max(0, int((ended_at - started_at).total_seconds()))
         query = """
@@ -260,9 +288,10 @@ class ResourceUsageRepository:
                 (organization_id, organization_name, resource_type, source,
                  sandbox_id, task_id, request_id, managed_tool_run_id, tool_id,
                  cpu_limit, memory_limit_mb, disk_limit,
-                 started_at, ended_at, duration_seconds, outcome)
+                 started_at, ended_at, duration_seconds, outcome, user_id,
+                 template_id)
             VALUES ($1, $2, 'managed_tool_run', $3, NULL, $4, $5, $6, $7,
-                    NULL, NULL, NULL, $8, $9, $10, $11)
+                    NULL, NULL, NULL, $8, $9, $10, $11, $12, NULL)
             ON CONFLICT (managed_tool_run_id) WHERE managed_tool_run_id IS NOT NULL
             DO UPDATE SET
                 organization_id = COALESCE(
@@ -276,6 +305,7 @@ class ResourceUsageRepository:
                 tool_id = COALESCE(EXCLUDED.tool_id, resource_usage_events.tool_id),
                 task_id = COALESCE(EXCLUDED.task_id, resource_usage_events.task_id),
                 request_id = COALESCE(EXCLUDED.request_id, resource_usage_events.request_id),
+                user_id = COALESCE(EXCLUDED.user_id, resource_usage_events.user_id),
                 -- The final outcome replaces any provisional one, unlike the
                 -- sandbox path: a run is completed once, and its last status is
                 -- the authoritative one (a "running" placeholder becoming
@@ -288,7 +318,8 @@ class ResourceUsageRepository:
             RETURNING id, organization_id, organization_name, resource_type, source,
                       sandbox_id, task_id, request_id, managed_tool_run_id, tool_id,
                       cpu_limit, memory_limit_mb, disk_limit,
-                      started_at, ended_at, duration_seconds, outcome, recorded_at
+                      started_at, ended_at, duration_seconds, outcome, user_id,
+                      template_id, recorded_at
         """
         async with scoped_acquire(organization_id=organization_id) as conn:
             row = await conn.fetchrow(
@@ -304,6 +335,7 @@ class ResourceUsageRepository:
                 ended_at,
                 duration,
                 outcome,
+                UUID(str(user_id)) if user_id else None,
             )
         return dict(row)
 
@@ -335,7 +367,8 @@ class ResourceUsageRepository:
             SELECT id, organization_id, organization_name, resource_type, source,
                    sandbox_id, task_id, request_id, managed_tool_run_id, tool_id,
                    cpu_limit, memory_limit_mb, disk_limit,
-                   started_at, ended_at, duration_seconds, outcome, recorded_at
+                   started_at, ended_at, duration_seconds, outcome, user_id,
+                   template_id, recorded_at
             FROM resource_usage_events
             {where_sql}
             ORDER BY started_at DESC

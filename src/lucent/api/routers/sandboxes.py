@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException, status
@@ -10,12 +11,18 @@ from pydantic import BaseModel, Field, field_validator
 
 from lucent.api.deps import AuthenticatedUser
 from lucent.db.pool import get_pool
+from lucent.db.sandbox_quota import SCOPE_GLOBAL, SandboxQuotaRepository
 from lucent.logging import get_logger
 from lucent.rbac import is_admin_role
 from lucent.sandbox.manager import get_sandbox_manager
 from lucent.sandbox.models import SandboxConfig, SandboxStatus, validate_extra_hosts
 from lucent.secrets import SecretRegistry, resolve_env_vars
-from lucent.settings import custom_tooling_enabled, sandboxes_enabled
+from lucent.settings import (
+    custom_tooling_enabled,
+    sandbox_limits_month_timezone,
+    sandbox_limits_warn_percent,
+    sandboxes_enabled,
+)
 
 logger = get_logger("api.sandboxes")
 
@@ -287,6 +294,78 @@ async def list_sandboxes(user: AuthenticatedUser):
     return result
 
 
+def _iso_utc(value: datetime | None) -> str | None:
+    """Render a timestamptz as an ISO-8601 UTC string (``Z`` suffix)."""
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=UTC)
+    return value.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+@router.get("/quota")
+async def get_sandbox_quota(user: AuthenticatedUser) -> dict[str, Any]:
+    """The caller's effective monthly sandbox compute quota.
+
+    Organization-scoped and readable by any member. A member covered by a
+    shared (``global``) policy sees the organization's pooled consumption; one
+    covered by a per-person (``individual``) policy sees their own. With no
+    policy the organization is uncapped, so the limit, remaining amount and
+    percent are null and ``used_cpu_hours`` is the organization's month-to-date
+    compute in the configured timezone.
+
+    ``warn`` is true once usage crosses the applicable policy's warn threshold
+    (falling back to the runtime ``sandbox_limits.warn_percent`` setting).
+    """
+    if not user.organization_id:
+        raise HTTPException(status_code=400, detail="An organization is required")
+    org_id = str(user.organization_id)
+    pool = await get_pool()
+    repo = SandboxQuotaRepository(pool)
+
+    report = await repo.consumption_report(org_id, str(user.id))
+    policy_by_id = {policy["id"]: policy for policy in await repo.list_policies(org_id)}
+    applicable = report.get("policies") or []
+    tz_name = sandbox_limits_month_timezone(organization_id=org_id)
+
+    if applicable:
+        # ``consumption_report`` already selected the tightest budget.
+        tightest = min(applicable, key=lambda row: row["limit"])
+        policy = policy_by_id.get(tightest["policy_id"], {})
+        used = float(report["used"])
+        limit = float(report["limit"]) if report["limit"] is not None else None
+        percent = report["percent"]
+        resets_at = report["resets_at"]
+        mode = str(tightest.get("enforcement_mode") or "off")
+        scope = str(tightest.get("scope_mode") or "global")
+        tz_name = str(tightest.get("month_timezone") or tz_name)
+        warn_threshold = policy.get("warn_percent")
+        if warn_threshold is None:
+            warn_threshold = sandbox_limits_warn_percent(organization_id=org_id)
+        warn = percent is not None and float(percent) >= float(warn_threshold)
+    else:
+        usage = await repo.usage_for_month(org_id, None, SCOPE_GLOBAL, tz_name)
+        used = usage.cpu_hours
+        limit = None
+        percent = None
+        resets_at = usage.resets_at
+        mode = "off"
+        scope = "none"
+        warn = False
+
+    remaining = None if limit is None else max(limit - used, 0.0)
+    return {
+        "used_cpu_hours": round(used, 3),
+        "limit_cpu_hours": None if limit is None else round(limit, 3),
+        "remaining_cpu_hours": None if remaining is None else round(remaining, 3),
+        "percent": percent,
+        "resets_at": _iso_utc(resets_at),
+        "mode": mode,
+        "warn": warn,
+        "scope": scope,
+    }
+
+
 # --- Sandbox Templates (reusable environment definitions) ---
 
 
@@ -548,6 +627,7 @@ async def launch_from_template(
         timeout_seconds=tpl.get("timeout_seconds", 1800),
         organization_id=str(user.organization_id),
         requesting_user_id=str(user.id),
+        template_id=template_id,
     )
     manager = get_sandbox_manager()
     info = await manager.create(config)

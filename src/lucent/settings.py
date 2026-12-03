@@ -908,6 +908,148 @@ _RUNTIME_SETTING_DEFINITIONS: tuple[RuntimeSettingDefinition, ...] = (
         max_value=3600,
     ),
     RuntimeSettingDefinition(
+        key="sandbox_limits.enabled",
+        env_var="LUCENT_SANDBOX_LIMITS_ENABLED",
+        value_type="boolean",
+        default=False,
+        title="Enforce sandbox compute limits",
+        section="Sandbox limits",
+        description=(
+            "Check configured monthly CPU-hour limits before creating a "
+            "sandbox."
+        ),
+        help_text=(
+            "This is the master switch for the whole feature. It defaults off, "
+            "so an installation with no policy behaves exactly as before. With "
+            "it on and no policy configured, creates are still unrestricted. "
+            "Turning it off keeps every policy and grant intact but lets new "
+            "sandboxes run unchecked."
+        ),
+    ),
+    RuntimeSettingDefinition(
+        key="sandbox_limits.enforcement_mode",
+        env_var="LUCENT_SANDBOX_LIMITS_ENFORCEMENT_MODE",
+        value_type="string",
+        default="block_new",
+        title="Overage behaviour",
+        section="Sandbox limits",
+        description=(
+            "What happens when an organization reaches its monthly compute "
+            "limit: stay off, warn only, block new sandboxes, or block and let "
+            "the sweep reclaim running ones."
+        ),
+        help_text=(
+            "The runtime value can relax a policy but not escalate one: 'off' "
+            "silences enforcement, 'warn' caps everything at a warning, and "
+            "otherwise each policy's own enforcement_mode wins. 'block_new' is "
+            "the safe default once a policy exists."
+        ),
+        choices=("off", "warn", "block_new", "hard"),
+    ),
+    RuntimeSettingDefinition(
+        key="sandbox_limits.warn_percent",
+        env_var="LUCENT_SANDBOX_LIMITS_WARN_PERCENT",
+        value_type="integer",
+        default=80,
+        title="Warning threshold (%)",
+        section="Sandbox limits",
+        description=(
+            "Usage percentage at which a warning is emitted. A policy may "
+            "override it; NULL on the policy defers to this value."
+        ),
+        min_value=1,
+        max_value=100,
+    ),
+    RuntimeSettingDefinition(
+        key="sandbox_limits.month_timezone",
+        env_var="LUCENT_SANDBOX_LIMITS_MONTH_TIMEZONE",
+        value_type="string",
+        default="UTC",
+        title="Month timezone",
+        section="Sandbox limits",
+        description=(
+            "Timezone whose calendar month defines the default reset boundary."
+        ),
+        help_text=(
+            "A policy may set its own timezone. The service validates the name "
+            "against the system tzdata and rejects an unknown zone."
+        ),
+    ),
+    RuntimeSettingDefinition(
+        key="sandbox_limits.cache_ttl_seconds",
+        env_var="LUCENT_SANDBOX_LIMITS_CACHE_TTL_SECONDS",
+        value_type="integer",
+        default=15,
+        title="Policy cache lifetime (seconds)",
+        section="Sandbox limits",
+        description=(
+            "How long resolved policy definitions are cached before being "
+            "re-read. Consumption is always read live."
+        ),
+        help_text=(
+            "Lower values make new or edited policies take effect sooner, at "
+            "the cost of one extra query per create. The daemon runs in a "
+            "separate process, so this also bounds how quickly its view of a "
+            "policy change catches up."
+        ),
+        min_value=0,
+        max_value=3600,
+    ),
+    RuntimeSettingDefinition(
+        key="sandbox_limits.fail_closed",
+        env_var="LUCENT_SANDBOX_LIMITS_FAIL_CLOSED",
+        value_type="boolean",
+        default=False,
+        title="Refuse creates when the quota check fails",
+        section="Sandbox limits",
+        description=(
+            "When on, a database or settings error during the admission check "
+            "refuses the sandbox instead of allowing it."
+        ),
+        help_text=(
+            "Admission is fail-open by default: a transient lookup error logs "
+            "loudly and allows the create, because briefly exceeding a soft "
+            "budget is better than losing work. Enable this only where a hard "
+            "spend ceiling matters more than availability."
+        ),
+    ),
+    RuntimeSettingDefinition(
+        key="sandbox_limits.capacity_admission",
+        env_var="LUCENT_SANDBOX_LIMITS_CAPACITY_ADMISSION",
+        value_type="boolean",
+        default=False,
+        title="Count capacity in admission",
+        section="Sandbox limits",
+        description=(
+            "Reserve headroom for a new sandbox's requested CPU when admitting "
+            "it, rather than checking only the month-to-date total."
+        ),
+        help_text=(
+            "Off by default. When on, admission may refuse a create even "
+            "though month-to-date usage is still under the limit, because the "
+            "new sandbox would immediately consume capacity."
+        ),
+    ),
+    RuntimeSettingDefinition(
+        key="sandbox_limits.sweep_seconds",
+        env_var="LUCENT_SANDBOX_LIMITS_SWEEP_SECONDS",
+        value_type="integer",
+        default=60,
+        title="Reconciliation sweep interval (seconds)",
+        section="Sandbox limits",
+        description=(
+            "How often the sweep reconciles running sandboxes and closes stale "
+            "usage rows."
+        ),
+        help_text=(
+            "The sweep confirms which sandboxes are genuinely live; admission "
+            "uses that confirmed set for in-flight accrual until the next "
+            "run."
+        ),
+        min_value=10,
+        max_value=3600,
+    ),
+    RuntimeSettingDefinition(
         key="chat.mcp_url",
         env_var="LUCENT_CHAT_MCP_URL",
         value_type="string",
@@ -2168,6 +2310,56 @@ def token_limits_enabled(*, organization_id: Any | None = None) -> bool:
 def token_limits_cache_ttl_seconds(*, organization_id: Any | None = None) -> int:
     """How long token-limit policy definitions are cached."""
     return _setting_int("token_limits.cache_ttl_seconds", organization_id=organization_id)
+
+
+def sandbox_limits_enabled(*, organization_id: Any | None = None) -> bool:
+    """Whether pre-create sandbox compute-limit enforcement is active."""
+    return _setting_bool("sandbox_limits.enabled", organization_id=organization_id)
+
+
+def sandbox_limits_enforcement_mode(*, organization_id: Any | None = None) -> str:
+    """Deployment-wide overage behaviour for sandbox compute limits."""
+    return _setting_string(
+        "sandbox_limits.enforcement_mode", organization_id=organization_id
+    ).lower()
+
+
+def sandbox_limits_warn_percent(*, organization_id: Any | None = None) -> int:
+    """Default usage percentage at which a sandbox quota warning is emitted."""
+    return _setting_int("sandbox_limits.warn_percent", organization_id=organization_id)
+
+
+def sandbox_limits_month_timezone(*, organization_id: Any | None = None) -> str:
+    """Default timezone for the calendar-month quota boundary."""
+    return _setting_string(
+        "sandbox_limits.month_timezone", organization_id=organization_id
+    ) or "UTC"
+
+
+def sandbox_limits_cache_ttl_seconds(*, organization_id: Any | None = None) -> int:
+    """How long sandbox-quota policy definitions are cached."""
+    return _setting_int(
+        "sandbox_limits.cache_ttl_seconds", organization_id=organization_id
+    )
+
+
+def sandbox_limits_fail_closed(*, organization_id: Any | None = None) -> bool:
+    """Whether a failed quota check refuses a sandbox instead of allowing it."""
+    return _setting_bool("sandbox_limits.fail_closed", organization_id=organization_id)
+
+
+def sandbox_limits_capacity_admission(*, organization_id: Any | None = None) -> bool:
+    """Whether a new sandbox's requested CPU counts against admission."""
+    return _setting_bool(
+        "sandbox_limits.capacity_admission", organization_id=organization_id
+    )
+
+
+def sandbox_limits_sweep_seconds(*, organization_id: Any | None = None) -> int:
+    """How often the sandbox usage reconciliation sweep runs."""
+    return _setting_int(
+        "sandbox_limits.sweep_seconds", organization_id=organization_id
+    )
 
 
 def chat_mcp_url(*, organization_id: Any | None = None) -> str:

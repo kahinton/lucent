@@ -186,6 +186,10 @@ class SandboxConfig:
     request_id: str | None = None
     organization_id: str | None = None
     requesting_user_id: str | None = None
+    #: Sandbox template this sandbox was launched from, when there is one.
+    #: Persisted on the operational row *and* copied onto the usage ledger so
+    #: per-template reporting survives deletion of the sandbox row.
+    template_id: str | None = None
 
     def __post_init__(self) -> None:
         self.extra_hosts = validate_extra_hosts(self.extra_hosts)

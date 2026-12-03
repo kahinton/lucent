@@ -9,6 +9,7 @@ import secrets
 import time
 from dataclasses import asdict
 from datetime import datetime, timedelta, timezone
+from typing import TYPE_CHECKING
 from uuid import UUID
 
 import asyncpg
@@ -24,6 +25,9 @@ from lucent.sandbox.models import (
 )
 from lucent.sandbox.output import OutputResult, SandboxOutputHandler
 from lucent.settings import sandboxes_enabled
+
+if TYPE_CHECKING:  # pragma: no cover - typing only
+    from lucent.services.sandbox_reconcile import ReconcileResult, SandboxReconciler
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +54,11 @@ class SandboxManager:
         # Credential expiry: sandbox_id → monotonic deadline (0 = no expiry)
         self._credential_expiry: dict[str, float] = {}
         self._idle_sweep_task: asyncio.Task | None = None
+        # Reconciliation of the sandboxes table against live containers. The
+        # reconciler is created lazily so a manager used only for its in-memory
+        # helpers (unit tests) never touches the database.
+        self._reconciler: SandboxReconciler | None = None
+        self._reconcile_enabled = False
 
     @staticmethod
     def _default_backend() -> SandboxBackend:
@@ -93,6 +102,13 @@ class SandboxManager:
                 "Sandboxes are disabled for this organization by the "
                 "features.sandboxes_enabled setting"
             )
+
+        # Monthly compute budget. One gate here covers every creation path —
+        # agent task, script task, web, API, managed tool, and a reuse that
+        # misses its reusable sandbox — because they all reach create().
+        # Inert unless sandbox_limits.enabled and the org has a policy.
+        await self._enforce_quota_admission(config)
+
         key_id: UUID | None = None
         effective_config, key_id, bridge_org_id = await self._prepare_bridge(config)
 
@@ -142,6 +158,7 @@ class SandboxManager:
                 request_id=effective_config.request_id,
                 organization_id=effective_config.organization_id,
                 created_by=effective_config.requesting_user_id,
+                template_id=effective_config.template_id,
             )
             # Update status if ready or failed
             if info.status == SandboxStatus.READY:
@@ -180,6 +197,179 @@ class SandboxManager:
             self._ensure_idle_sweep()
 
         return info
+
+    async def _enforce_quota_admission(self, config: SandboxConfig) -> None:
+        """Refuse a create that the organization's monthly budget forbids.
+
+        Three separate early exits keep the local install byte-for-byte
+        unchanged: the master switch off, no organization to charge, and the
+        deployment-wide mode ``off``. In those cases no policy query runs at
+        all. When a policy exists, the service short-circuits an organization
+        with none (``has_policies``) before any consumption query.
+
+        In-flight usage comes from the reconciliation sweep's confirmed-live
+        set — never from ``sandboxes.status`` — so a stale ``ready`` row cannot
+        inflate the figure. A refusal raises :class:`SandboxQuotaExceeded`
+        before ``_prepare_bridge`` mints a key or ``_backend.create`` runs.
+        """
+        from lucent.services.sandbox_quota import (
+            SandboxLimitService,
+            get_sandbox_limit_service,
+        )
+
+        if not config.organization_id:
+            return
+        if not SandboxLimitService.is_enabled():
+            return
+        if not SandboxLimitService.enforcement_enabled():
+            return
+
+        service = await get_sandbox_limit_service()
+        result = await service.admission_check(
+            config.organization_id,
+            config.requesting_user_id,
+            float(config.cpu_limit or 0.0),
+            live_sandbox_ids=self.confirmed_live_ids,
+        )
+        if not result.allowed:
+            raise result.as_exception(
+                organization_id=config.organization_id,
+                user_id=config.requesting_user_id,
+            )
+        if result.warning:
+            await self._emit_quota_warning(config, result)
+
+    async def _emit_quota_warning(self, config: SandboxConfig, result) -> None:
+        """Announce a warn-mode threshold crossing on the creating task.
+
+        The service has already deduplicated the crossing, so this runs at most
+        once per threshold and budget period. A create without a task (web,
+        API, managed tool) has no task timeline to write to; the service's
+        warning log remains the record.
+        """
+        if not config.task_id:
+            return
+        try:
+            from lucent.db.requests import RequestRepository
+
+            pool = await self._pool()
+            await RequestRepository(pool).add_task_event(
+                task_id=config.task_id,
+                event_type="sandbox_quota_warning",
+                detail=result.reason,
+                metadata={
+                    "used_cpu_hours": result.used,
+                    "limit_cpu_hours": result.limit,
+                    "percent": result.percent,
+                    "resets_at": (
+                        result.resets_at.isoformat() if result.resets_at else None
+                    ),
+                    "mode": result.mode,
+                    "scope": result.scope_mode,
+                    "level": result.warning,
+                },
+                org_id=config.organization_id,
+            )
+        except Exception:  # noqa: BLE001 — a notice must never fail a create
+            logger.warning(
+                "Failed to record sandbox quota warning for task %s",
+                str(config.task_id)[:8],
+                exc_info=True,
+            )
+
+    async def _enforce_hard_quota(self) -> None:
+        """Destroy confirmed-live sandboxes that keep a ``hard`` org over budget.
+
+        Runs only after a successful reconciliation, so the id set is the same
+        one admission trusts. For each organization, every acting user's
+        effective budget is checked; only an effective ``hard`` mode acts, and
+        only on that user's confirmed-live sandboxes (or the whole org when the
+        exhausted policy is org-wide). ``block_new`` deliberately leaves running
+        work alone.
+        """
+        from lucent.db.sandbox_quota import SCOPE_INDIVIDUAL
+        from lucent.services.sandbox_quota import (
+            ENFORCEMENT_HARD,
+            SandboxLimitService,
+            get_sandbox_limit_service,
+        )
+
+        if not SandboxLimitService.is_enabled():
+            return
+        if not SandboxLimitService.enforcement_enabled():
+            return
+        rows = self.confirmed_live_rows
+        if not rows:
+            return
+
+        service = await get_sandbox_limit_service()
+        by_org: dict[str, dict[str, dict]] = {}
+        for sandbox_id, row in rows.items():
+            organization_id = row.get("organization_id")
+            if organization_id:
+                by_org.setdefault(str(organization_id), {})[sandbox_id] = row
+
+        for organization_id, members in by_org.items():
+            organization_ids = list(members)
+            users = {
+                (str(row["created_by"]) if row.get("created_by") else None)
+                for row in members.values()
+            }
+            doomed: set[str] = set()
+            for user_id in users:
+                try:
+                    result = await service.admission_check(
+                        organization_id,
+                        user_id,
+                        0.0,
+                        live_sandbox_ids=organization_ids,
+                    )
+                except Exception:  # noqa: BLE001 — the sweep must not die
+                    logger.warning(
+                        "Hard-mode quota check failed for org=%s user=%s",
+                        organization_id,
+                        user_id,
+                        exc_info=True,
+                    )
+                    continue
+                if result.allowed or result.mode != ENFORCEMENT_HARD:
+                    continue
+                if user_id is None and result.scope_mode == SCOPE_INDIVIDUAL:
+                    # An individual pool with no user is not a per-person
+                    # verdict: ``usage_for_month`` sums the whole org in that
+                    # case, so acting on it would destroy every member's
+                    # sandbox because one live row has no attribution. Leave
+                    # the unattributed row alone; it still counts toward an
+                    # org-wide policy, which is the only place it can be
+                    # charged to someone.
+                    logger.warning(
+                        "Hard-mode quota: skipping unattributed sandboxes in "
+                        "org=%s; an individual policy cannot assign them",
+                        organization_id,
+                    )
+                    continue
+                for sandbox_id, row in members.items():
+                    row_user = (
+                        str(row["created_by"]) if row.get("created_by") else None
+                    )
+                    if user_id is None or row_user == user_id:
+                        doomed.add(sandbox_id)
+
+            for sandbox_id in sorted(doomed):
+                logger.warning(
+                    "Sandbox compute limit (hard mode): destroying sandbox %s "
+                    "for org=%s to stop further accrual",
+                    sandbox_id[:12],
+                    organization_id,
+                )
+                try:
+                    await self.destroy(sandbox_id)
+                except Exception:  # noqa: BLE001 — one failure must not stop the rest
+                    logger.warning(
+                        "Failed to destroy over-budget sandbox %s",
+                        sandbox_id[:12],
+                        exc_info=True,
+                    )
 
     async def _prepare_bridge(
         self, config: SandboxConfig
@@ -257,6 +447,15 @@ class SandboxManager:
         organization linkage, and is at a later sequence level than the task
         that created it. This preserves a single mutable workspace without
         allowing parallel task batches to race inside the same container.
+
+        **Attribution on reuse.** The usage ledger keys an interval on the
+        sandbox id, so a reused container has exactly one interval and one
+        attribution. We keep that attribution on the sandbox's original creator
+        (the durable ``created_by`` column) rather than reassigning it to the
+        later caller: reassigning would erase the first caller's consumption,
+        and splitting the interval needs a schema change this path does not
+        have. Cross-user reuse is therefore logged explicitly so it is never
+        silent, and the ledger documents it as original-owner attribution.
         """
         if (
             config.reuse_within_request
@@ -277,6 +476,7 @@ class SandboxManager:
                     live = await self.get_live(sandbox_id)
                     if live and live.status in {SandboxStatus.READY, SandboxStatus.RUNNING}:
                         if await self._rebind_bridge_for_task(sandbox_id, config):
+                            self._log_reuse_attribution(existing, config, sandbox_id)
                             self._touch(sandbox_id)
                             return live, True
                         logger.info(
@@ -286,6 +486,29 @@ class SandboxManager:
             except Exception as exc:
                 logger.warning("Failed to look up reusable request sandbox: %s", exc)
         return await self.create(config), False
+
+    @staticmethod
+    def _log_reuse_attribution(
+        existing: dict, config: SandboxConfig, sandbox_id: str
+    ) -> None:
+        """Warn when a reused sandbox crosses users.
+
+        The interval will be attributed to ``existing['created_by']`` at
+        teardown. When that is not the current caller, say so: silently charging
+        the original owner for another member's work would be a correctness bug,
+        and the ledger shape cannot split the interval.
+        """
+        original = existing.get("created_by")
+        current = getattr(config, "requesting_user_id", None)
+        if original and current and str(original) != str(current):
+            logger.warning(
+                "Sandbox %s created by user %s is being reused by user %s; "
+                "the whole usage interval will be attributed to the original "
+                "owner (per-user attribution is org-only for this reuse)",
+                sandbox_id[:12],
+                str(original)[:8],
+                str(current)[:8],
+            )
 
     async def exec(
         self,
@@ -399,7 +622,10 @@ class SandboxManager:
             from lucent.services.usage import record_sandbox_usage
 
             # A lightweight stand-in for the SandboxConfig the ledger needs; the
-            # DB row is the durable source and may outlive the object.
+            # DB row is the durable source and may outlive the object. User and
+            # template attribution come from the operational columns, never from
+            # the teardown process's memory: a sweeper in another worker (or
+            # after a restart) must still attribute the interval correctly.
             class _ConfigView:
                 organization_id = row.get("organization_id")
                 task_id = config_json.get("task_id")
@@ -408,6 +634,8 @@ class SandboxManager:
                 memory_limit = config_json.get("memory_limit")
                 disk_limit = config_json.get("disk_limit")
                 name = config_json.get("name") or row.get("name")
+                user_id = row.get("created_by")
+                template_id = row.get("template_id")
 
             await record_sandbox_usage(
                 await get_pool(),
@@ -583,6 +811,66 @@ class SandboxManager:
         except asyncio.CancelledError:
             pass
 
+    # ------------------------------------------------------------------
+    # Reconciliation: database rows vs. containers that really exist
+    # ------------------------------------------------------------------
+
+    def _get_reconciler(self) -> SandboxReconciler:
+        if self._reconciler is None:
+            from lucent.services.sandbox_reconcile import SandboxReconciler
+
+            self._reconciler = SandboxReconciler(self._backend)
+        return self._reconciler
+
+    async def reconcile(self) -> ReconcileResult:
+        """Reconcile the ``sandboxes`` table against live containers, once.
+
+        Closes rows whose container is gone at zero duration, records and
+        destroys abandoned containers, and refreshes ``confirmed_live_ids``.
+        Backend failure is reported in the result, never raised, and changes
+        nothing.
+        """
+        return await self._get_reconciler().reconcile()
+
+    def start_background_sweep(self) -> None:
+        """Start the idle sweep and enable reconciliation on every tick.
+
+        Called once at process startup (API lifespan, daemon boot) so a process
+        reconciles even if it never creates a sandbox itself.
+        """
+        self._reconcile_enabled = True
+        self._ensure_idle_sweep()
+
+    @property
+    def confirmed_live_ids(self) -> frozenset[str] | None:
+        """Sandbox ids the last successful reconciliation saw with a live container.
+
+        ``None`` means no successful reconciliation has run in this process yet;
+        callers must not read it as "nothing is live".
+        """
+        if self._reconciler is None:
+            return None
+        return self._reconciler.confirmed_live_ids
+
+    @property
+    def confirmed_live_rows(self) -> dict[str, dict] | None:
+        """The DB rows behind :attr:`confirmed_live_ids`, keyed by sandbox id.
+
+        Carries ``organization_id`` and ``created_by`` so hard-mode enforcement
+        can evaluate the right budget without re-reading rows that the sweep
+        already proved live. ``None`` has the same meaning as above.
+        """
+        if self._reconciler is None:
+            return None
+        return self._reconciler.confirmed_live_rows
+
+    def is_confirmed_live(self, sandbox_id: str) -> bool | None:
+        """Whether ``sandbox_id`` had a live container at the last sweep."""
+        live = self.confirmed_live_ids
+        if live is None:
+            return None
+        return sandbox_id in live
+
     async def _sweep_once(self) -> None:
         """Single sweep: check idle timeouts and credential TTLs."""
         now = time.monotonic()
@@ -607,6 +895,26 @@ class SandboxManager:
                     sandbox_id[:12],
                 )
                 await self._invalidate_git_credentials(sandbox_id)
+
+        # Reconcile only when startup wiring enabled it. Unit-test managers that
+        # drive _sweep_once directly stay database-free by default.
+        if self._reconcile_enabled:
+            try:
+                result = await self.reconcile()
+                if result.closed_count or result.orphan_count or result.failures:
+                    logger.warning(
+                        "Periodic sandbox reconciliation: %s", result.summary()
+                    )
+                # The confirmed-live set this sweep established is what makes
+                # hard-mode destruction trustworthy: only real containers are
+                # candidates. block_new never reaches this. A failed sweep keeps
+                # the previous set, so only act on a successful observation.
+                if result.ok:
+                    await self._enforce_hard_quota()
+            except Exception:  # noqa: BLE001 — a sweep must not kill the loop
+                logger.warning(
+                    "Periodic sandbox reconciliation failed", exc_info=True
+                )
 
     async def _invalidate_git_credentials(self, sandbox_id: str) -> None:
         """Clear stored git credentials inside the sandbox container."""

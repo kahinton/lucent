@@ -1401,6 +1401,19 @@ class DockerBackend(SandboxBackend):
                 "exited": SandboxStatus.STOPPED,
                 "dead": SandboxStatus.FAILED,
             }
+            created_at = None
+            raw_created = (getattr(c, "attrs", None) or {}).get("Created")
+            if isinstance(raw_created, str):
+                try:
+                    created_at = datetime.fromisoformat(
+                        raw_created.replace("Z", "+00:00")
+                    )
+                except ValueError:
+                    logger.debug(
+                        "Unparseable Docker creation time for %s: %r",
+                        sid[:12],
+                        raw_created,
+                    )
             results.append(
                 SandboxInfo(
                     id=sid,
@@ -1408,6 +1421,7 @@ class DockerBackend(SandboxBackend):
                     status=status_map.get(c.status, SandboxStatus.FAILED),
                     config=SandboxConfig(),
                     container_id=c.id,
+                    created_at=created_at,
                 )
             )
         return results

@@ -56,6 +56,11 @@ DECOMPOSITION_LOCK_NAMESPACE = 0x4C434D50
 # user chat turn for the same LLM session, across replicas.
 SUBAGENT_REPORT_LOCK_NAMESPACE = 0x4C535242  # "LSRB"
 
+# Advisory-lock namespace that serialises sandbox reconciliation across every
+# process that runs it (the API server and the daemon), so two sweeps can never
+# close the same row twice or race each other's orphan teardown.
+SANDBOX_RECONCILE_LOCK_NAMESPACE = 0x4C534352  # "LSCR"
+
 # Who owns decomposition of a request (migration 143).
 #
 # 'planner' — the daemon's decomposition composer may break this request into

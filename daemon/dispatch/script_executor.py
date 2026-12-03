@@ -828,6 +828,12 @@ async def run_script_task(
         # to run and no ``sandbox_destroyed`` event to emit, which is why this
         # path does not fall through to the finally teardown below.
         detail = (failure_meta or {}).get("detail") or "sandbox manager returned no sandbox_id"
+        if (failure_meta or {}).get("stage") == "sandbox_quota_exceeded":
+            # The refusal already carries the used/limit/resets figures and a
+            # legible message; surface both verbatim.
+            await _event(task_id, "sandbox_quota_exceeded", detail, failure_meta)
+            await on_fail(task_id, detail)
+            return
         await _event(
             task_id,
             "sandbox_failed",

@@ -23,6 +23,7 @@ from . import (
     memories,
     projects,
     requests_routes,
+    sandbox_limits,
     sandboxes,
     schedules,
     secrets,
@@ -70,4 +71,5 @@ router.include_router(secrets.router, prefix="/settings")
 router.include_router(identity_settings.router)
 router.include_router(connections.router, prefix="/settings")
 router.include_router(token_limits.router, prefix="/settings")
+router.include_router(sandbox_limits.router, prefix="/settings")
 router.include_router(live.router)
