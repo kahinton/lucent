@@ -375,7 +375,7 @@ async def test_message_hook_result_includes_non_signal_metadata() -> None:
     )
     metadata = outcome.injectable_executions[0].metadata
     assert metadata["terms"] == ["living", "memory", "pipeline"]
-    assert metadata["memory_ids"] == ["11111111"]
+    assert metadata["memory_ids"] == ["11111111-1111-1111-1111-111111111111"]
     assert metadata["min_similarity"] == pytest.approx(0.30)
     assert metadata["memory_count"] == 1
 
@@ -489,8 +489,8 @@ async def test_message_hook_dedup_still_suppresses_with_fresh_terms() -> None:
     )
     # Turn-1 memory deduped; the fresh-topic memory still injected.
     ids = second_outcome.injectable_executions[0].metadata["memory_ids"]
-    assert ids == ["66666666"]
-    assert "55555555" not in ids
+    assert ids == ["66666666-6666-6666-6666-666666666666"]
+    assert "55555555-5555-5555-5555-555555555555" not in ids
     assert state["injected_memory_ids"] == {
         "55555555-5555-5555-5555-555555555555",
         "66666666-6666-6666-6666-666666666666",

@@ -293,8 +293,6 @@ class RuntimeLoopsMixin:
                 if not await runtime._verify_and_provision_key(self.instance_id):
                     await asyncio.sleep(30)
                     continue
-                if not getattr(self, "_schedules_seeded", False):
-                    self._schedules_seeded = await self._seed_system_schedules()
                 await self._check_due_schedules()
             except asyncio.CancelledError:
                 break

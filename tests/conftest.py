@@ -144,6 +144,29 @@ def cleanup_test_organizations():
     return _cleanup
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _disable_builtin_workflow_seeding_for_legacy_suite():
+    """Keep the legacy ``tests/`` suite free of per-user built-in rows.
+
+    ``UserRepository.create`` now seeds each human user's copy of the built-in
+    workflow set (migration 177). Tests under ``tests/`` predate that model and
+    assert exact workflow counts/lists, so the seed is a no-op here. The real
+    seeding service is exercised directly by ``src/tests/hardening`` (a separate
+    root, not covered by this conftest) against the isolated test database.
+    """
+    import lucent.builtin_workflows as builtin_workflows
+
+    async def _no_seed(*args, **kwargs):
+        return {"created": 0, "existing": 0, "total": 0}
+
+    original = builtin_workflows.ensure_builtin_workflows
+    builtin_workflows.ensure_builtin_workflows = _no_seed
+    try:
+        yield
+    finally:
+        builtin_workflows.ensure_builtin_workflows = original
+
+
 @pytest.fixture(autouse=True)
 def _bypass_ssrf_validation_in_tests(request):
     """Bypass SSRF URL validation for all tests except SSRF-specific ones.

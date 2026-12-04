@@ -87,12 +87,16 @@ class TestNoBareIdentityInSource:
 
         self._assert_no_bare_equality(schedules)
 
-    def test_schedules_repository_has_no_bare_creator_check(self):
+    def test_schedules_repository_has_no_creator_widening(self):
         from lucent.db import schedules
 
         source = inspect.getsource(schedules)
+        # The daemon-created widening path is gone entirely: a workflow is no
+        # longer discovered by who created it. Ownership is structural.
         assert "creator.external_id = 'daemon-service'" not in source
-        assert "creator.external_id LIKE 'daemon-service:%'" in source
+        assert "creator.external_id LIKE 'daemon-service:%'" not in source
+        assert "include_daemon_created" not in source
+        assert "user_id = $" in source
 
 
 class TestMigrationRetiresTheIdentity:

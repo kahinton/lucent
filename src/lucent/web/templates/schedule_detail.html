@@ -17,15 +17,15 @@
 <!-- Header with actions -->
 <div class="mb-6">
     {% if sched.is_system %}
-    <!-- System Workflow Banner -->
+    <!-- Built-in Workflow Banner -->
     <div class="mb-4 px-4 py-3 bg-indigo-50 border border-indigo-200 rounded-lg flex items-start gap-3">
         <svg class="w-5 h-5 text-indigo-500 mt-0.5 shrink-0" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z" /></svg>
         <div>
-            <p class="text-sm font-medium text-indigo-800">System Workflow</p>
+            <p class="text-sm font-medium text-indigo-800">Built-in workflow</p>
             {% if sched.is_server_workflow %}
             <p class="text-xs text-indigo-600 mt-0.5">This built-in workflow runs directly inside the Lucent API process, not through an agent. Its server-function action is source-defined and results are recorded in run history.</p>
             {% else %}
-            <p class="text-xs text-indigo-600 mt-0.5">This built-in workflow is required for Lucent to function. You can adjust its timing or disable it &mdash; but it cannot be deleted.</p>
+            <p class="text-xs text-indigo-600 mt-0.5">This is your copy of a built-in workflow. You can adjust its timing or disable it &mdash; but it cannot be deleted.</p>
             {% endif %}
         </div>
     </div>
@@ -61,7 +61,7 @@
                 </button>
                 {% endif %}
             </form>
-            <!-- Delete button (hidden for system workflows) -->
+            <!-- Delete button (hidden for built-in workflows) -->
             {% if not sched.is_system %}
             <form method="POST" action="{{ base_path }}/{{ sched.id }}/delete" data-confirm="Delete this workflow? This cannot be undone.">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -73,7 +73,7 @@
             {% else %}
             <span class="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg bg-indigo-50 text-indigo-700">
                 <svg class="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12.75L11.25 15 15 9.75m-3-7.036A11.959 11.959 0 013.598 6 11.99 11.99 0 003 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.248-8.25-3.285z" /></svg>
-                System
+                Built-in
             </span>
             {% endif %}
             <!-- Status badges -->

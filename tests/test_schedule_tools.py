@@ -6,6 +6,7 @@ Tests auth context enforcement, validation, JSON serialization, and error handli
 
 import json
 from datetime import datetime
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -779,7 +780,7 @@ class TestUpdateWorkflow:
     ):
         org = str(test_organization["id"])
         before = await schedule_repo.get_schedule_with_runs(
-            workflow_id, org, created_by=str(auth_user["id"])
+            workflow_id, org, user_id=str(auth_user["id"])
         )
 
         result = await _call(
@@ -898,13 +899,26 @@ class TestUpdateWorkflow:
 
     @pytest.mark.asyncio
     async def test_update_foreign_workflow_refused(
-        self, mcp, auth_user, schedule_repo, test_organization
+        self, mcp, auth_user, schedule_repo, test_organization, db_pool
     ):
-        # created_by NULL has no owner clearance, so a member cannot see it.
+        # Owned by a different user in the same org, so the caller can neither
+        # see nor mutate it.
+        foreign_owner = uuid4()
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO users
+                       (id, organization_id, external_id, provider, email, display_name, role)
+                   VALUES ($1, $2, $3, 'local', $4, 'Foreign Owner', 'member')""",
+                foreign_owner,
+                test_organization["id"],
+                f"foreign-{foreign_owner}",
+                f"{foreign_owner}@example.test",
+            )
         foreign = await schedule_repo.create_schedule(
             title="Foreign workflow",
             org_id=str(test_organization["id"]),
             schedule_type="once",
+            user_id=str(foreign_owner),
         )
         foreign_id = str(foreign["id"])
 
@@ -914,7 +928,7 @@ class TestUpdateWorkflow:
 
         assert result.get("error") == "Workflow not found"
         still = await schedule_repo.get_schedule(
-            foreign_id, str(test_organization["id"])
+            foreign_id, str(test_organization["id"]), user_id=foreign_owner
         )
         assert still["title"] == "Foreign workflow"
 
@@ -937,7 +951,7 @@ class TestDeleteWorkflow:
         assert result["run_history_deleted"] == 1
         assert (
             await schedule_repo.get_schedule(
-                workflow_id, org, created_by=str(auth_user["id"])
+                workflow_id, org, user_id=str(auth_user["id"])
             )
             is None
         )
@@ -959,12 +973,24 @@ class TestDeleteWorkflow:
 
     @pytest.mark.asyncio
     async def test_delete_foreign_workflow_refused(
-        self, mcp, auth_user, schedule_repo, test_organization
+        self, mcp, auth_user, schedule_repo, test_organization, db_pool
     ):
+        foreign_owner = uuid4()
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO users
+                       (id, organization_id, external_id, provider, email, display_name, role)
+                   VALUES ($1, $2, $3, 'local', $4, 'Foreign Owner', 'member')""",
+                foreign_owner,
+                test_organization["id"],
+                f"foreign-{foreign_owner}",
+                f"{foreign_owner}@example.test",
+            )
         foreign = await schedule_repo.create_schedule(
             title="Foreign workflow",
             org_id=str(test_organization["id"]),
             schedule_type="once",
+            user_id=str(foreign_owner),
         )
         foreign_id = str(foreign["id"])
 
@@ -972,5 +998,7 @@ class TestDeleteWorkflow:
 
         assert result.get("error") == "Workflow not found"
         assert (
-            await schedule_repo.get_schedule(foreign_id, str(test_organization["id"]))
+            await schedule_repo.get_schedule(
+                foreign_id, str(test_organization["id"]), user_id=foreign_owner
+            )
         ) is not None

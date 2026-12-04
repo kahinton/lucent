@@ -906,7 +906,10 @@ async def _run_memory_lookup_hook(
     for memory in found:
         tags = ", ".join((memory.get("tags") or [])[:5])
         content = _single_line(str(memory.get("content") or ""))[:500]
-        mid = str(memory.get("id", ""))[:8]
+        # Full 36-char UUID, never a prefix: the id in the injected text is
+        # the only memory handle a model can pass back to get_memory, and an
+        # 8-char prefix taught models to invent the missing suffix.
+        mid = str(memory.get("id", ""))
         prefix = f"- {mid}"
         if tags:
             prefix += f" [{tags}]"
@@ -920,7 +923,7 @@ async def _run_memory_lookup_hook(
             "memory_count": len(found),
             "memories": [
                 {
-                    "id": str(memory.get("id", ""))[:8],
+                    "id": str(memory.get("id", "")),
                     "tags": list((memory.get("tags") or [])[:5]),
                     "content": _single_line(str(memory.get("content") or ""))[:500],
                 }
@@ -1163,7 +1166,7 @@ async def _run_message_memory_lookup_hook(
                 threshold=gate_threshold,
             )
             decision_scores = {
-                str(memory.get("id") or "")[:8]: round(
+                str(memory.get("id") or ""): round(
                     outcome.scores.get(field, 0.0), 4
                 )
                 for field, memory in gated
@@ -1274,7 +1277,10 @@ async def _run_message_memory_lookup_hook(
     full_ids: set[str] = set()
     for memory, _score in injected:
         tags = ", ".join((memory.get("tags") or [])[:5])
-        mid = str(memory.get("id", ""))[:8]
+        # Full 36-char UUID, never a prefix: the id in the injected text is
+        # the only memory handle a model can pass back to get_memory, and an
+        # 8-char prefix taught models to invent the missing suffix.
+        mid = str(memory.get("id", ""))
         prefix = f"- {mid}"
         if tags:
             prefix += f" [{tags}]"
@@ -1308,11 +1314,11 @@ async def _run_message_memory_lookup_hook(
         ),
         "full_content_count": len(full_ids),
         "full_content_bytes": used_bytes,
-        "memory_ids": [str(memory.get("id", ""))[:8] for memory, _ in injected],
+        "memory_ids": [str(memory.get("id", "")) for memory, _ in injected],
         "scores": [round(score, 3) for _, score in injected],
         "memories": [
             {
-                "id": str(memory.get("id", ""))[:8],
+                "id": str(memory.get("id", "")),
                 "tags": list((memory.get("tags") or [])[:5]),
                 "content": _single_line(str(memory.get("content") or ""))[:500],
                 "full": str(memory.get("id") or "") in full_ids,

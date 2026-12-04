@@ -118,7 +118,8 @@ async def test_gate_off_never_calls_decide_and_keeps_current_behaviour(monkeypat
     )
     # Flag off: no decide call, plain injection, no decision_* metadata.
     assert outcome.injectable_executions[0].text == (
-        "Relevant accessible memories for the user's message:\n\n- 11111111: hit memory"
+        "Relevant accessible memories for the user's message:\n\n"
+        "- 11111111-1111-1111-1111-111111111111: hit memory"
     )
     assert poisoned.requests == []
     metadata = outcome.injectable_executions[0].metadata
@@ -166,8 +167,12 @@ async def test_gate_drops_low_relevance_memory(monkeypatch):
     assert execution.metadata["decision_gate"] is True
     assert execution.metadata["decision_model"] == "nimble"
     assert execution.metadata["decision_gated"] == 1
-    assert execution.metadata["decision_scores"]["11111111"] == 0.9
-    assert execution.metadata["decision_scores"]["22222222"] == 0.1
+    assert execution.metadata["decision_scores"][
+        "11111111-1111-1111-1111-111111111111"
+    ] == 0.9
+    assert execution.metadata["decision_scores"][
+        "22222222-2222-2222-2222-222222222222"
+    ] == 0.1
     # Gated-rejected memory joins neither the dedup set nor the model prompt.
     assert state["injected_memory_ids"] == {"11111111-1111-1111-1111-111111111111"}
     # One decide call; the question names are generated, not memory ids.

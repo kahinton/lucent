@@ -21,7 +21,7 @@ router = APIRouter()
 ALLOWED_PER_PAGE = {10, 25, 50, 100}
 
 
-def _include_daemon_workflows(user) -> bool:
+def _is_management_role(user) -> bool:
     role = user.role if isinstance(user.role, Role) else Role(str(user.role))
     return role >= Role.ADMIN
 
@@ -32,11 +32,14 @@ def _role_value(user) -> str:
 
 
 async def _get_schedule_for_web(pool, user, schedule_id: str, *, write: bool = False):
-    """Fetch a schedule per the caller's role (usage vs management).
+    """Fetch a schedule for the caller, owner-scoped by construction.
 
-    Members probe their clearances (default-deny); admins/owners keep the
-    legacy management read. ``write=True`` demands a write-level clearance for
-    mutating routes (read-only grantees can view, not act).
+    Every human principal — admin/owner included — is limited to rows owned by
+    the caller in the caller's organization; a foreign id returns ``None`` and
+    the route answers 404 exactly as for a nonexistent id. Members probe their
+    clearances (default-deny) through the authorized pool. ``write=True``
+    demands a write-level clearance for mutating routes (read-only grantees can
+    view, not act).
     """
     from lucent.db.schedules import (
         ScheduleRepository,
@@ -45,17 +48,21 @@ async def _get_schedule_for_web(pool, user, schedule_id: str, *, write: bool = F
 
     repo = ScheduleRepository(pool)
     org_id = str(user.organization_id)
-    if _include_daemon_workflows(user):
+    if _is_management_role(user):
+        # Owner-scoped by construction: an admin/owner opening another user's
+        # workflow id gets None — the same 404 as a nonexistent id. There is no
+        # implicit org-wide management read on this path.
         return await repo.get_schedule(
-            schedule_id, org_id, created_by=str(user.id),
-            include_daemon_created=True,
+            schedule_id, org_id, user_id=str(user.id)
         )
     authorized = await get_authorized_schedules_pool(
         pool,
         {"id": str(user.id), "organization_id": org_id},
         required_clearance="write" if write else "read",
     )
-    return await ScheduleRepository(authorized).get_usable_schedule(schedule_id)
+    return await ScheduleRepository(authorized).get_usable_schedule(
+        schedule_id, org_id
+    )
 
 
 def _annotate_workflow_execution(sched: dict[str, Any]) -> None:
@@ -148,13 +155,12 @@ async def schedules_list(
     if status_filter == "paused":
         status_filter = None
         enabled_filter = False
-    if _include_daemon_workflows(user):
+    if _is_management_role(user):
         result = await repo.list_schedules(
             org_id,
             status=status_filter,
             enabled=enabled_filter,
-            created_by=str(user.id),
-            include_daemon_created=True,
+            user_id=str(user.id),
             limit=per_page,
             offset=offset,
             search=search_query,
@@ -187,10 +193,8 @@ async def schedules_list(
     total_count = result["total_count"]
     total_pages = ceil(total_count / per_page) if total_count > 0 else 1
     page = min(page, total_pages)
-    if _include_daemon_workflows(user):
-        summary = await repo.get_summary(
-            org_id, created_by=str(user.id), include_daemon_created=True
-        )
+    if _is_management_role(user):
+        summary = await repo.get_summary(org_id, user_id=str(user.id))
     else:
         authorized = await get_authorized_schedules_pool(
             pool, {"id": str(user.id), "organization_id": org_id}
@@ -834,6 +838,7 @@ async def workflow_create_from_wizard(request: Request):
         interval_seconds=interval_seconds,
         timezone_str=str(form.get("timezone", "UTC")).strip() or "UTC",
         created_by=str(user.id),
+        user_id=str(user.id),
         trigger_type=trigger_type,
         trigger_config=trigger_config,
         request_template=request_template,
@@ -892,7 +897,11 @@ async def schedule_detail(
     per_page = 10
     run_offset = (page - 1) * per_page
     runs_result = await repo.list_runs(
-        schedule_id, limit=per_page, offset=run_offset, org_id=org_id
+        schedule_id,
+        limit=per_page,
+        offset=run_offset,
+        org_id=org_id,
+        user_id=str(user.id),
     )
     sched["runs"] = runs_result["items"]
     run_total_count = runs_result["total_count"]
@@ -1056,7 +1065,8 @@ async def schedule_toggle(request: Request, schedule_id: str):
 
     new_enabled = not sched["enabled"]
     await repo.toggle_schedule(
-        schedule_id, org_id, new_enabled, requester_role=_role_value(user)
+        schedule_id, org_id, new_enabled,
+        requester_role=_role_value(user), user_id=str(user.id),
     )
 
     # Redirect back to referrer or detail page
@@ -1083,7 +1093,9 @@ async def schedule_delete(request: Request, schedule_id: str):
         raise HTTPException(404, "Workflow not found")
 
     try:
-        deleted = await repo.delete_schedule(schedule_id, org_id)
+        deleted = await repo.delete_schedule(
+            schedule_id, org_id, user_id=str(user.id)
+        )
     except ValueError:
         raise HTTPException(409, "System schedules cannot be deleted. Disable it instead.")
     if not deleted:
@@ -1464,7 +1476,7 @@ async def schedule_edit(request: Request, schedule_id: str):
     if updates:
         await repo.update_schedule(
             schedule_id, org_id,
-            requester_role=_role_value(user), **updates,
+            requester_role=_role_value(user), user_id=str(user.id), **updates,
         )
 
     base_path = "/workflows" if request.url.path.startswith("/workflows") else "/schedules"
@@ -1482,9 +1494,9 @@ async def schedule_grant_access(
 ):
     """Grant organization/user/group access from the workflow detail page.
 
-    Members may grant on their own workflows; admins/owners on any — the
-    repository re-checks the row's owner before writing. System (server-side
-    built-in) schedules are daemon-owned and managed by admins only.
+    Only the workflow's owner may manage access. ``_get_schedule_for_web`` is
+    owner-scoped, so an admin/owner passing another user's workflow id gets the
+    same 404 as a nonexistent id rather than an elevated management view.
     """
     await _check_csrf(request)
     user = await get_user_context(request)

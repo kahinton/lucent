@@ -99,16 +99,6 @@ EXPERIENCE_COMPRESSION_PROMPT = (
     "- NEVER touch memories tagged 'pinned' or 'do_not_consolidate'."
 )
 
-MEMORY_VITALITY_SCORING_PROMPT = (
-    "Run memory lifecycle vitality scoring in SHADOW MODE.\n\n"
-    "Required actions:\n"
-    "1. Compute vitality scores for all non-deleted memories not in forgotten stage.\n"
-    "2. Persist vitality_score and vitality_computed_at.\n"
-    "3. Apply lifecycle_stage transitions using configured thresholds.\n"
-    "4. Do NOT change search ranking or retrieval behavior.\n"
-    "5. Report processed, updated, and stage transition counts."
-)
-
 SHADOW_FORGET_SCORING_PROMPT = (
     "Run Candidate-A Graph-Centrality Pruning in SHADOW MODE.\n\n"
     "Required actions:\n"

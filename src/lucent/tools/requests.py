@@ -3,6 +3,7 @@
 import json
 import logging
 import os
+import re
 from typing import Any
 from uuid import UUID
 
@@ -10,6 +11,7 @@ import httpx
 from mcp.server import MCPServer as FastMCP
 from mcp.server.mcpserver.exceptions import ToolError
 
+from lucent.auth import get_current_api_key_info
 from lucent.constants import (
     DECOMPOSITION_MODE_AUTHOR,
     DECOMPOSITION_MODE_PLANNER,
@@ -212,6 +214,80 @@ def _require_uuid_argument(name: str, value: str | UUID | None) -> str:
         ) from None
 
 
+# Keys the daemon mints to run one task. Their names are written by the
+# controller and verified server-side, so the task id in the name is trusted
+# even though the MCP caller is remote.
+_REMOTE_SESSION_KEY_RE = re.compile(
+    r"^remote-engine-([0-9a-fA-F-]{36})-[0-9a-fA-F]+$"
+)
+_SCRIPT_TOOL_KEY_RE = re.compile(
+    r"^script-tool-([0-9a-fA-F-]{36})-[0-9a-fA-F]+$"
+)
+# Locally dispatched task sessions instead carry the task id in the
+# ``X-Lucent-Task-Id`` lineage header. Only this key shape may rely on it —
+# a plain user key or a remote-agent key must not be able to name someone
+# else's task through a header it controls.
+_DAEMON_DISPATCH_KEY_RE = re.compile(
+    r"^scoped-(?:user|org_shared_only)-[0-9A-Za-z]+-[0-9a-fA-F]+$"
+)
+
+
+def _session_bound_task_id(user_role: str | None) -> str | None:
+    """The one task this MCP session is executing, if it is bound to one.
+
+    Only daemon-owned keys establish a binding, and only in two shapes:
+
+    * a task-bound key (``remote-engine-{task_id}-...`` or
+      ``script-tool-{task_id}-...``), whose id was written by the controller
+      and is verified server-side;
+    * a locally dispatched ``scoped-...`` key, where the daemon stamps
+      ``X-Lucent-Task-Id`` into the task's own MCP config.
+
+    Returns None for callers with no trusted task binding (chat, plain user
+    keys, other daemon keys such as remote-agent).
+    """
+    if user_role != "daemon":
+        return None
+    key_info = get_current_api_key_info() or {}
+    name = key_info.get("name")
+    if not isinstance(name, str):
+        return None
+    for pattern in (_REMOTE_SESSION_KEY_RE, _SCRIPT_TOOL_KEY_RE):
+        match = pattern.match(name)
+        if match:
+            return str(UUID(match.group(1)))
+    if not _DAEMON_DISPATCH_KEY_RE.match(name):
+        return None
+    raw_task_id = get_llm_context().get("task_id")
+    try:
+        return str(UUID(str(raw_task_id))) if raw_task_id else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _task_id_rejection_message(received: str, kind: str | None) -> str:
+    """Explain a rejected caller-supplied task id without widening access.
+
+    ``kind`` is what the id actually names in the caller's organization
+    (from ``RequestRepository.classify_identifier``), so a wrong identifier
+    type and an id that names nothing get different, actionable messages.
+    """
+    if kind == "request":
+        described = "a request id, not a task id"
+    elif kind == "memory":
+        described = "a memory id, not a task id"
+    elif kind == "event":
+        described = "a task event id, not a task id"
+    elif kind == "task":
+        described = "a different task's id, which this session cannot log events on"
+    else:
+        described = "not any task, request, memory, or event id in this organization"
+    return (
+        f"task_id {received} is {described}. Pass the id of the task this "
+        "session is executing — the id shown in your dispatch context."
+    )
+
+
 def _reference_key(ref: dict[str, Any]) -> str:
     ref_type = str(ref.get("reference_type") or ref.get("type") or "other")
     ref_id = ref.get("reference_id") or ref.get("id")
@@ -240,6 +316,7 @@ async def _handoff_lineage_references(
     pool,
     *,
     org_id: str,
+    user_id: str,
 ) -> list[dict[str, Any]]:
     """Build request/task/workflow references from trusted MCP request context."""
     try:
@@ -273,11 +350,13 @@ async def _handoff_lineage_references(
         workflow = await schedule_repo.get_latest_run(
             org_id=org_id,
             schedule_run_id=schedule_run_id,
+            user_id=user_id,
         )
     elif request_id:
         workflow = await schedule_repo.get_latest_run(
             org_id=org_id,
             request_id=request_id,
+            user_id=user_id,
         )
 
     refs: list[dict[str, Any]] = []
@@ -350,10 +429,13 @@ async def _enriched_handoff_references(
     *,
     org_id: str,
     references: list[dict] | None,
+    user_id: str,
 ) -> list[dict[str, Any]]:
     enriched: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for ref in await _handoff_lineage_references(pool, org_id=org_id):
+    for ref in await _handoff_lineage_references(
+        pool, org_id=org_id, user_id=user_id
+    ):
         if ref.get("reference_type") == "schedule_run" and not ref.get("reference_id"):
             continue
         _append_unique_reference(enriched, ref, seen)
@@ -476,6 +558,7 @@ async def _create_handoff_interaction_response(
         pool,
         org_id=str(org_id),
         references=references,
+        user_id=str(target_user_id),
     )
     try:
         interaction = await repo.create_interaction(
@@ -2677,6 +2760,7 @@ Returns: JSON confirmation."""
             return json.dumps({"error": "No organization context"})
 
         # Validate before the repository turns it into a bare ValueError.
+        received_task_id = str(task_id)
         task_id = _require_uuid_argument("task_id", task_id)
 
         repo = await _get_request_repository()
@@ -2688,7 +2772,18 @@ Returns: JSON confirmation."""
             **_request_visibility_args(user_id, user_role, memory_scope),
         )
         if not task:
-            return json.dumps({"error": "Task not found"})
+            # A dispatched task session is bound to exactly one task. That
+            # task's request can be daemon-owned (a scheduled pass scoped to
+            # this user), which the user-scoped request-visibility rule hides,
+            # so accept the session's own task — confirmed inside this org,
+            # and only when the supplied id is that exact task.
+            if _session_bound_task_id(user_role) == task_id:
+                task = await repo.get_task(task_id, org_id=str(org_id))
+        if not task:
+            kind = await repo.classify_identifier(task_id, str(org_id))
+            return json.dumps(
+                {"error": _task_id_rejection_message(received_task_id, kind)}
+            )
         try:
             event = await repo.add_task_event(task_id, event_type, detail, org_id=str(org_id))
         except ValueError as exc:

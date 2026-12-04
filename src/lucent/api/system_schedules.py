@@ -35,7 +35,6 @@ def _system_guc_scrub() -> str:
 logger = get_logger("api.system_schedules")
 
 STALE_TASK_REAPER_TITLE = "Stale Task Reaper"
-VITALITY_SCORING_TITLE = "Memory Vitality Scoring"
 STALE_TASK_REAPER_INTERVAL_SECONDS = int(
     os.environ.get("LUCENT_STALE_REAPER_INTERVAL_SECONDS", "120")
 )
@@ -85,26 +84,6 @@ _last_vitality_scoring_at_by_org: dict[str, datetime] = {}
 _last_api_key_purge_at: datetime | None = None
 
 
-async def retire_vitality_scoring_workflow_schedules() -> int:
-    """Remove retired built-in vitality workflows from the visible workflow table.
-
-    System-infra path: runs under the ``app.role='system'`` session branch,
-    so it reaches every org's system schedules without per-org context.
-    The scope is deliberately session-local with an explicit scrub on release.
-    """
-    pool = await get_pool()
-    if pool is None:
-        return 0
-
-    count = await ScheduleRepository(pool).retire_vitality_scoring_workflow_schedules(
-        VITALITY_SCORING_TITLE
-    )
-
-    if count:
-        logger.info("Retired %d Memory Vitality Scoring workflow schedule(s)", count)
-    return count
-
-
 async def ensure_server_system_schedules() -> int:
     """Ensure built-in server-side schedules exist for each organization.
 
@@ -115,8 +94,6 @@ async def ensure_server_system_schedules() -> int:
     pool = await get_pool()
     if pool is None:
         return 0
-
-    await retire_vitality_scoring_workflow_schedules()
 
     repo = ScheduleRepository(pool)
     created = 0
@@ -142,6 +119,12 @@ async def ensure_server_system_schedules() -> int:
     ]
 
     for row in rows:
+        # A system row without an owner cannot be triggered under the per-user
+        # framework, so an org that has no active daemon-service identity is
+        # skipped rather than given a permanently dormant reaper row.
+        owner_id = row.get("daemon_user_id")
+        if not owner_id:
+            continue
         for spec in schedule_specs:
             try:
                 existing = await repo.get_system_schedule_id(
@@ -173,7 +156,8 @@ async def ensure_server_system_schedules() -> int:
                     },
                     actions=spec["actions"],
                     review_instructions=spec["review_instructions"],
-                    created_by=row["daemon_user_id"],
+                    created_by=owner_id,
+                    user_id=owner_id,
                 )
             except asyncpg.ForeignKeyViolationError:
                 # The organization was deleted between the org listing above and
@@ -215,12 +199,24 @@ async def execute_stale_task_reaper_schedule(
     req_repo = RequestRepository(pool)
     schedule_id = str(sched["id"])
     org_id = str(sched["organization_id"])
+    # Owner-scoped trigger (migration 177). A built-in workflow belongs to one
+    # user; a legacy org-global row has no owner until the backfill runs, and
+    # must not be fired org-wide. Skip it rather than widening the trigger.
+    owner = str(sched["user_id"]) if sched.get("user_id") else None
+    if owner is None:
+        logger.warning(
+            "Skipping legacy org-global system workflow %s (no user_id); "
+            "the per-user backfill has not assigned an owner yet.",
+            schedule_id,
+        )
+        return {"schedule": sched, "skipped": True, "reason": "no_owner"}
 
     run = await sched_repo.mark_schedule_run(
         schedule_id,
         force=force,
         advance_schedule=advance_schedule,
         org_id=org_id,
+        user_id=owner,
     )
     if not run:
         return {"schedule": sched, "already_fired": True}
@@ -249,6 +245,7 @@ async def execute_stale_task_reaper_schedule(
                 str(run["id"]),
                 result=json.dumps(skip_event),
                 org_id=org_id,
+                user_id=owner,
             )
             logger.info(json.dumps(skip_event, sort_keys=True))
             return {"schedule": sched, "run": run, "skipped": True, "event": skip_event}
@@ -262,6 +259,7 @@ async def execute_stale_task_reaper_schedule(
             str(run["id"]),
             result=f"released={released} cancelled={cancelled} reconciled={reconciled}",
             org_id=org_id,
+            user_id=owner,
         )
         if released:
             logger.info(
@@ -289,7 +287,9 @@ async def execute_stale_task_reaper_schedule(
             "reconciled": reconciled,
         }
     except Exception as exc:
-        await sched_repo.fail_run(str(run["id"]), error=str(exc)[:1000], org_id=org_id)
+        await sched_repo.fail_run(
+            str(run["id"]), error=str(exc)[:1000], org_id=org_id, user_id=owner
+        )
         logger.exception("Server stale-task reaper failed for schedule %s", schedule_id)
         raise
 

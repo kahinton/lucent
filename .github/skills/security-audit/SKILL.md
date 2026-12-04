@@ -54,7 +54,7 @@ For every endpoint that handles data:
 
 Lucent uses scoped API keys for multi-user memory isolation. Verify:
 
-1. **Consolidation tasks use scoped keys**: Check that `_get_required_memory_scope()` in `daemon/daemon.py` classifies all memory-touching tasks.
+1. **Every dispatched task is user-scoped**: Check that `daemon/daemon.py` mints a `memory_scope='user'` key pinned to the request owner (`requester_user_id`) for all dispatched work. There is no org-wide or title-based scope override — per-user built-in workflows dispatch as ordinary user-scoped tasks.
 2. **Repository enforces scope**: Check that `MemoryRepository.search()`, `get_accessible()`, and `search_full()` respect the `memory_scope` parameter.
 3. **No scope bypass**: Verify that the daemon role does NOT have `MEMORY_READ_ALL` or `MEMORY_DELETE_ANY` permissions.
 4. **Scoped key creation**: Check that `_mint_scoped_api_key()` correctly sets `memory_scope_user_id` and `memory_scope` on temporary keys.

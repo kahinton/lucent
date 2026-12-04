@@ -1441,8 +1441,10 @@ async def _render_page_context_sections(
 
                 repo = ScheduleRepository(pool)
                 if is_admin_role(user.get("role")):
+                    # Owner-scoped even for admins: grounding can only surface
+                    # the caller's own workflow, never another user's.
                     sched = await repo.get_schedule_with_runs(
-                        page_data["schedule_id"], org_id
+                        page_data["schedule_id"], org_id, user_id=str(user["id"])
                     )
                 else:
                     # Members: clearance-driven probe (default-deny) since
@@ -1452,11 +1454,13 @@ async def _render_page_context_sections(
                         {"id": str(user["id"]), "organization_id": org_id},
                     )
                     cleared = await ScheduleRepository(authorized).get_usable_schedule(
-                        page_data["schedule_id"]
+                        page_data["schedule_id"], org_id
                     )
                     if cleared:
                         sched = {**cleared, "runs": await repo.list_runs(
-                            page_data["schedule_id"], org_id=org_id
+                            page_data["schedule_id"],
+                            org_id=org_id,
+                            user_id=str(user["id"]),
                         )}
                     else:
                         sched = None

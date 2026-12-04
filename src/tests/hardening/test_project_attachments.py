@@ -540,7 +540,7 @@ async def test_boost_never_injects_non_candidate_ids():
     )
     execution = outcome.injectable_executions[0]
     assert execution.metadata["memory_count"] == 1
-    assert execution.metadata["memory_ids"] == ["66666666"]
+    assert execution.metadata["memory_ids"] == ["66666666-6666-6666-6666-666666666666"]
     assert "99999999" not in execution.text
 
 
@@ -614,7 +614,11 @@ async def test_boost_displaces_lowest_when_cap_binding():
     )
     plain_meta = plain.injectable_executions[0].metadata
     assert plain_meta["memory_count"] == 3
-    assert plain_meta["memory_ids"] == ["44444444", "55555555", "66666666"]
+    assert plain_meta["memory_ids"] == [
+        "44444444-4444-4444-4444-444444444444",
+        "55555555-5555-5555-5555-555555555555",
+        "66666666-6666-6666-6666-666666666666",
+    ]
     assert plain_meta["below_threshold"] == 0 and plain_meta["deduped"] == 0
 
     # With the boost the project memory takes a slot and the third-ranked
@@ -626,8 +630,12 @@ async def test_boost_displaces_lowest_when_cap_binding():
     )
     boosted_meta = boosted.injectable_executions[0].metadata
     assert boosted_meta["memory_count"] == 3
-    assert boosted_meta["memory_ids"] == ["33333333", "44444444", "55555555"]
-    assert "66666666" not in boosted_meta["memory_ids"]
+    assert boosted_meta["memory_ids"] == [
+        "33333333-3333-3333-3333-333333333333",
+        "44444444-4444-4444-4444-444444444444",
+        "55555555-5555-5555-5555-555555555555",
+    ]
+    assert "66666666-6666-6666-6666-666666666666" not in boosted_meta["memory_ids"]
     assert "strong c" not in boosted.injectable_executions[0].text
     # The boost never changed the search itself: same query, same limit.
     plain_search = [p for name, p in plain_bridge.calls if name == "search_memories_full"][0]
@@ -658,7 +666,9 @@ async def test_boost_fills_byte_budget_in_boosted_order():
     plain_meta = plain.injectable_executions[0].metadata
     assert plain_meta["memory_count"] == 2
     assert plain_meta["full_content_count"] == 1
-    assert [m["id"] for m in plain_meta["memories"] if m["full"]] == ["44444444"]
+    assert [m["id"] for m in plain_meta["memories"] if m["full"]] == [
+        "44444444-4444-4444-4444-444444444444"
+    ]
 
     boosted_state: dict[str, Any] = {
         "_project_context": {
@@ -674,9 +684,14 @@ async def test_boost_fills_byte_budget_in_boosted_order():
     boosted_meta = boosted.injectable_executions[0].metadata
     assert boosted_meta["memory_count"] == 2
     assert boosted_meta["full_content_count"] == 1
-    assert [m["id"] for m in boosted_meta["memories"] if m["full"]] == ["33333333"]
+    assert [m["id"] for m in boosted_meta["memories"] if m["full"]] == [
+        "33333333-3333-3333-3333-333333333333"
+    ]
     # Injected order flipped too (project memory first).
-    assert boosted_meta["memory_ids"] == ["33333333", "44444444"]
+    assert boosted_meta["memory_ids"] == [
+        "33333333-3333-3333-3333-333333333333",
+        "44444444-4444-4444-4444-444444444444",
+    ]
 
 
 @pytest.mark.asyncio
@@ -716,7 +731,7 @@ async def test_boost_end_to_end_from_real_attachment_state(pool, env):
     )
     execution = outcome.injectable_executions[0]
     assert execution.metadata["memory_ids"] == [
-        str(attached_id)[:8], "77777777",
+        str(attached_id), "77777777-7777-7777-7777-777777777777",
     ]
     # Search untouched by the boost.
     search = [p for name, p in bridge.calls if name == "search_memories_full"][0]

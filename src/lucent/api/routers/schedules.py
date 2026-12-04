@@ -8,7 +8,6 @@ from uuid import UUID
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from lucent.db.pool import scoped_acquire_on
 from lucent.api.deps import AuthenticatedUser, get_pool
 from lucent.constants import REQUEST_SOURCE_SCHEDULE
 from lucent.rbac import Role
@@ -22,7 +21,7 @@ def _is_daemon_user(user: AuthenticatedUser) -> bool:
     return user.role == Role.DAEMON or user.is_daemon_service
 
 
-def _include_daemon_workflows(user: AuthenticatedUser) -> bool:
+def _is_management_role(user: AuthenticatedUser) -> bool:
     return user.role >= Role.ADMIN
 
 
@@ -33,13 +32,15 @@ async def _get_schedule_for_api(
     *,
     write: bool = False,
 ) -> dict | None:
-    """Fetch a schedule per the caller's role (usage vs management).
+    """Fetch a schedule for the caller, owner-scoped by construction.
 
-    Admins/owners and the daemon principal keep the legacy org-scoped fetch
-    (management view, incl. system + daemon-created rows). Other principals
-    get the clearance-driven usage probe — only schedules cleared for them
-    (their own creations, or explicit user/group grants) come back;
-    mutating callers request `write` so read-only grantees stay read-only.
+    Every human principal — admin/owner included — is limited to rows whose
+    ``user_id`` is the caller, within the caller's organization. A foreign id
+    (another user's, or another organization's) returns ``None`` and the route
+    answers 404, exactly as for a nonexistent id: no existence leak, no
+    distinguishable error. The daemon scheduler does not use this helper; it
+    uses the explicitly named system-plane ``get_schedule_system`` and acts as
+    the row's owner. Mutating callers request ``write`` clearance for members.
     """
     from lucent.db.schedules import (
         ScheduleRepository,
@@ -47,18 +48,24 @@ async def _get_schedule_for_api(
     )
 
     repo = ScheduleRepository(pool)
-    if _include_daemon_workflows(user) or _is_daemon_user(user):
+    if _is_management_role(user) or _is_daemon_user(user):
+        # Owner-scoped by construction: the caller's effective user is the only
+        # workflow owner this read can return, regardless of role. An admin or
+        # owner passing another user's id gets None — the same 404 as a
+        # nonexistent id. There is no implicit org-wide management view here.
         return await repo.get_schedule(
             schedule_id,
             str(user.organization_id),
-            include_daemon_created=_include_daemon_workflows(user),
+            user_id=str(user.id),
         )
     authorized = await get_authorized_schedules_pool(
         pool,
         {"id": str(user.id), "organization_id": str(user.organization_id)},
         required_clearance="write" if write else "read",
     )
-    return await ScheduleRepository(authorized).get_usable_schedule(schedule_id)
+    return await ScheduleRepository(authorized).get_usable_schedule(
+        schedule_id, str(user.organization_id)
+    )
 
 
 async def _require_model_access(pool, model_id: str, user: AuthenticatedUser) -> None:
@@ -75,21 +82,20 @@ async def _schedule_owner_context(
     sched: dict,
     fallback_user: AuthenticatedUser | None,
 ) -> tuple[str, str]:
-    """Return (owner_user_id, owner_role) for work created by a schedule."""
-    if sched.get("is_system"):
-        from lucent.daemon_identity import ensure_daemon_service_user
+    """Return (owner_user_id, owner_role) for work created by a schedule.
 
-        async with scoped_acquire_on(
-            pool,
-            organization_id=str(sched["organization_id"]),
-            role="daemon",
-        ) as conn:
-            daemon_user = await ensure_daemon_service_user(
-                conn, str(sched["organization_id"])
-            )
-        return str(daemon_user["id"]), "daemon"
-
-    owner_id = str(sched.get("created_by") or (fallback_user.id if fallback_user else ""))
+    Per-user model (migration 177): a workflow row's ``user_id`` **is** its
+    owner, so work the daemon triggers on a user's behalf is attributed to that
+    human rather than to the daemon-service identity. ``created_by`` is only a
+    fallback for legacy rows that predate the owner column, and a daemon creator
+    then falls back to the triggering human / the org's human owner — never to
+    the service account.
+    """
+    owner_id = str(
+        sched.get("user_id")
+        or sched.get("created_by")
+        or (fallback_user.id if fallback_user else "")
+    )
     if not owner_id:
         raise RuntimeError("Workflow has no owner user to create request work")
     try:
@@ -102,7 +108,7 @@ async def _schedule_owner_context(
                 owner.get("role") == "daemon"
                 or owner_ext.startswith("daemon-service:")
             )
-            if not sched.get("is_system") and owner_is_daemon:
+            if owner_is_daemon:
                 if fallback_user is not None and not _is_daemon_user(fallback_user):
                     return str(fallback_user.id), str(fallback_user.role)
                 from lucent.db.user import UserRepository
@@ -630,17 +636,22 @@ async def _trigger_schedule_execution(
 
     if user is not None:
         if _is_daemon_user(user):
-            # Daemon principals keep the org-wide read: the daemon is the
-            # org's actor and runs schedules on behalf of their owners.
-            sched = await sched_repo.get_schedule(
+            # Scheduler path: the daemon fires every owner's due workflows in
+            # its org. It may fetch any row in the org by id, but the owner is
+            # then taken from the row (below) so the run, request and tasks are
+            # attributed to and executed as that human — never as the service
+            # identity.
+            sched = await sched_repo.get_schedule_system(
                 schedule_id, str(user.organization_id)
             )
-        elif _include_daemon_workflows(user):
+        elif _is_management_role(user):
+            # Owner-scoped by construction: an admin/owner can only trigger
+            # their own workflows. A foreign id returns None → 404, identical
+            # to a nonexistent id.
             sched = await sched_repo.get_schedule(
                 schedule_id,
                 str(user.organization_id),
-                created_by=str(user.id),
-                include_daemon_created=True,
+                user_id=str(user.id),
             )
         else:
             # Human members: clearance-driven usage probe. Triggering
@@ -660,6 +671,11 @@ async def _trigger_schedule_execution(
 
     if sched.get("status") != "active":
         raise HTTPException(409, f"Workflow is {sched.get('status')}, cannot trigger")
+
+    # The workflow row's owner is the effective user for every downstream
+    # operation (run bookkeeping, request/task creation, model/agent access).
+    # Resolve it *before* the run is recorded so the run is owner-scoped too.
+    owner_user_id, owner_role = await _schedule_owner_context(pool, sched, user)
 
     trigger_type = sched.get("trigger_type") or "schedule"
     if advance_schedule is None:
@@ -689,11 +705,11 @@ async def _trigger_schedule_execution(
         force=force,
         advance_schedule=advance_schedule,
         org_id=org_id,
+        user_id=owner_user_id,
     )
     if run is None:
         return {"schedule": sched, "workflow": sched, "already_fired": True}
 
-    owner_user_id, owner_role = await _schedule_owner_context(pool, sched, user)
     request_title, request_description, dependency_policy = _build_request_fields(
         sched, trigger_context,
     )
@@ -703,6 +719,7 @@ async def _trigger_schedule_execution(
             active_request = await sched_repo.has_active_request_by_title(
                 request_title,
                 org_id,
+                user_id=owner_user_id,
             )
             if active_request:
                 logger.info(
@@ -713,6 +730,7 @@ async def _trigger_schedule_execution(
                     str(run["id"]),
                     result=f"Skipped: active request {str(active_request)} already exists",
                     org_id=org_id,
+                    user_id=owner_user_id,
                 )
                 return {
                     "schedule": sched,
@@ -725,6 +743,7 @@ async def _trigger_schedule_execution(
             has_work = await sched_repo.built_in_schedule_has_work(
                 str(sched["title"]),
                 org_id,
+                builtin_key=sched.get("builtin_key"),
                 schedule_id=schedule_id,
             )
             if has_work is False:
@@ -737,7 +756,10 @@ async def _trigger_schedule_execution(
                 }
                 logger.info(json.dumps(skip_event, sort_keys=True))
                 await sched_repo.complete_run(
-                    str(run["id"]), result=json.dumps(skip_event), org_id=org_id
+                    str(run["id"]),
+                    result=json.dumps(skip_event),
+                    org_id=org_id,
+                    user_id=owner_user_id,
                 )
                 return {
                     "schedule": sched,
@@ -1001,7 +1023,12 @@ async def _trigger_schedule_execution(
                 )
                 created_tasks.append(task)
 
-            await sched_repo.link_run_to_request(str(run["id"]), str(req["id"]), org_id=org_id)
+            await sched_repo.link_run_to_request(
+                str(run["id"]),
+                str(req["id"]),
+                org_id=org_id,
+                user_id=owner_user_id,
+            )
 
         created_interactions = []
         for action in interaction_actions:
@@ -1026,10 +1053,13 @@ async def _trigger_schedule_execution(
                 str(run["id"]),
                 result=f"Sent {len(created_interactions)} Handoff interaction(s)",
                 org_id=org_id,
+                user_id=owner_user_id,
             )
     except Exception as e:
         logger.error("Workflow %s triggered but task creation failed: %s", schedule_id, e)
-        await sched_repo.fail_run(str(run["id"]), str(e), org_id=org_id)
+        await sched_repo.fail_run(
+            str(run["id"]), str(e), org_id=org_id, user_id=owner_user_id
+        )
         raise HTTPException(500, f"Workflow advanced but task creation failed: {e}")
 
     return {
@@ -1263,6 +1293,7 @@ async def create_schedule(
         max_runs=body.max_runs,
         expires_at=body.expires_at,
         created_by=str(user.id),
+        user_id=str(user.id),
         trigger_type=body.trigger_type,
         trigger_config=body.trigger_config,
         request_template=body.request_template,
@@ -1279,20 +1310,23 @@ async def list_schedules(
     enabled: bool | None = None,
     pool=Depends(get_pool),
 ):
-    """List schedules: admins/owners manage all org schedules; others see
-    only the ones cleared for them (their own + explicit grants)."""
+    """List the caller's schedules (their own, plus explicit grants).
+
+    Every principal — admin/owner included — is scoped to their own effective
+    user by construction. There is no implicit org-wide management list.
+    """
     from lucent.db.schedules import (
         ScheduleRepository,
         get_authorized_schedules_pool,
     )
 
     repo = ScheduleRepository(pool)
-    if _include_daemon_workflows(user) or _is_daemon_user(user):
+    if _is_management_role(user) or _is_daemon_user(user):
         return await repo.list_schedules(
             str(user.organization_id),
             status=status,
             enabled=enabled,
-            include_daemon_created=_include_daemon_workflows(user),
+            user_id=str(user.id),
         )
     authorized = await get_authorized_schedules_pool(
         pool, {"id": str(user.id), "organization_id": str(user.organization_id)}
@@ -1307,14 +1341,14 @@ async def list_schedules(
 
 @router.get("/summary")
 async def schedule_summary(user: AuthenticatedUser, pool=Depends(get_pool)):
-    """Schedule counts: admins/owners manage all; others count their own."""
+    """Schedule counts for the caller's own schedules (plus explicit grants)."""
     from lucent.db.schedules import ScheduleRepository
 
     repo = ScheduleRepository(pool)
-    if _include_daemon_workflows(user) or _is_daemon_user(user):
+    if _is_management_role(user) or _is_daemon_user(user):
         return await repo.get_summary(
             str(user.organization_id),
-            include_daemon_created=_include_daemon_workflows(user),
+            user_id=str(user.id),
         )
     # Members: count exactly the schedules cleared for them (own + grants).
     from lucent.db.schedules import (
@@ -1332,10 +1366,22 @@ async def schedule_summary(user: AuthenticatedUser, pool=Depends(get_pool)):
 
 @router.get("/due")
 async def get_due_schedules(user: AuthenticatedUser, pool=Depends(get_pool)):
+    """Due time-based workflows for the caller.
+
+    For the daemon scheduler this is the per-org enumeration: every owner's due
+    workflows, each carrying its ``user_id`` so the trigger acts as that owner.
+    For a human principal it is strictly the caller's own due workflows.
+    """
     from lucent.db.schedules import ScheduleRepository
 
     repo = ScheduleRepository(pool)
-    return await repo.get_due_schedules(str(user.organization_id))
+    if _is_daemon_user(user):
+        return await repo.get_due_schedules_for_org_system(
+            str(user.organization_id)
+        )
+    return await repo.get_due_schedules(
+        str(user.organization_id), user_id=str(user.id)
+    )
 
 
 @router.get("/{schedule_id}")
@@ -1345,17 +1391,18 @@ async def get_schedule(schedule_id: str, user: AuthenticatedUser, pool=Depends(g
     sched = await _get_schedule_for_api(pool, schedule_id, user)
     if not sched:
         raise HTTPException(404, "Schedule not found")
-    if _include_daemon_workflows(user) or _is_daemon_user(user):
+    if _is_management_role(user) or _is_daemon_user(user):
         repo = ScheduleRepository(pool)
         return await repo.get_schedule_with_runs(
             schedule_id,
             str(user.organization_id),
-            created_by=str(user.id),
-            include_daemon_created=_include_daemon_workflows(user),
+            user_id=str(user.id),
         )
     # Members: runs are only read through the parent schedule they can use.
     repo = ScheduleRepository(pool)
-    runs = await repo.list_runs(schedule_id, org_id=str(user.organization_id))
+    runs = await repo.list_runs(
+        schedule_id, org_id=str(user.organization_id), user_id=str(user.id)
+    )
     return {**sched, "runs": runs}
 
 
@@ -1422,7 +1469,7 @@ async def update_schedule(
     try:
         result = await repo.update_schedule(
             schedule_id, str(user.organization_id),
-            requester_role=user.role.value, **fields,
+            requester_role=user.role.value, user_id=str(user.id), **fields,
         )
     except ValueError as e:
         raise HTTPException(403, str(e))
@@ -1447,7 +1494,7 @@ async def toggle_schedule(
     try:
         result = await repo.toggle_schedule(
             schedule_id, str(user.organization_id), body.enabled,
-            requester_role=user.role.value,
+            requester_role=user.role.value, user_id=str(user.id),
         )
     except ValueError as e:
         raise HTTPException(403, str(e))
@@ -1465,7 +1512,9 @@ async def delete_schedule(schedule_id: str, user: AuthenticatedUser, pool=Depend
     if not sched:
         raise HTTPException(404, "Schedule not found")
     try:
-        ok = await repo.delete_schedule(schedule_id, str(user.organization_id))
+        ok = await repo.delete_schedule(
+            schedule_id, str(user.organization_id), user_id=str(user.id)
+        )
     except ValueError as e:
         raise HTTPException(409, str(e))
     if not ok:
@@ -1482,7 +1531,9 @@ async def list_runs(schedule_id: str, user: AuthenticatedUser, pool=Depends(get_
     sched = await _get_schedule_for_api(pool, schedule_id, user)
     if not sched:
         raise HTTPException(404, "Schedule not found")
-    return await repo.list_runs(schedule_id, org_id=str(user.organization_id))
+    return await repo.list_runs(
+        schedule_id, org_id=str(user.organization_id), user_id=str(user.id)
+    )
 
 
 @router.post("/{schedule_id}/trigger")
@@ -1604,6 +1655,7 @@ async def create_workflow(
         max_runs=body.max_runs,
         expires_at=body.expires_at,
         created_by=str(user.id),
+        user_id=str(user.id),
         trigger_type=body.trigger_type,
         trigger_config=body.trigger_config,
         request_template=body.request_template,
@@ -1627,14 +1679,13 @@ async def list_workflows(
     )
 
     repo = ScheduleRepository(pool)
-    management = _include_daemon_workflows(user) or _is_daemon_user(user)
+    management = _is_management_role(user) or _is_daemon_user(user)
     if management:
         result = await repo.list_schedules(
             str(user.organization_id),
             status=status,
             enabled=enabled,
-            created_by=str(user.id),
-            include_daemon_created=_include_daemon_workflows(user),
+            user_id=str(user.id),
         )
     else:
         authorized = await get_authorized_schedules_pool(
@@ -1663,11 +1714,10 @@ async def workflow_summary(user: AuthenticatedUser, pool=Depends(get_pool)):
         get_authorized_schedules_pool,
     )
 
-    if _include_daemon_workflows(user) or _is_daemon_user(user):
+    if _is_management_role(user) or _is_daemon_user(user):
         return await ScheduleRepository(pool).get_summary(
             str(user.organization_id),
-            created_by=str(user.id),
-            include_daemon_created=_include_daemon_workflows(user),
+            user_id=str(user.id),
         )
     authorized = await get_authorized_schedules_pool(
         pool, {"id": str(user.id), "organization_id": str(user.organization_id)}
@@ -1684,16 +1734,17 @@ async def get_workflow(workflow_id: str, user: AuthenticatedUser, pool=Depends(g
     sched = await _get_schedule_for_api(pool, workflow_id, user)
     if not sched:
         raise HTTPException(404, "Workflow not found")
-    if _include_daemon_workflows(user) or _is_daemon_user(user):
+    if _is_management_role(user) or _is_daemon_user(user):
         repo = ScheduleRepository(pool)
         return await repo.get_schedule_with_runs(
             workflow_id,
             str(user.organization_id),
-            created_by=str(user.id),
-            include_daemon_created=_include_daemon_workflows(user),
+            user_id=str(user.id),
         )
     repo = ScheduleRepository(pool)
-    runs = await repo.list_runs(workflow_id, org_id=str(user.organization_id))
+    runs = await repo.list_runs(
+        workflow_id, org_id=str(user.organization_id), user_id=str(user.id)
+    )
     return {**sched, "runs": runs}
 
 

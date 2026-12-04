@@ -509,6 +509,18 @@ class TestCreateTask:
 
 
 class TestLogTaskEvent:
+    @pytest.fixture(autouse=True)
+    def clear_lineage_context(self):
+        """Start each case with no session-bound task or key, then clean up."""
+        from lucent.auth import set_current_api_key_info
+        from lucent.llm.context import clear_llm_context
+
+        clear_llm_context()
+        set_current_api_key_info(None)
+        yield
+        clear_llm_context()
+        set_current_api_key_info(None)
+
     @pytest_asyncio.fixture
     async def task_id(self, mcp, auth_user, repo, test_organization, db_pool):
         # created_by is required: a request with no owner is a system request,
@@ -560,7 +572,151 @@ class TestLogTaskEvent:
             "log_task_event",
             {"task_id": task_id, "event_type": "progress", "detail": "cross-org attempt"},
         )
-        assert result["error"] == "Task not found"
+        # Still refused: the id names nothing in the caller's organization, and
+        # the reason says so instead of the old bare "Task not found".
+        assert "id" not in result
+        assert task_id in result["error"]
+        assert "not any task, request, memory, or event" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_log_event_rejects_request_id_with_cause(
+        self, mcp, auth_user, repo, test_organization,
+    ):
+        req = await repo.create_request(
+            title="Identifier type request",
+            org_id=str(test_organization["id"]),
+            created_by=str(auth_user["id"]),
+        )
+        request_id = str(req["id"])
+        result = await _call(
+            mcp,
+            "log_task_event",
+            {"task_id": request_id, "event_type": "progress"},
+        )
+        assert "id" not in result
+        assert request_id in result["error"]
+        assert "is a request id, not a task id" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_log_event_rejects_memory_id_with_cause(
+        self, mcp, auth_user, test_memory,
+    ):
+        memory_id = str(test_memory["id"])
+        result = await _call(
+            mcp,
+            "log_task_event",
+            {"task_id": memory_id, "event_type": "progress"},
+        )
+        assert "id" not in result
+        assert memory_id in result["error"]
+        assert "is a memory id, not a task id" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_log_event_rejects_unknown_id_with_cause(self, mcp, auth_user):
+        unknown_id = str(uuid4())
+        result = await _call(
+            mcp,
+            "log_task_event",
+            {"task_id": unknown_id, "event_type": "progress"},
+        )
+        assert "id" not in result
+        assert unknown_id in result["error"]
+        assert "not any task, request, memory, or event" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_log_event_accepts_session_bound_dispatch_task(
+        self, mcp, auth_user, repo, test_organization,
+    ):
+        """A dispatched session may log events on the exact task it runs.
+
+        Its request can be daemon-owned (a scheduled pass scoped to this
+        user), which user-scoped request visibility hides — the defect that
+        rejected three correctly-identified dispatch rows in Oct–Nov 2026.
+        """
+        from lucent.auth import set_current_api_key_info
+        from lucent.llm.context import set_llm_context
+
+        req = await repo.create_request(
+            title="Daemon-owned dispatched request",
+            org_id=str(test_organization["id"]),
+        )
+        task = await repo.create_task(
+            request_id=str(req["id"]),
+            title="Dispatched task",
+            org_id=str(test_organization["id"]),
+        )
+        task_id = str(task["id"])
+
+        # The task is real but invisible under the user-scoped request rule.
+        from lucent.tools.requests import _request_visibility_args
+
+        assert (
+            await repo.get_task_for_requester(
+                task_id,
+                str(test_organization["id"]),
+                **_request_visibility_args(auth_user["id"], "daemon", "user"),
+            )
+            is None
+        )
+
+        # Simulate the daemon's dispatched session: a daemon-owned
+        # ``scoped-user-...`` key acting as the member, with the task stamped
+        # into the lineage header.
+        set_current_user(
+            {
+                "id": auth_user["id"],
+                "organization_id": auth_user["organization_id"],
+                "role": "daemon",
+                "display_name": auth_user["display_name"],
+                "email": auth_user["email"],
+                "memory_scope": "user",
+                "memory_scope_user_id": str(auth_user["id"]),
+            }
+        )
+        set_current_api_key_info(
+            {"name": f"scoped-user-{str(auth_user['id'])[:8]}-deadbeef"}
+        )
+        set_llm_context(task_id=task_id)
+        result = await _call(
+            mcp,
+            "log_task_event",
+            {"task_id": task_id, "event_type": "progress", "detail": "bound"},
+        )
+        assert "id" in result
+        assert result["event_type"] == "progress"
+
+    @pytest.mark.asyncio
+    async def test_log_event_header_alone_does_not_grant_access(
+        self, mcp, auth_user, repo, test_organization,
+    ):
+        """A non-daemon caller cannot claim a task via the lineage header.
+
+        Accepting the session-bound task must not widen writes: only a
+        daemon-owned dispatch key establishes the binding, so a plain user
+        key that sets ``X-Lucent-Task-Id`` still cannot log events on a task
+        it cannot see.
+        """
+        from lucent.llm.context import set_llm_context
+
+        req = await repo.create_request(
+            title="Not this caller's request",
+            org_id=str(test_organization["id"]),
+        )
+        task = await repo.create_task(
+            request_id=str(req["id"]),
+            title="Not this caller's task",
+            org_id=str(test_organization["id"]),
+        )
+        task_id = str(task["id"])
+        set_llm_context(task_id=task_id)
+        result = await _call(
+            mcp,
+            "log_task_event",
+            {"task_id": task_id, "event_type": "progress"},
+        )
+        assert "id" not in result
+        assert task_id in result["error"]
+        assert "a different task's id" in result["error"]
 
     @pytest.mark.asyncio
     async def test_log_event_rejects_non_uuid_task_id_with_cause(self, mcp, auth_user):

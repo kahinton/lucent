@@ -84,11 +84,25 @@ class UserRepository:
         ]
 
         async with scoped_acquire(organization_id=organization_id) as conn:
-            row = await conn.fetchrow(query, *params)
+            async with conn.transaction():
+                row = await conn.fetchrow(query, *params)
+                user = self._row_to_dict(row)
 
-        user = self._row_to_dict(row)
+                # Seed this user's own copy of the built-in workflow set in the
+                # same transaction as the user row. If seeding fails the insert
+                # rolls back too, so a user is never left created but silently
+                # unseeded. The daemon-service identity is infrastructure, not a
+                # person: it must not collect a human's per-user copies.
+                if not str(external_id).startswith("daemon-service:"):
+                    from lucent.builtin_workflows import ensure_builtin_workflows
 
-        # Auto-create an individual memory for this user
+                    await ensure_builtin_workflows(
+                        organization_id,
+                        user["id"],
+                        conn=conn,
+                    )
+
+        # Auto-create an individual memory for this user (after the commit).
         await self._create_individual_memory_for_user(user)
 
         return user

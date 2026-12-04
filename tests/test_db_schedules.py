@@ -13,6 +13,36 @@ import pytest_asyncio
 from lucent.db.schedules import ScheduleRepository, _next_cron_utc, _parse_cron
 
 
+@pytest_asyncio.fixture(autouse=True)
+async def _workflow_owner_scope(test_user):
+    """Run this pre-per-user suite under the owner-scoped API contract.
+
+    The repository now refuses a workflow query with no effective user, so the
+    suite supplies one through the request-scoped principal — exactly how the
+    API/MCP entry points do. It uses the standard ``test_user`` so tests that
+    combine ``repo`` calls with ``test_user`` operate on one identity.
+
+    The per-user built-in seeding is covered by
+    ``src/tests/hardening/test_builtin_workflows_per_user_schema.py`` and the
+    workflow isolation acceptance suite; ``tests/conftest.py`` disables it for
+    this legacy suite so its CRUD/count assertions stay about created rows.
+    """
+    from lucent.auth import set_current_user
+
+    set_current_user(
+        {
+            "id": str(test_user["id"]),
+            "organization_id": str(test_user["organization_id"]),
+            "role": "owner",
+        }
+    )
+    try:
+        yield test_user
+    finally:
+        set_current_user(None)
+
+
+
 async def _make_due(db_pool, schedule_id):
     """Backdate next_run_at so mark_schedule_run treats the schedule as due."""
     past = datetime.now(timezone.utc) - timedelta(minutes=1)
@@ -27,7 +57,6 @@ async def _make_due(db_pool, schedule_id):
 BUILT_IN_MODEL_BACKED_SCHEDULES = [
     ("Experience Compression", "memory"),
     ("Learning Extraction", "reflection"),
-    ("Procedural Consolidation", "memory"),
     ("Shadow Forget Scoring", "memory"),
     ("Cognitive Planning", "planning"),
 ]
@@ -106,37 +135,6 @@ async def _insert_positive_candidate(
                     (SELECT COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), id::text)
                      FROM users WHERE id = $2::uuid), 'experience', 'validated daemon result',
                     ARRAY['daemon-result', 'validated']::text[], $1::uuid, $2::uuid
-                )
-                """,
-                org_id,
-                user_id,
-            )
-        elif schedule_title == "Procedural Consolidation":
-            await conn.execute(
-                """
-                INSERT INTO memories (
-                    username, type, content, tags, organization_id, user_id
-                )
-                VALUES (
-                    (SELECT COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), id::text)
-                     FROM users WHERE id = $2::uuid), 'experience', 'procedure needs merge',
-                    ARRAY['needs-merge']::text[], $1::uuid, $2::uuid
-                )
-                """,
-                org_id,
-                user_id,
-            )
-        elif schedule_title == "Memory Vitality Scoring":
-            await conn.execute(
-                """
-                INSERT INTO memories (
-                    username, type, content, tags, organization_id, user_id,
-                    vitality_computed_at
-                )
-                VALUES (
-                    (SELECT COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), id::text)
-                     FROM users WHERE id = $2::uuid), 'experience', 'needs vitality score',
-                    ARRAY[]::text[], $1::uuid, $2::uuid, NULL
                 )
                 """,
                 org_id,
@@ -813,12 +811,12 @@ class TestGetDueSchedules:
         assert not any(d["id"] == s["id"] for d in due)
 
     @pytest.mark.asyncio
-    async def test_without_org_filter(
-        self, repo, test_organization, db_pool, daemon_tenant_scope,
+    async def test_system_plane_enumerates_due_rows_for_org(
+        self, repo, test_organization, db_pool,
     ):
-        # No-org get_due_schedules() is the daemon/system schedule loop's
-        # enumeration path; production binds an ambient scope (role daemon or
-        # system) before the call, so the test binds daemon_tenant_scope too.
+        # The org-wide due sweep is the explicitly named system-plane method.
+        # There is no unscoped user-plane ``get_due_schedules()`` any more: a
+        # user-plane read is always owner-scoped (migration 177).
         org = str(test_organization["id"])
         s = await repo.create_schedule(
             title="Global Due",
@@ -830,7 +828,7 @@ class TestGetDueSchedules:
                 "UPDATE schedules SET next_run_at = NOW() - interval '1 minute' WHERE id = $1",
                 s["id"],
             )
-        due = await repo.get_due_schedules()  # No org filter
+        due = await repo.get_due_schedules_for_org_system(org)
         assert any(d["id"] == s["id"] for d in due)
 
     @pytest.mark.asyncio
@@ -1527,16 +1525,23 @@ class TestCrossOrgScheduleIsolation:
 
 
 class TestBuiltInScheduleEligibility:
-    async def test_empty_built_in_checks_report_no_work(self, repo, test_organization):
+    async def test_empty_built_in_checks_report_no_work(self, repo, db_pool, test_organization):
         org_id = str(test_organization["id"])
+        # The autouse owner fixture creates a user (and their individual
+        # memory); this case is about an empty org, so clear memories first.
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM memories WHERE organization_id = $1::uuid", org_id
+            )
 
         assert await repo.experience_compression_has_work(org_id) is False
         assert await repo.learning_extraction_has_work(org_id) is False
-        assert await repo.procedural_consolidation_has_work(org_id) is False
         assert await repo.memory_vitality_scoring_has_work(org_id) is False
         assert await repo.shadow_forget_scoring_has_work(org_id) is False
         assert await repo.cognitive_planning_has_work(org_id) is False
-        assert await repo.built_in_schedule_has_work("Memory Consolidation", org_id) is False
+        # Unknown/removed built-ins have no work gate at all (None), so the
+        # generic trigger path — not a skip — applies.
+        assert await repo.built_in_schedule_has_work("Memory Consolidation", org_id) is None
 
     async def test_cognitive_planning_ignores_nonterminal_request_activity(
         self,
@@ -1945,37 +1950,18 @@ class TestBuiltInScheduleEligibility:
 
         assert await repo.learning_extraction_has_work(org_id) is True
 
-    async def test_memory_consolidation_schedule_is_retired(self, repo, db_pool, test_user):
-        from lucent.api.deps import CurrentUser
-        from lucent.api.routers.schedules import trigger_now
+    async def test_memory_consolidation_has_no_builtin_gate(self, repo, test_user):
+        """Memory Consolidation is retired and is not a special trigger case.
 
+        The org-global built-in with that title no longer exists; ``builtin_key``
+        is the durable identity, so an unknown title (and therefore this retired
+        one) has no work gate and goes through the generic trigger path.
+        """
         org_id = str(test_user["organization_id"])
-        user_id = str(test_user["id"])
-        sched = await repo.create_schedule(
-            title="Memory Consolidation",
-            org_id=org_id,
-            schedule_type="interval",
-            interval_seconds=3600,
-            description="retired technical memory consolidation",
-            agent_type="memory",
-            created_by=user_id,
+        assert (
+            await repo.built_in_schedule_has_work("Memory Consolidation", org_id)
+            is None
         )
-        user = CurrentUser(
-            id=test_user["id"],
-            organization_id=test_user["organization_id"],
-            role=test_user["role"],
-            email=test_user["email"],
-            display_name=test_user["display_name"],
-        )
-
-        assert await repo.built_in_schedule_has_work("Memory Consolidation", org_id) is False
-        before_requests, before_tasks = await _count_requests_and_tasks(db_pool, org_id)
-        result = await trigger_now(str(sched["id"]), user, force=True, pool=db_pool)
-
-        assert result["skipped"] is True
-        assert result["event"]["reason"] == "no_eligible_work"
-        after_requests, after_tasks = await _count_requests_and_tasks(db_pool, org_id)
-        assert (after_requests, after_tasks) == (before_requests, before_tasks)
 
     async def test_empty_trigger_skips_without_creating_request(
         self,

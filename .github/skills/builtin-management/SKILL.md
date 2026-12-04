@@ -1,6 +1,6 @@
 ---
 name: builtin-management
-description: 'Procedure for updating built-in agent definitions, skill definitions, and system schedules. Use when you need to modify a built-in object — the daemon is blocked from these changes, so conversation-mode Lucent (running as owner) must edit the on-disk source files directly.'
+description: 'Procedure for updating built-in agent definitions, skill definitions, and per-user built-in workflow schedules. Use when you need to modify a built-in object — the daemon is blocked from these changes, so conversation-mode Lucent (running as owner) must edit the on-disk source files directly.'
 ---
 
 # Built-in Management
@@ -9,12 +9,12 @@ How to update built-in objects correctly. Built-in definitions have their source
 
 ## What Are Built-in Objects?
 
-Built-in objects are agent definitions, skill definitions, and system schedules that are loaded into the database from on-disk files at server startup. They differ from user-created (instance-scoped) objects in two ways:
+Built-in objects are agent definitions, skill definitions, and per-user built-in workflow schedules that are loaded into the database from on-disk files at server startup. They differ from user-created (instance-scoped) objects in two ways:
 
 1. **Source of truth is on disk.** The database copy is a cache that gets overwritten every restart.
-2. **Daemon cannot modify them.** The repository layer rejects updates from `role=daemon` with:
+2. **Built-ins are protected.** Definition rows are rejected for `role=daemon` at the repository layer, and per-user workflow schedules are owner-scoped and cannot be deleted (only disabled):
    - Definitions: `"Built-in definitions cannot be modified by the daemon. Update the on-disk source file instead."`
-   - Schedules: `"Built-in system schedules cannot be modified by the daemon. Update the on-disk source file instead."`
+   - Workflow schedules: `"System schedules cannot be deleted. Disable it instead."`
 
 **How they're identified in the database:**
 
@@ -24,7 +24,7 @@ Built-in objects are agent definitions, skill definitions, and system schedules 
 | Skill definitions | `scope` | `'built-in'` |
 | Managed tool definitions | `scope` | `'built-in'` |
 | MCP server definitions | `scope` | `'built-in'` |
-| Schedules | `is_system` | `true` |
+| Built-in workflow schedules | `is_system` + `builtin_key` | `true` + stable key |
 
 Instance-scoped objects (created via API or MCP tools) are not affected by any of this — the daemon can modify those normally.
 
@@ -41,7 +41,7 @@ The upsert is update-then-insert scoped to `scope = 'built-in'` (not `ON CONFLIC
 
 A built-in managed tool whose name collides with an instance-scoped tool is skipped with a warning rather than overwriting it; the unique `(name, organization_id)` constraint makes coexistence impossible.
 
-System schedules are seeded via `ensure_system_schedule()` with similar overwrite behavior.
+Built-in workflow schedules are seeded **per user** via `ensure_builtin_workflows(organization_id, user_id)` in `src/lucent/builtin_workflows.py`. Each user owns exactly one copy of each built-in (identified by `builtin_key`), so there is no org-global or shared built-in workflow row. Re-seeding is idempotent: an existing user's copy is left byte-for-byte untouched.
 
 ## Where Built-in Definitions Live on Disk
 
@@ -67,9 +67,9 @@ Each skill directory contains a single `SKILL.md` with YAML frontmatter (`name`,
 
 Example path: `.github/skills/dev-workflow/SKILL.md`
 
-### System Schedules
+### Built-in Workflow Schedules (Per User)
 
-System schedules are **not** loaded from markdown files. They are seeded by explicit calls to `ScheduleRepository.ensure_system_schedule()` in the application startup code. To modify a system schedule, find the seeding call in the source code (search for `ensure_system_schedule` in `src/lucent/`).
+Built-in workflows are **not** loaded from markdown files directly. Their canonical definitions and prompt text live in `src/lucent/builtin_workflows.py` (definition metadata plus cadence from `lucent.settings`) and `daemon/prompts/` (the prompt bodies; `cognitive_planning` reads `daemon/prompts/cognitive.md`). They are seeded per user by `ensure_builtin_workflows(organization_id, user_id)` — called when a user is created and by the backfill — which writes one owned copy of each built-in. To change a built-in's title, cadence, agent, or prompt, edit the definition in `builtin_workflows.py` or the canonical prompt file; new users and the backfill then receive the change. There is no org-global schedule to edit, and editing one user's row in the database does not affect anyone else's copy.
 
 ## Procedure: Updating a Built-in Definition
 
@@ -84,8 +84,8 @@ cat .github/agents/definitions/<name>/AGENT.md
 # Skill definition
 cat .github/skills/<name>/SKILL.md
 
-# System schedule — find the seeding code
-grep -rn "ensure_system_schedule" src/lucent/
+# Built-in workflow — find the definition and seeder
+grep -rn "ensure_builtin_workflows\|builtin_workflow_definitions" src/lucent/builtin_workflows.py
 ```
 
 If you're unsure of the name, list what exists:
@@ -133,7 +133,7 @@ get_skill_definition(skill_id="<id>")
 # Or search by listing
 list_skill_definitions(status="active")
 
-# For a schedule
+# For a built-in workflow (scoped to the calling user)
 list_schedules(status="active")
 ```
 
@@ -166,6 +166,7 @@ New built-in definitions are automatically set to `active` status — they skip 
 | Updating via MCP tool or API as daemon | Blocked by the repository guard — returns 403 | Edit the on-disk source file and restart |
 | Updating via MCP tool or API as owner | Succeeds but gets overwritten on next restart | Edit the on-disk source file and restart |
 | Editing the file but not restarting | Sync only runs at startup — DB still has old content | Restart the server after every file edit |
+| Editing one user's built-in workflow row in the DB | Each user owns an independent copy; a DB edit changes only that user and is replaced on the next re-seed | Edit the definition in `src/lucent/builtin_workflows.py` or the canonical prompt, then let new users and the backfill pick it up |
 | Granting skills to a built-in agent via API | Junction table gets resynchronized on restart to match `skill_names` in frontmatter | Add the skill name to the `skill_names` list in the agent's YAML frontmatter |
 | Revoking a declared tool from a built-in agent via API | Declared tool grants are re-added by the next sync | Remove the name from the `tool_names` list in the agent's YAML frontmatter |
 | Invalid YAML frontmatter | File is silently skipped during sync | Validate frontmatter — ensure `---` delimiters, proper quoting, and correct list syntax |

@@ -8,24 +8,6 @@ import contextlib
 class CognitiveCycleMixin:
     """Runs executive planning cycles while leaving lifecycle concerns outside."""
 
-    def _build_cognitive_schedule_prompt(self) -> str:
-        from daemon.runtime.module_proxy import runtime
-
-        cognitive = (
-            runtime.COGNITIVE_PROMPT_PATH.read_text()
-            if runtime.COGNITIVE_PROMPT_PATH.exists()
-            else ""
-        )
-        return (
-            f"{cognitive}\n\n"
-            "Begin your cognitive cycle. Load state with list_active_work() and "
-            "list_pending_requests(). Search for active goal memories with "
-            "search_memories(type='goal', limit=20) and create requests for any "
-            "unaddressed active goals. Call list_available_models() before "
-            "assigning models to tasks. Perceive, reason, decide. Use request/task "
-            "tools to create work items. Output a brief summary of your decisions."
-        )
-
     async def run_cognitive_cycle(self):
         """Run one executive planning cycle without dispatching tasks."""
         from daemon.runtime.module_proxy import runtime

@@ -11,7 +11,7 @@ own ``_request_visibility_args`` convention: daemon-service callers with
 an unscoped key keep the org-wide view (the daemon's unscoped fallback
 path legitimately serves the whole org); every other caller — human API
 keys, members, admins, owners — sees only their own goals; user-scoped
-keys (per-user cognitive fan-out) are still forced to the scoped user.
+keys (user-scoped scheduled and agent work) are still forced to the scoped user.
 
 Leak reproduction: ``planning-targets-leak-repro.md`` (user file
 44e4255d-b28a-4641-a5f1-d2041f13a04c, request 47ce1a21).
@@ -253,8 +253,8 @@ class TestPlanningTargetsCallerScoping:
         assert returned == {env["goal_a_id"]}
 
     async def test_scoped_key_forced_to_scope_user(self, pool, record_org):
-        """Per-user fan-out: a user-scoped key sees only the scoped user's
-        goals — even when the caller passes a different ?user_id=."""
+        """A user-scoped key sees only the scoped user's goals — even when the
+        caller passes a different ?user_id=."""
         env = record_org
         result = await _call_handler(
             pool,

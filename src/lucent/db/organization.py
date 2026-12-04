@@ -58,8 +58,8 @@ class OrganizationRepository:
         Every real organization is provisioned with its own ``daemon-service``
         system user in the same transaction, so the org is self-sufficient from
         the moment it is created: a daemon bound to this org has an identity to
-        authenticate as, register instances under, and seed system schedules
-        with — all scoped to this org. The hidden system org
+        authenticate as, register instances under, and own the org's server-side
+        maintenance workflow with — all scoped to this org. The hidden system org
         (``__lucent_system__``, used only for secret storage) is excluded; it
         never gets a daemon-service user.
 

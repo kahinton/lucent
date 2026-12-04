@@ -102,11 +102,12 @@ class SchedulingMixin:
 
     async def _check_due_schedules_for_org(self, org_id: str):
         from daemon.runtime.module_proxy import runtime
-        from lucent.api.system_schedules import STALE_TASK_REAPER_TITLE
 
         try:
-            # The org's own credential: /schedules/due is scoped to the caller's
-            # organization, so this is what keeps orgs separate.
+            # The org's own credential. For the daemon principal, /schedules/due
+            # enumerates every owner's due workflows in that org (each row
+            # carries its user_id); the trigger below acts as that row's owner,
+            # so org separation and per-user attribution are both preserved.
             async with httpx.AsyncClient(timeout=15) as client:
                 response = await client.get(
                     f"{runtime.API_BASE}/schedules/due",
@@ -132,8 +133,6 @@ class SchedulingMixin:
                 for schedule in due:
                     schedule_id = str(schedule["id"])
                     title = schedule.get("title", "Scheduled task")
-                    if schedule.get("is_system") and title == STALE_TASK_REAPER_TITLE:
-                        continue
                     try:
                         async with httpx.AsyncClient(timeout=15) as client:
                             response = await client.post(

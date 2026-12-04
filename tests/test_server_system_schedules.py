@@ -17,13 +17,11 @@ import pytest_asyncio
 
 from lucent.api.system_schedules import (
     STALE_TASK_REAPER_TITLE,
-    VITALITY_SCORING_TITLE,
     ensure_server_system_schedules,
     run_vitality_scoring_background_once,
     run_server_system_schedules_once,
 )
 from lucent.db.requests import RequestRepository
-from lucent.db.schedules import ScheduleRepository
 
 # ── Fixtures ─────────────────────────────────────────────────────────────
 
@@ -172,24 +170,17 @@ class TestScheduleSeeding:
             trigger_config = json.loads(trigger_config)
         assert trigger_config["execution_mode"] == "server_side"
 
-    async def test_retired_vitality_scoring_workflow_is_removed(
+    async def test_vitality_scoring_is_not_a_seeded_workflow(
         self,
         db_pool,
         test_organization,
     ):
-        """Vitality scoring is background maintenance, not a visible workflow."""
-        org_id = str(test_organization["id"])
-        repo = ScheduleRepository(db_pool)
-        await repo.ensure_system_schedule(
-            title=VITALITY_SCORING_TITLE,
-            org_id=org_id,
-            description="retired vitality workflow",
-            agent_type="memory",
-            schedule_type="interval",
-            interval_seconds=3600,
-            actions=[{"action_type": "server_function", "function": "compute_vitality_scores"}],
-        )
+        """Vitality scoring is background maintenance, not a seeded workflow.
 
+        The legacy ``Memory Vitality Scoring`` schedule row is no longer retired
+        by the seeder (the retirement helper was removed with the org-global
+        built-ins in migration 177); the seeder simply never creates one.
+        """
         await ensure_server_system_schedules()
 
         async with db_pool.acquire() as conn:
@@ -197,10 +188,9 @@ class TestScheduleSeeding:
                 """SELECT COUNT(*)
                    FROM schedules
                    WHERE organization_id = $1
-                     AND title = $2
+                     AND title = 'Memory Vitality Scoring'
                      AND is_system = true""",
                 test_organization["id"],
-                VITALITY_SCORING_TITLE,
             )
 
         assert count == 0
@@ -271,7 +261,7 @@ class TestScheduleSeeding:
                      AND title = $2
                      AND is_system = true""",
                 org_id,
-                VITALITY_SCORING_TITLE,
+                "Memory Vitality Scoring",
             )
             stale_count = await conn.fetchval(
                 """SELECT COUNT(*)

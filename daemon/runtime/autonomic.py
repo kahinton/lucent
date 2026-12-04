@@ -82,7 +82,9 @@ class AutonomicMixin:
             return
 
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        prompt = runtime.EXPERIENCE_COMPRESSION_PROMPT.replace(
+        from daemon.prompts.system import EXPERIENCE_COMPRESSION_PROMPT
+
+        prompt = EXPERIENCE_COMPRESSION_PROMPT.replace(
             "Skip memories from today - only compress older ones.",
             f"Skip memories from today ({today}) — only compress older ones.",
         )

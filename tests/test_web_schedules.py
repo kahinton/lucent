@@ -157,6 +157,7 @@ async def schedule(db_pool, web_user):
         description="Hourly web test",
         agent_type="code",
         created_by=str(user["id"]),
+            user_id=str(user["id"]),
     )
 
 
@@ -260,12 +261,14 @@ class TestSchedulesList:
             org_id=str(org["id"]),
             schedule_type="manual",
             created_by=str(daemon["id"]),
+            user_id=str(daemon["id"]),
         )
         human_workflow = await repo.create_schedule(
             title="Other Human Workflow",
             org_id=str(org["id"]),
             schedule_type="manual",
             created_by=str(other_user["id"]),
+            user_id=str(other_user["id"]),
         )
 
         listing = await client.get("/workflows")
@@ -273,13 +276,14 @@ class TestSchedulesList:
         human_detail = await client.get(f"/workflows/{human_workflow['id']}")
 
         assert listing.status_code == 200
-        assert "Daemon Workflow" in listing.text
+        # Owner-scoped by construction (migration 177): neither the daemon's nor
+        # another human's workflow is listed or openable. There is no
+        # "Lucent's workflows" org-wide section any more.
+        assert "Daemon Workflow" not in listing.text
         assert "Other Human Workflow" not in listing.text
-        # Section headings are sentence case now (matching Activity/Handoffs),
-        # so assert the lowercase-insensitive forms.
-        assert "Lucent's workflows" in listing.text
+        assert "Lucent's workflows" not in listing.text
         assert "Your workflows" not in listing.text
-        assert daemon_detail.status_code == 200
+        assert daemon_detail.status_code == 404
         assert human_detail.status_code == 404
 
 
@@ -395,7 +399,9 @@ class TestScheduleDetail:
     async def test_run_history_uses_ten_items_per_page(self, client, schedule, monkeypatch):
         observed = {}
 
-        async def list_runs(_self, schedule_id, *, limit, offset, org_id=None):
+        async def list_runs(
+            _self, schedule_id, *, limit, offset, org_id=None, user_id=None
+        ):
             observed.update(schedule_id=schedule_id, limit=limit, offset=offset)
             return {"items": [], "total_count": 0}
 
@@ -491,7 +497,9 @@ class TestScheduleToggle:
         _user, org, _token = web_user
         repo = ScheduleRepository(db_pool)
 
-        before = await repo.get_schedule(str(schedule["id"]), str(org["id"]))
+        before = await repo.get_schedule(
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
+        )
         assert before is not None
         was_enabled = before["enabled"]
 
@@ -501,7 +509,9 @@ class TestScheduleToggle:
             follow_redirects=False,
         )
 
-        after = await repo.get_schedule(str(schedule["id"]), str(org["id"]))
+        after = await repo.get_schedule(
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
+        )
         assert after is not None
         assert after["enabled"] is not was_enabled
 
@@ -548,7 +558,9 @@ class TestScheduleDelete:
             follow_redirects=False,
         )
 
-        result = await repo.get_schedule(str(schedule["id"]), str(org["id"]))
+        result = await repo.get_schedule(
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
+        )
         assert result is None
 
     async def test_delete_not_found(self, client):
@@ -591,7 +603,7 @@ class TestScheduleEdit:
 
         assert resp.status_code == 303
         updated = await ScheduleRepository(db_pool).get_schedule(
-            str(schedule["id"]), str(org["id"])
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
         )
         assert updated is not None
         assert updated["request_template"]["title"] == "Repeated request title"
@@ -626,7 +638,7 @@ class TestScheduleEdit:
 
         assert resp.status_code == 303
         updated = await ScheduleRepository(db_pool).get_schedule(
-            str(schedule["id"]), str(org["id"])
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
         )
         assert updated is not None
         assert updated["actions"] == raw_actions
@@ -683,7 +695,7 @@ class TestScheduleEdit:
 
         assert resp.status_code == 303
         updated = await ScheduleRepository(db_pool).get_schedule(
-            str(schedule["id"]), str(org["id"])
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
         )
         assert updated is not None
         actions = updated["actions"]
@@ -716,7 +728,9 @@ class TestScheduleEdit:
         assert resp.status_code == 303
 
         repo = ScheduleRepository(db_pool)
-        updated = await repo.get_schedule(str(schedule["id"]), str(org["id"]))
+        updated = await repo.get_schedule(
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
+        )
         assert updated is not None
         assert updated["title"] == "Updated Title"
 
@@ -728,7 +742,9 @@ class TestScheduleEdit:
             follow_redirects=False,
         )
         repo = ScheduleRepository(db_pool)
-        updated = await repo.get_schedule(str(schedule["id"]), str(org["id"]))
+        updated = await repo.get_schedule(
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
+        )
         assert updated is not None
         assert updated["description"] == "New description"
 
@@ -740,7 +756,9 @@ class TestScheduleEdit:
             follow_redirects=False,
         )
         repo = ScheduleRepository(db_pool)
-        updated = await repo.get_schedule(str(schedule["id"]), str(org["id"]))
+        updated = await repo.get_schedule(
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
+        )
         assert updated is not None
         assert updated["agent_type"] == "research"
 
@@ -752,7 +770,9 @@ class TestScheduleEdit:
             follow_redirects=False,
         )
         repo = ScheduleRepository(db_pool)
-        updated = await repo.get_schedule(str(schedule["id"]), str(org["id"]))
+        updated = await repo.get_schedule(
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
+        )
         assert updated is not None
         assert updated["prompt"] == "Do weekly review"
 
@@ -764,7 +784,9 @@ class TestScheduleEdit:
             follow_redirects=False,
         )
         repo = ScheduleRepository(db_pool)
-        updated = await repo.get_schedule(str(schedule["id"]), str(org["id"]))
+        updated = await repo.get_schedule(
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
+        )
         assert updated is not None
         assert updated["interval_seconds"] == 7200
 
@@ -777,7 +799,9 @@ class TestScheduleEdit:
             follow_redirects=False,
         )
         repo = ScheduleRepository(db_pool)
-        updated = await repo.get_schedule(str(schedule["id"]), str(org["id"]))
+        updated = await repo.get_schedule(
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
+        )
         assert updated is not None
         assert updated["interval_seconds"] == 3600  # unchanged
 
@@ -1147,6 +1171,7 @@ class TestWorkflowWizardDecisionSteps:
             schedule_type="manual",
             org_id=str(org["id"]),
             created_by=str(_user["id"]),
+            user_id=str(_user["id"]),
             review_instructions="Confirm.",
             actions=[
                 {
@@ -1198,7 +1223,7 @@ class TestWorkflowWizardDecisionSteps:
         assert resp.status_code == 303, resp.text if resp.status_code != 303 else ""
 
         updated = await ScheduleRepository(db_pool).get_schedule(
-            str(workflow_id), str(org["id"])
+            str(workflow_id), str(org["id"]), user_id=str(_user["id"])
         )
         assert updated is not None
         actions = updated["actions"]
@@ -1532,6 +1557,7 @@ class TestWorkflowWizardDecisionSteps:
             schedule_type="manual",
             org_id=str(org["id"]),
             created_by=str(_user["id"]),
+            user_id=str(_user["id"]),
             review_instructions="Confirm.",
             actions=[
                 {
@@ -1626,7 +1652,7 @@ class TestWorkflowWizardDecisionSteps:
         assert resp.status_code == 303, resp.text if resp.status_code != 303 else ""
 
         updated = await ScheduleRepository(db_pool).get_schedule(
-            str(workflow_id), str(org["id"])
+            str(workflow_id), str(org["id"]), user_id=str(_user["id"])
         )
         actions = updated["actions"]
         if isinstance(actions, str):
@@ -1657,6 +1683,7 @@ class TestWorkflowWizardDecisionSteps:
             schedule_type="manual",
             org_id=str(org["id"]),
             created_by=str(_user["id"]),
+            user_id=str(_user["id"]),
             review_instructions="Confirm.",
             actions=[
                 {
@@ -1710,7 +1737,7 @@ class TestWorkflowWizardDecisionSteps:
         assert resp.status_code == 303, resp.text if resp.status_code != 303 else ""
 
         updated = await ScheduleRepository(db_pool).get_schedule(
-            str(schedule["id"]), str(org["id"])
+            str(schedule["id"]), str(org["id"]), user_id=str(_user["id"])
         )
         actions = updated["actions"]
         if isinstance(actions, str):
@@ -1731,6 +1758,7 @@ class TestWorkflowWizardDecisionSteps:
             schedule_type="manual",
             org_id=str(org["id"]),
             created_by=str(_user["id"]),
+            user_id=str(_user["id"]),
             review_instructions="Confirm.",
             actions=[
                 {
@@ -1860,6 +1888,7 @@ class TestWorkflowListFilters:
             org_id=str(org["id"]),
             schedule_type="manual",
             created_by=str(user["id"]),
+            user_id=str(user["id"]),
         )
 
         resp = await client.get("/workflows", params={"q": "Web Test Schedule"})
@@ -1889,8 +1918,12 @@ class TestWorkflowListFilters:
             org_id=str(org["id"]),
             schedule_type="manual",
             created_by=str(user["id"]),
+            user_id=str(user["id"]),
         )
-        await repo.update_schedule(str(paused["id"]), str(org["id"]), enabled=False)
+        await repo.update_schedule(
+            str(paused["id"]), str(org["id"]),
+            user_id=str(user["id"]), enabled=False,
+        )
 
         resp = await client.get("/workflows", params={"status": "paused"})
 
@@ -1906,6 +1939,7 @@ class TestWorkflowListFilters:
             schedule_type="manual",
             trigger_type="webhook",
             created_by=str(user["id"]),
+            user_id=str(user["id"]),
         )
 
         resp = await client.get("/workflows", params={"trigger": "webhook"})

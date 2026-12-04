@@ -1,22 +1,33 @@
-"""Per-user cognitive planning fan-out tests.
+"""Per-user cognitive planning contract.
 
-Covers:
-- Two users with private goals get separate requests
-- created_by is set to the owning user, not the daemon-service user
-- Requests require user approval (pending_approval, not auto-approved)
-- Scoped key isolation: user A cannot see user B's private memories
-- Users with no active goals get no fan-out iteration
-- Error isolation: one user's failure doesn't block another
+Rewritten from the former org-wide fan-out suite. Cognitive planning is no
+longer a daemon fan-out across every user with active goals: each user owns
+exactly one ``cognitive_planning`` schedule row, and that row dispatches as
+ordinary user-scoped work for its owner.
+
+Tests covering behaviour that the removed fan-out implemented
+(``_list_active_goal_users``, ``_run_cognitive_planning_fanout``,
+``_list_memory_maintenance_users``) were deleted with the mechanism. Tests
+covering behaviour that survives — request attribution, pending approval,
+scoped-key memory isolation, MCP scoped request creation, goal deduplication,
+and the prompt's per-user instructions — are retained/rewritten here.
 """
 
 import json
-from unittest.mock import AsyncMock, patch
+from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 import pytest_asyncio
 
+import daemon.daemon as daemon_module
 from lucent.auth import set_current_user
+from lucent.builtin_workflows import (
+    BUILTIN_WORKFLOW_KEYS,
+    build_cognitive_schedule_prompt,
+    builtin_workflow_definitions,
+    ensure_builtin_workflows,
+)
 from lucent.db import MemoryRepository, OrganizationRepository, UserRepository
 from lucent.db.requests import APPROVAL_AUTO, APPROVAL_PENDING, RequestRepository
 
@@ -161,114 +172,6 @@ async def _create_active_goal(
         shared=False,
         metadata=metadata or {"status": "active"},
     )
-
-
-# ============================================================================
-# Test: _list_active_goal_users
-# ============================================================================
-
-
-class TestListActiveGoalUsers:
-    """Tests for the daemon's _list_active_goal_users query."""
-
-    @pytest.mark.asyncio
-    async def test_two_users_with_goals_both_returned(
-        self, db_pool, org, user_a, user_b, mem_repo, prefix
-    ):
-        """Two users each with an active goal → both appear in the result."""
-        from daemon.daemon import LucentDaemon
-
-        await _create_active_goal(mem_repo, user_a, org, prefix, "Goal A")
-        await _create_active_goal(mem_repo, user_b, org, prefix, "Goal B")
-
-        daemon = LucentDaemon()
-        users = await daemon._list_active_goal_users(str(org["id"]))
-
-        user_ids = {u["user_id"] for u in users}
-        assert str(user_a["id"]) in user_ids
-        assert str(user_b["id"]) in user_ids
-
-    @pytest.mark.asyncio
-    async def test_goals_scanned_count_correct(
-        self, db_pool, org, user_a, mem_repo, prefix
-    ):
-        """goals_scanned reflects the number of active goals per user."""
-        from daemon.daemon import LucentDaemon
-
-        await _create_active_goal(mem_repo, user_a, org, prefix, "Goal 1")
-        await _create_active_goal(mem_repo, user_a, org, prefix, "Goal 2")
-        await _create_active_goal(mem_repo, user_a, org, prefix, "Goal 3")
-
-        daemon = LucentDaemon()
-        users = await daemon._list_active_goal_users(str(org["id"]))
-
-        user_a_row = next(
-            (u for u in users if u["user_id"] == str(user_a["id"])), None
-        )
-        assert user_a_row is not None
-        assert user_a_row["goals_scanned"] == 3
-
-    @pytest.mark.asyncio
-    async def test_no_active_goals_returns_empty(self, db_pool, org, user_a, prefix):
-        """User with no active goals → not returned."""
-        from daemon.daemon import LucentDaemon
-
-        # Create no goals at all
-        daemon = LucentDaemon()
-        users = await daemon._list_active_goal_users(str(org["id"]))
-
-        user_ids = {u["user_id"] for u in users}
-        assert str(user_a["id"]) not in user_ids
-
-    @pytest.mark.asyncio
-    async def test_inactive_goal_excluded(
-        self, db_pool, org, user_a, mem_repo, prefix
-    ):
-        """A goal with metadata.status != 'active' is excluded."""
-        from daemon.daemon import LucentDaemon
-
-        await mem_repo.create(
-            username=f"{prefix}user_a",
-            type="goal",
-            content="## Completed Goal\n\nAlready done.",
-            tags=["test"],
-            importance=5,
-            user_id=user_a["id"],
-            organization_id=org["id"],
-            shared=False,
-            metadata={"status": "completed"},
-        )
-
-        daemon = LucentDaemon()
-        users = await daemon._list_active_goal_users(str(org["id"]))
-
-        user_ids = {u["user_id"] for u in users}
-        assert str(user_a["id"]) not in user_ids
-
-    @pytest.mark.asyncio
-    async def test_abandoned_goal_excluded(
-        self, db_pool, org, user_a, mem_repo, prefix
-    ):
-        """A goal with metadata.status='abandoned' is excluded."""
-        from daemon.daemon import LucentDaemon
-
-        await mem_repo.create(
-            username=f"{prefix}user_a",
-            type="goal",
-            content="## Abandoned Goal",
-            tags=["test"],
-            importance=5,
-            user_id=user_a["id"],
-            organization_id=org["id"],
-            shared=False,
-            metadata={"status": "abandoned"},
-        )
-
-        daemon = LucentDaemon()
-        users = await daemon._list_active_goal_users(str(org["id"]))
-
-        user_ids = {u["user_id"] for u in users}
-        assert str(user_a["id"]) not in user_ids
 
 
 # ============================================================================
@@ -498,384 +401,6 @@ class TestScopedKeyIsolation:
 
 
 # ============================================================================
-# Test: No goals = no fan-out iteration
-# ============================================================================
-
-
-class TestNoGoalsNoIteration:
-    """Users without active goals should not appear in the fan-out."""
-
-    @pytest.mark.asyncio
-    async def test_user_with_no_goals_excluded(
-        self, db_pool, org, user_a, user_b, mem_repo, prefix
-    ):
-        """Only users with active goals appear; users without are excluded."""
-        from daemon.daemon import LucentDaemon
-
-        # Only user_a has an active goal
-        await _create_active_goal(mem_repo, user_a, org, prefix, "Goal A")
-        # user_b has nothing
-
-        daemon = LucentDaemon()
-        users = await daemon._list_active_goal_users(str(org["id"]))
-
-        user_ids = {u["user_id"] for u in users}
-        assert str(user_a["id"]) in user_ids
-        assert str(user_b["id"]) not in user_ids
-
-    @pytest.mark.asyncio
-    async def test_empty_org_returns_no_users(self, db_pool, org, prefix):
-        """An org with no goal memories at all returns empty list."""
-        from daemon.daemon import LucentDaemon
-
-        daemon = LucentDaemon()
-        users = await daemon._list_active_goal_users(str(org["id"]))
-        assert users == []
-
-    @pytest.mark.asyncio
-    async def test_fanout_with_no_users_returns_early(self, db_pool, org, prefix):
-        """_run_cognitive_planning_fanout returns early message when no users."""
-        from daemon.daemon import LucentDaemon
-
-        daemon = LucentDaemon()
-        result = await daemon._run_cognitive_planning_fanout(
-            task_id=str(uuid4()),
-            org_id=str(org["id"]),
-            system_message="test system message",
-            mcp_config_base={},
-        )
-        assert "no users with active goals" in result.lower()
-
-
-# ============================================================================
-# Test: Per-user memory maintenance fan-out
-# ============================================================================
-
-
-class TestMemoryMaintenanceFanout:
-    """Maintenance schedules must run under each eligible owner's scope."""
-
-    @pytest.mark.asyncio
-    async def test_lists_only_owners_with_compressible_experiences(
-        self, db_pool, org, user_a, user_b, mem_repo, prefix
-    ):
-        from daemon.daemon import LucentDaemon
-
-        memory_ids = []
-        for user in (user_a, user_b):
-            memory = await mem_repo.create(
-                username=f"{prefix}{user['external_id']}",
-                type="experience",
-                content=f"{prefix}compressible experience",
-                user_id=user["id"],
-                organization_id=org["id"],
-            )
-            memory_ids.append(memory["id"])
-        async with db_pool.acquire() as conn:
-            await conn.execute(
-                "UPDATE memories SET created_at = NOW() - INTERVAL '1 day' "
-                "WHERE id = ANY($1::uuid[])",
-                memory_ids,
-            )
-
-        daemon = LucentDaemon()
-        users = await daemon._list_memory_maintenance_users(
-            str(org["id"]), "Experience Compression"
-        )
-
-        assert {row["user_id"] for row in users} == {
-            str(user_a["id"]),
-            str(user_b["id"]),
-        }
-
-    @pytest.mark.asyncio
-    async def test_learning_fanout_mints_a_user_scoped_key_per_owner(self):
-        from daemon.daemon import LucentDaemon
-
-        daemon = LucentDaemon()
-        user_ids = [str(uuid4()), str(uuid4())]
-        with (
-            patch.object(
-                daemon,
-                "_list_memory_maintenance_users",
-                new_callable=AsyncMock,
-                return_value=[{"user_id": user_id} for user_id in user_ids],
-            ),
-            patch(
-                "daemon.daemon._mint_scoped_api_key",
-                new_callable=AsyncMock,
-                side_effect=["hs_user_a", "hs_user_b"],
-            ) as mint_key,
-            patch(
-                "daemon.daemon._build_scoped_memory_server_config",
-                side_effect=lambda **kwargs: {"headers": kwargs},
-            ),
-            patch(
-                "daemon.daemon._select_model_for_user",
-                new_callable=AsyncMock,
-                side_effect=lambda **kwargs: ("test-model", "stubbed per-user selection"),
-            ) as select_model,
-            patch.object(
-                daemon, "run_session", new_callable=AsyncMock, return_value="done"
-            ) as run_session,
-        ):
-            result = await daemon._run_memory_maintenance_fanout(
-                task_id=str(uuid4()),
-                request_id=str(uuid4()),
-                org_id=str(uuid4()),
-                schedule_title="Learning Extraction",
-                agent_type="reflection",
-                system_message="test system message",
-                description="test maintenance description",
-                model="test-model",
-                reasoning_effort=None,
-                mcp_config_base={},
-                enable_config_discovery=False,
-                hooks=None,
-                agent_definition_id=str(uuid4()),
-                skill_names=[],
-            )
-
-        assert "fan-out complete" in result
-        assert [call.kwargs["memory_scope_user_id"] for call in mint_key.call_args_list] == user_ids
-        assert select_model.await_count == 2
-        assert [call.kwargs["user_id"] for call in select_model.await_args_list] == user_ids
-        assert run_session.call_count == 2
-        assert [call.kwargs["audit_context"]["user_id"] for call in run_session.call_args_list] == user_ids
-
-
-# ============================================================================
-# Test: Direct target request creation
-# ============================================================================
-
-
-class TestDirectTargetRequestCreation:
-    """The daemon should create plannable target requests directly.
-
-    This avoids relying on mutating MCP tool calls from Copilot sessions, which
-    can fail at the permission protocol layer before Lucent sees the request.
-    """
-
-    @pytest.mark.asyncio
-    async def test_fanout_creates_pending_request_from_target(
-        self, db_pool, org, user_a, mem_repo, prefix
-    ):
-        from daemon.daemon import LucentDaemon
-
-        goal = await _create_active_goal(
-            mem_repo,
-            user_a,
-            org,
-            prefix,
-            "Milestoned Goal",
-            metadata={
-                "status": "active",
-                "milestones": [
-                    {"description": "First milestone", "status": "completed"},
-                    {"description": "Second milestone", "status": "active"},
-                ],
-            },
-        )
-        target = {
-            "goal_id": str(goal["id"]),
-            "goal_title": "Milestoned Goal",
-            "next_milestone_index": 2,
-            "next_milestone_description": "Second milestone",
-            "suggested_title": f"{prefix}M2 direct fanout request",
-            "target_repo": "kahinton/example-planning-repo",
-            "target_paths": ["docs/m2.md"],
-        }
-
-        daemon = LucentDaemon()
-        with (
-            patch(
-                "daemon.daemon._mint_scoped_api_key",
-                new_callable=AsyncMock,
-                return_value="hs_fake_key",
-            ),
-            patch(
-                "daemon.daemon.RequestAPI.list_planning_targets",
-                new_callable=AsyncMock,
-                return_value=[target],
-            ),
-            patch.object(daemon, "run_session", new_callable=AsyncMock) as run_session,
-        ):
-            result = await daemon._run_cognitive_planning_fanout(
-                task_id=str(uuid4()),
-                org_id=str(org["id"]),
-                system_message="test",
-                mcp_config_base={},
-            )
-
-        run_session.assert_not_called()
-        assert "requests=1" in result
-        async with db_pool.acquire() as conn:
-            row = await conn.fetchrow(
-                """SELECT created_by, source, approval_status,
-                          goal_memory_id, goal_milestone_index,
-                          target_repo, target_paths
-                   FROM requests WHERE title = $1""",
-                target["suggested_title"],
-            )
-        assert row is not None
-        assert str(row["created_by"]) == str(user_a["id"])
-        assert row["source"] == "cognitive"
-        assert row["approval_status"] == APPROVAL_PENDING
-        assert str(row["goal_memory_id"]) == str(goal["id"])
-        assert row["goal_milestone_index"] == 2
-        assert row["target_repo"] == "kahinton/example-planning-repo"
-        assert row["target_paths"] == ["docs/m2.md"]
-
-
-# ============================================================================
-# Test: Error isolation
-# ============================================================================
-
-
-class TestErrorIsolation:
-    """If one user's planning session fails, others should still succeed."""
-
-    @pytest.mark.asyncio
-    async def test_error_in_user_a_does_not_block_user_b(
-        self, db_pool, org, user_a, user_b, mem_repo, prefix
-    ):
-        """When minting a scoped key fails for user A, user B still gets processed."""
-        from daemon.daemon import LucentDaemon
-
-        await _create_active_goal(mem_repo, user_a, org, prefix, "Goal A")
-        await _create_active_goal(mem_repo, user_b, org, prefix, "Goal B")
-
-        daemon = LucentDaemon()
-        call_count = 0
-
-        async def _mock_mint(*, memory_scope, memory_scope_user_id, org_id, ttl_minutes):
-            nonlocal call_count
-            call_count += 1
-            if memory_scope_user_id == str(user_a["id"]):
-                return None  # Simulate failure for user A
-            return "hs_fake_key_for_user_b"
-
-        with (
-            patch("daemon.daemon._mint_scoped_api_key", side_effect=_mock_mint),
-            patch(
-                "daemon.daemon.RequestAPI.list_planning_targets",
-                new_callable=AsyncMock,
-                return_value=[],
-            ),
-        ):
-            result = await daemon._run_cognitive_planning_fanout(
-                task_id=str(uuid4()),
-                org_id=str(org["id"]),
-                system_message="test",
-                mcp_config_base={},
-            )
-
-        # Both users were attempted
-        assert call_count == 2
-        # Result includes both users' summaries
-        assert "fan-out complete" in result.lower()
-
-    @pytest.mark.asyncio
-    async def test_target_creation_exception_is_caught(
-        self, db_pool, org, user_a, mem_repo, prefix
-    ):
-        """An exception during direct target creation is caught and logged."""
-        from daemon.daemon import LucentDaemon
-
-        await _create_active_goal(mem_repo, user_a, org, prefix, "Goal A")
-
-        daemon = LucentDaemon()
-
-        async def _boom(*args, **kwargs):
-            raise RuntimeError("target create exploded")
-
-        with (
-            patch(
-                "daemon.daemon._mint_scoped_api_key",
-                new_callable=AsyncMock,
-                return_value="hs_fake_key",
-            ),
-            patch(
-                "daemon.daemon.RequestAPI.list_planning_targets",
-                new_callable=AsyncMock,
-                return_value=[
-                    {
-                        "goal_id": str(uuid4()),
-                        "next_milestone_index": 1,
-                        "suggested_title": "Goal A M1",
-                    }
-                ],
-            ),
-            patch.object(
-                daemon,
-                "_create_cognitive_request_for_target",
-                side_effect=_boom,
-            ),
-        ):
-            result = await daemon._run_cognitive_planning_fanout(
-                task_id=str(uuid4()),
-                org_id=str(org["id"]),
-                system_message="test",
-                mcp_config_base={},
-            )
-
-        # Should complete without raising, with error count > 0
-        assert "errors=1" in result
-
-    @pytest.mark.asyncio
-    async def test_multiple_users_mixed_success_failure(
-        self, db_pool, org, user_a, user_b, mem_repo, prefix
-    ):
-        """User A fails, user B succeeds — result reports both."""
-        from daemon.daemon import LucentDaemon
-
-        await _create_active_goal(mem_repo, user_a, org, prefix, "Goal A")
-        await _create_active_goal(mem_repo, user_b, org, prefix, "Goal B")
-
-        daemon = LucentDaemon()
-        create_calls = []
-
-        async def _mock_create(*, org_id, user_id, target):
-            create_calls.append(user_id)
-            if user_id == str(user_a["id"]):
-                raise RuntimeError("User A target create failed")
-            return "created", {"id": str(uuid4()), "status": "pending"}
-
-        with (
-            patch(
-                "daemon.daemon._mint_scoped_api_key",
-                new_callable=AsyncMock,
-                return_value="hs_fake_key",
-            ),
-            patch(
-                "daemon.daemon.RequestAPI.list_planning_targets",
-                new_callable=AsyncMock,
-                return_value=[
-                    {
-                        "goal_id": str(uuid4()),
-                        "next_milestone_index": 1,
-                        "suggested_title": "Goal M1",
-                    }
-                ],
-            ),
-            patch.object(
-                daemon,
-                "_create_cognitive_request_for_target",
-                side_effect=_mock_create,
-            ),
-        ):
-            result = await daemon._run_cognitive_planning_fanout(
-                task_id=str(uuid4()),
-                org_id=str(org["id"]),
-                system_message="test",
-                mcp_config_base={},
-            )
-
-        assert len(create_calls) == 2
-        assert "fan-out complete" in result.lower()
-
-
-# ============================================================================
 # Test: MCP tool layer — create_request with scoped context
 # ============================================================================
 
@@ -990,30 +515,27 @@ class TestMCPScopedRequestCreation:
 
 
 # ============================================================================
-# Test: Prompt construction
+# Test: Prompt construction (per-user)
 # ============================================================================
 
 
-class TestPromptConstruction:
-    """Verify the user-scoped cognitive prompt includes key instructions."""
+class TestPerUserPromptConstruction:
+    """The prompt seeded for every user describes the per-user model."""
 
-    def test_prompt_mentions_per_user_mode(self):
-        from daemon.daemon import LucentDaemon
-
-        daemon = LucentDaemon()
-        prompt = daemon._build_user_scoped_cognitive_prompt()
-
-        assert "per-user fan-out" in prompt.lower() or "user-scoped" in prompt.lower()
+    def test_prompt_is_scoped_to_this_user(self):
+        prompt = build_cognitive_schedule_prompt()
+        lowered = prompt.lower()
+        assert "per-user scope" in lowered or "scoped to this user" in lowered
         assert "goal_id" in prompt
         assert "search_memories" in prompt
+        # The removed fan-out must not be presented as an active mechanism.
+        plain = lowered.replace("**", "")
+        assert "you do not enumerate users" in plain
+        assert "fan out across users" in lowered
 
-    def test_prompt_instructs_no_task_creation(self):
-        from daemon.daemon import LucentDaemon
-
-        daemon = LucentDaemon()
-        prompt = daemon._build_user_scoped_cognitive_prompt()
-
-        assert "do not create tasks" in prompt.lower() or "do NOT create tasks" in prompt
+    def test_prompt_forbids_task_creation_in_planning(self):
+        prompt = build_cognitive_schedule_prompt()
+        assert "do not create tasks" in prompt.lower()
 
 
 # ============================================================================
@@ -1089,3 +611,43 @@ class TestDeduplication:
 
         # Dedup returns the same request
         assert req_a["id"] == req_b["id"]
+
+# ============================================================================
+# Test: Per-user built-in contract replaces the removed fan-out
+# ============================================================================
+
+
+class TestPerUserBuiltinContract:
+    def test_cognitive_planning_is_a_per_user_builtin(self):
+        definitions = builtin_workflow_definitions(
+            "00000000-0000-0000-0000-000000000001"
+        )
+        by_key = {definition.key: definition for definition in definitions}
+
+        assert "cognitive_planning" in BUILTIN_WORKFLOW_KEYS
+        cognitive = by_key["cognitive_planning"]
+        assert cognitive.title == "Cognitive Planning"
+        assert cognitive.schedule_type == "interval"
+        assert cognitive.prompt_path == "daemon/prompts/cognitive.md"
+        # Per-user built-ins have no org-global/system sentinel.
+        assert cognitive.interval_seconds and cognitive.interval_seconds > 0
+
+    @pytest.mark.asyncio
+    async def test_seeder_refuses_an_unscoped_user(self):
+        # There is no org-wide seeding path: a missing user is a programming
+        # error, not an invitation to write one shared row.
+        with pytest.raises(ValueError):
+            await ensure_builtin_workflows(
+                "00000000-0000-0000-0000-000000000001", None
+            )
+
+    def test_fanout_surface_is_gone(self):
+        for removed in (
+            "_list_active_goal_users",
+            "_run_cognitive_planning_fanout",
+            "_list_memory_maintenance_users",
+        ):
+            assert not hasattr(daemon_module, removed), (
+                f"{removed} was removed with the org-wide fan-out; if it is "
+                "back, cognitive planning is no longer per-user."
+            )

@@ -51,7 +51,7 @@ def register_schedule_tools(mcp: FastMCP) -> None:
             return str(value)
         return value
 
-    def _include_daemon_workflows(user_role: str | None) -> bool:
+    def _is_management_role(user_role: str | None) -> bool:
         return user_role in ("admin", "owner")
 
     @mcp.tool(
@@ -206,6 +206,7 @@ Returns: JSON with the created schedule including its ID and next_run_at."""
             max_runs=max_runs,
             sandbox_template_id=sandbox_template_id,
             created_by=str(user_id),
+            user_id=str(user_id),
         )
         return json.dumps(
             {k: str(v) if hasattr(v, "hex") else str(v) for k, v in sched.items()}, default=str
@@ -244,14 +245,13 @@ Returns: JSON array of schedules."""
         if not user_id:
             return json.dumps({"error": "No user context"})
 
-        if _include_daemon_workflows(user_role):
+        if _is_management_role(user_role):
             repo = await _get_schedule_repository()
             result = await repo.list_schedules(
                 str(org_id),
                 status=status,
                 enabled=True if enabled_only else None,
-                created_by=str(user_id),
-                include_daemon_created=True,
+                user_id=str(user_id),
             )
         else:
             # Usage is clearance-driven and default-deny (own + explicit grants).
@@ -289,23 +289,23 @@ Returns: JSON with the updated schedule."""
             return json.dumps({"error": "No user context"})
 
         repo = await _get_schedule_repository()
-        if _include_daemon_workflows(user_role):
+        if _is_management_role(user_role):
             schedule = await repo.get_schedule(
                 schedule_id,
                 str(org_id),
-                created_by=str(user_id),
-                include_daemon_created=True,
+                user_id=str(user_id),
             )
         else:
             # Mutating requires a write-level clearance (default-deny).
             schedule = await (
                 await _authorized_schedule_repository(user_id, str(org_id), "write")
-            ).get_usable_schedule(schedule_id)
+            ).get_usable_schedule(schedule_id, str(org_id))
         if not schedule:
             return json.dumps({"error": "Schedule not found"})
         try:
             result = await repo.toggle_schedule(
-                schedule_id, str(org_id), enabled, requester_role=user_role,
+                schedule_id, str(org_id), enabled,
+                requester_role=user_role, user_id=str(user_id),
             )
         except ValueError as exc:
             return json.dumps({"error": str(exc), "code": 403})
@@ -331,21 +331,22 @@ Returns: JSON with the schedule details and its run history."""
             return json.dumps({"error": "No user context"})
 
         repo = await _get_schedule_repository()
-        if _include_daemon_workflows(user_role):
+        if _is_management_role(user_role):
             result = await repo.get_schedule_with_runs(
                 schedule_id,
                 str(org_id),
-                created_by=str(user_id),
-                include_daemon_created=True,
+                user_id=str(user_id),
             )
         else:
             # Usage is clearance-driven and default-deny; runs are read
             # through the parent schedule.
             cleared = await (
                 await _authorized_schedule_repository(user_id, str(org_id))
-            ).get_usable_schedule(schedule_id)
+            ).get_usable_schedule(schedule_id, str(org_id))
             if cleared:
-                runs = await repo.list_runs(schedule_id, org_id=str(org_id))
+                runs = await repo.list_runs(
+                    schedule_id, org_id=str(org_id), user_id=str(user_id)
+                )
                 result = {**cleared, "runs": runs["items"]}
             else:
                 result = None
@@ -687,6 +688,7 @@ Generate one with: python -c "import secrets; print(secrets.token_urlsafe(24))\"
             cron_expression=cron_expression,
             interval_seconds=interval_seconds,
             created_by=str(user_id),
+            user_id=str(user_id),
             trigger_type=trigger_type,
             actions=actions,
             request_template=request_template,
@@ -713,14 +715,13 @@ Generate one with: python -c "import secrets; print(secrets.token_urlsafe(24))\"
             return json.dumps({"error": "No organization context"})
         if not user_id:
             return json.dumps({"error": "No user context"})
-        if _include_daemon_workflows(user_role):
+        if _is_management_role(user_role):
             repo = await _get_schedule_repository()
             result = await repo.list_schedules(
                 str(org_id),
                 status=status,
                 enabled=True if enabled_only else None,
-                created_by=str(user_id),
-                include_daemon_created=True,
+                user_id=str(user_id),
             )
         else:
             # Usage is clearance-driven and default-deny (own + explicit grants).
@@ -823,17 +824,16 @@ Returns: JSON with the updated workflow object."""
         repo = await _get_schedule_repository()
         # Visibility gate: the same ownership/scope check the get paths use.
         # A caller who cannot see the workflow must not be able to update it.
-        if _include_daemon_workflows(user_role):
+        if _is_management_role(user_role):
             current = await repo.get_schedule(
                 workflow_id,
                 str(org_id),
-                created_by=str(user_id),
-                include_daemon_created=True,
+                user_id=str(user_id),
             )
         else:
             current = await (
                 await _authorized_schedule_repository(str(user_id), str(org_id), "write")
-            ).get_usable_schedule(workflow_id)
+            ).get_usable_schedule(workflow_id, str(org_id))
         if not current:
             return json.dumps({"error": "Workflow not found"})
 
@@ -1009,7 +1009,8 @@ Returns: JSON with the updated workflow object."""
 
         try:
             updated = await repo.update_schedule(
-                workflow_id, str(org_id), requester_role=user_role, **fields
+                workflow_id, str(org_id),
+                requester_role=user_role, user_id=str(user_id), **fields,
             )
         except ValueError as exc:
             return json.dumps({"error": str(exc), "code": 403})
@@ -1041,28 +1042,31 @@ caller's scope. Returns JSON identifying what was deleted."""
         repo = await _get_schedule_repository()
         # Visibility gate: identical to update/get. Out-of-scope reads as
         # not found and is refused rather than silently no-opped.
-        if _include_daemon_workflows(user_role):
+        if _is_management_role(user_role):
             current = await repo.get_schedule(
                 workflow_id,
                 str(org_id),
-                created_by=str(user_id),
-                include_daemon_created=True,
+                user_id=str(user_id),
             )
         else:
             current = await (
                 await _authorized_schedule_repository(str(user_id), str(org_id), "write")
-            ).get_usable_schedule(workflow_id)
+            ).get_usable_schedule(workflow_id, str(org_id))
         if not current:
             return json.dumps({"error": "Workflow not found"})
 
         # Run history goes with the schedule row via ON DELETE CASCADE; count
         # it first so the confirmation says exactly what was lost.
         run_count = (
-            await repo.list_runs(workflow_id, limit=1, org_id=str(org_id))
+            await repo.list_runs(
+                workflow_id, limit=1, org_id=str(org_id), user_id=str(user_id)
+            )
         )["total_count"]
 
         try:
-            deleted = await repo.delete_schedule(workflow_id, str(org_id))
+            deleted = await repo.delete_schedule(
+                workflow_id, str(org_id), user_id=str(user_id)
+            )
         except ValueError as exc:
             return json.dumps({"error": str(exc), "code": 403})
         if not deleted:

@@ -863,8 +863,8 @@ reviews. `Stale Task Reaper` uses this mode so expired task claims can be
 released even when the daemon is unavailable.
 
 Memory vitality scoring is lower-level background maintenance, not a visible
-workflow. The API process periodically calls the repository scorer directly and
-startup cleanup removes retired `Memory Vitality Scoring` workflow rows.
+workflow. The API process periodically calls the repository scorer directly;
+there is no `Memory Vitality Scoring` workflow row to seed or retire.
 
 Time-based workflows keep timezone-aware cron, interval, once, max-run,
 expiration, model override, and sandbox-template behavior. Existing critical

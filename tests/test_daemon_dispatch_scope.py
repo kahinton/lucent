@@ -1,65 +1,22 @@
-"""Regression tests for the daemon dispatch memory-scope decision.
+"""Regression tests for daemon dispatch tooling.
 
-Locks in the security model: every dispatched task runs under a memory key
-scoped to the requesting user, except for org-wide system maintenance
-schedules (which use 'org_shared_only'). There is no exemption — including
-for auto-created post-completion review tasks.
+The daemon dispatch memory-scope decision is now structural: every dispatched
+task runs under a memory key scoped to the requesting user, and the former
+``_get_required_memory_scope`` / org-shared schedule-title override surface has
+been removed (per-user built-in workflows made it dead code). These tests cover
+the remaining dispatch helpers.
 """
 
+import daemon.daemon as daemon_module
 from daemon.daemon import (
-    _ORG_SHARED_SCHEDULE_TITLES,
-    REQUEST_REVIEW_TASK_TITLE,
     _build_missing_tool_continuation_prompt,
-    _get_required_memory_scope,
+    _build_scoped_memory_server_config,
     _memory_server_tools_for_task,
     _missing_required_task_tools,
     _required_task_tool_names,
     _task_requires_mcp_tool_usage,
 )
-
-
-class TestRequiredMemoryScope:
-    def test_review_task_returns_no_override(self):
-        # Review tasks no longer get a daemon-wide bypass. Returning None
-        # means the dispatcher falls back to its default of 'user' scope
-        # tied to the request's creator.
-        assert (
-            _get_required_memory_scope(
-                REQUEST_REVIEW_TASK_TITLE,
-                "Federated-self M3: Fork-and-rejoin experiment design",
-            )
-            is None
-        )
-
-    def test_review_task_on_retired_memory_consolidation_schedule_has_no_override(self):
-        # Technical memory consolidation is retired; there is no org-wide
-        # shared-memory override for its historical schedule title.
-        assert (
-            _get_required_memory_scope(
-                REQUEST_REVIEW_TASK_TITLE,
-                "[Scheduled] Memory Consolidation",
-            )
-            is None
-        )
-
-    def test_no_org_shared_schedule_overrides_exist(self):
-        assert _ORG_SHARED_SCHEDULE_TITLES == frozenset()
-
-    def test_per_user_schedule_returns_no_override(self):
-        # Per-user schedules are no longer enumerated — they fall through
-        # to the dispatcher's default 'user' scope.
-        for title in (
-            "Experience Compression",
-            "Learning Extraction",
-        ):
-            assert (
-                _get_required_memory_scope("Some task", f"[Scheduled] {title}")
-                is None
-            )
-
-    def test_arbitrary_user_request_returns_no_override(self):
-        # A normal user-initiated request gets None → dispatcher uses 'user' scope.
-        assert _get_required_memory_scope("Draft a memo", "Investigate widget bug") is None
+from lucent.memory_scope import MEMORY_SCOPE_USER
 
 
 class TestRequiredToolUsage:
@@ -245,3 +202,57 @@ class TestMemoryServerToolSelection:
             ("weather-advisor", "Daily weather outfit"),
         ):
             assert _memory_server_tools_for_task(agent, title) == ["*"]
+
+
+class TestPerUserDispatchScope:
+    """Dispatch is scoped per requesting user; there is no org-wide surface.
+
+    Every task dispatched by the daemon mints a ``user``-scoped key pinned to
+    the request owner. The former org-shared schedule-title override
+    (``_get_required_memory_scope`` / ``_ORG_SHARED_SCHEDULE_TITLES``) is gone:
+    built-in workflows are per-user rows, so their scheduled work is ordinary
+    user-scoped work. These tests pin that contract.
+    """
+
+    def test_scoped_config_pins_the_requesting_user(self):
+        config = _build_scoped_memory_server_config(
+            scoped_key="scoped-key",
+            memory_scope=MEMORY_SCOPE_USER,
+            org_id="org-1",
+            memory_scope_user_id="user-a",
+            tools=["*"],
+        )
+
+        headers = config["headers"]
+        assert headers["Authorization"] == "Bearer scoped-key"
+        assert headers["X-Lucent-Memory-Scope"] == MEMORY_SCOPE_USER
+        assert headers["X-Lucent-Memory-Scope-User-Id"] == "user-a"
+        assert headers["X-Lucent-Org-Id"] == "org-1"
+
+    def test_two_requesters_get_independent_scoped_configs(self):
+        a = _build_scoped_memory_server_config(
+            scoped_key="key-a",
+            memory_scope=MEMORY_SCOPE_USER,
+            org_id="org-1",
+            memory_scope_user_id="user-a",
+            tools=["*"],
+        )
+        b = _build_scoped_memory_server_config(
+            scoped_key="key-b",
+            memory_scope=MEMORY_SCOPE_USER,
+            org_id="org-1",
+            memory_scope_user_id="user-b",
+            tools=["*"],
+        )
+
+        assert (
+            a["headers"]["X-Lucent-Memory-Scope-User-Id"]
+            != b["headers"]["X-Lucent-Memory-Scope-User-Id"]
+        )
+        assert a["headers"]["Authorization"] != b["headers"]["Authorization"]
+
+    def test_org_shared_schedule_override_surface_is_gone(self):
+        # Removed by the per-user built-in workflow change. If either name
+        # comes back, an org-wide dispatch path has been reintroduced.
+        assert not hasattr(daemon_module, "_get_required_memory_scope")
+        assert not hasattr(daemon_module, "_ORG_SHARED_SCHEDULE_TITLES")

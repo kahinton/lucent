@@ -3716,6 +3716,53 @@ class RequestRepository:
             )
         return dict(row) if row else None
 
+    async def classify_identifier(
+        self,
+        identifier: str,
+        org_id: str,
+    ) -> str | None:
+        """Return what kind of record an id names inside this organization.
+
+        Used to explain a rejected caller-supplied task id ("that is a
+        request id, not a task id") without widening access. This is an
+        organization-scoped existence check only: it returns a kind, never a
+        title or content, so it cannot disclose another user's record.
+
+        Returns one of ``"task"``, ``"request"``, ``"memory"``, ``"event"``,
+        or ``None`` when the id names nothing in this organization.
+        """
+        async with scoped_acquire_on(self.pool, organization_id=org_id) as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT
+                    EXISTS (
+                        SELECT 1 FROM tasks
+                        WHERE id = $1 AND organization_id = $2
+                    ) AS is_task,
+                    EXISTS (
+                        SELECT 1 FROM requests
+                        WHERE id = $1 AND organization_id = $2
+                    ) AS is_request,
+                    EXISTS (
+                        SELECT 1 FROM memories
+                        WHERE id = $1 AND organization_id = $2
+                    ) AS is_memory,
+                    EXISTS (
+                        SELECT 1 FROM task_events te
+                        JOIN tasks t ON t.id = te.task_id
+                        WHERE te.id = $1 AND t.organization_id = $2
+                    ) AS is_event
+                """,
+                UUID(identifier),
+                UUID(org_id),
+            )
+        if not row:
+            return None
+        for kind in ("task", "request", "memory", "event"):
+            if row[f"is_{kind}"]:
+                return kind
+        return None
+
     async def get_request_memory_links(self, request_id: str, org_id: str) -> list[dict]:
         async with scoped_acquire_on(
             self.pool, organization_id=org_id
@@ -3735,19 +3782,32 @@ class RequestRepository:
             )
         return [dict(row) for row in rows]
 
-    async def active_request_exists_by_title(self, title: str, org_id: str) -> bool:
+    async def active_request_exists_by_title(
+        self, title: str, org_id: str, *, user_id: str | None = None
+    ) -> bool:
+        """Whether an active request with this title exists.
+
+        When ``user_id`` is supplied the lookup is narrowed to that owner's
+        requests, so a per-user workflow's concurrency guard cannot be tripped
+        by another user's same-titled work.
+        """
+        params: list[Any] = [title, org_id]
+        owner_clause = ""
+        if user_id:
+            params.append(user_id)
+            owner_clause = " AND created_by = $3::uuid"
         async with scoped_acquire_on(
             self.pool, organization_id=org_id
         ) as conn:
             return bool(
                 await conn.fetchval(
-                    """SELECT id FROM requests
+                    f"""SELECT id FROM requests
                        WHERE title = $1
                          AND organization_id = $2::uuid
                          AND status NOT IN ('completed', 'failed', 'cancelled')
+                         {owner_clause}
                        LIMIT 1""",
-                    title,
-                    org_id,
+                    *params,
                 )
             )
 

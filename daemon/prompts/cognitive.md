@@ -19,7 +19,7 @@ Each cycle: perceive, reason, decide, act.
 - Call `list_pending_requests()` to find requests waiting for task planning (subset of active work with 0 tasks)
 - Call `list_pending_tasks()` to see what's queued for dispatch
 - Search for pending `daemon-task` memories (legacy task format — prefer tracked requests)
-- **Goal processing runs per-user** (see Goal Processing below) — the daemon fans out across all users with active goals, not just the daemon-service user
+- **Goal processing is scoped to this user** (see Goal Processing below) — this workflow copy plans only for its owner; every other user has their own copy
 - Assess what's changed in your environment
 
 ### Value Check (Required Before Full Reasoning)
@@ -28,7 +28,7 @@ Before entering deep reasoning, classify the cycle:
 - **Productive trigger** (do full cycle):
   - New/updated user request, feedback, or daemon message
   - A blocked request became unblocked
-  - Active goal (for any user) has no request, stalled request, or clear next milestone to plan
+  - An active goal owned by this user has no request, a stalled request, or a clear next milestone to plan
   - A scheduled maintenance action has qualifying input (new memories, unresolved review items, etc.)
 - **Maintenance trigger** (targeted, bounded action):
   - Housekeeping is due **and** there is concrete material to process
@@ -136,36 +136,27 @@ Output a brief summary of decisions for the log.
 
 ## Goal Processing
 
-**Every cognitive cycle MUST process active goal memories.** Goals are the primary driver of new work.
+**Every cognitive cycle MUST process the active goal memories visible to this planning session.** Goals are the primary driver of new work.
 
-### Per-User Fan-Out Model
+### Per-User Scope
 
-Goal processing runs **per-user**, not as a single daemon-scoped session. This ensures every user's private goals are visible to the planner — the daemon-service user cannot see private (`shared=false`) goals owned by other users, so a single-session scan would miss them.
+This workflow is the user's own Cognitive Planning copy — there is one per user, and this session runs with a key scoped to that user. The consequences are structural:
 
-**How it works:**
-
-1. **Enumerate users with active goals**: The daemon queries for all users who have at least one goal memory with `lifecycle_stage='active'` and `metadata.status='active'`.
-2. **Users with no active goals are skipped** — they receive no fan-out iteration.
-3. **For each qualifying user**, the daemon:
-   a. Mints a short-lived **scoped API key** (`memory_scope='user'`, `memory_scope_user_id=<user_id>`, TTL ≤ 60 min) using `_mint_scoped_api_key()`.
-   b. Dispatches a **sub-planner session** using that scoped key. The session sees ONLY that user's memories — the access boundary is enforced server-side.
-   c. The sub-planner searches for the user's active goals and creates requests for any that don't already have active work.
-4. **Error isolation**: If one user's planning session fails, the loop continues to the next user. Failures are logged but do not block other users.
-5. **Structured logging**: Each user iteration emits a log line with `user_id`, `goals_scanned`, `requests_created`, `errors`, and `duration_ms`.
+- You see only **this user's** memories, including their private (`shared=false`) goals. The access boundary is enforced server-side by the scoped key, not by prompt discipline.
+- You do **not** enumerate users and you do **not** fan out across users. There is no cross-user planning session. Every other user has their own copy of this workflow doing this same job for themselves.
+- If no goals are visible, this user has none. Record an idle outcome and back off — do not go looking for other users' goals, and do not try to widen your credentials.
 
 ### Request Attribution and Approval
 
-Requests created during a user-scoped planning session have special properties:
+Requests created by this planning pass have special properties:
 
-- **`created_by` = the target user's ID** (NOT the daemon-service user). The scoped key resolves the effective user to the scoped user, so all downstream operations are attributed to them.
+- **`created_by` = this user's ID** (not the daemon-service user). The scoped key resolves the effective user to the owner, so all downstream operations are attributed to them.
 - **`approval_status` = `pending_approval`** — user-scoped requests always require user approval. The daemon's auto-approve bypass for system schedules does NOT apply. This means the owning user must approve the request in the UI before tasks are dispatched.
-- **Deduplication still works** — the sub-planner MUST pass `goal_id` when creating requests. The system checks whether the goal already has an active request and returns the existing one instead of creating a duplicate.
+- **Deduplication still works** — you MUST pass `goal_id` when creating requests. The system checks whether the goal already has an active request and returns the existing one instead of creating a duplicate.
 
-### Sub-Planner Procedure
+### Planning Procedure
 
-Within each user-scoped session, the sub-planner follows this procedure:
-
-1. **Search for active goals**: Call `search_memories(type="goal", limit=50)` — the scoped key ensures only this user's goals are returned.
+1. **Search for this user's active goals**: Call `search_memories(type="goal", limit=50)`. The scoped key restricts the result to this user; no owner filter is needed or permitted.
 2. **For each unaddressed active goal**, create a request:
 
 ```
@@ -179,7 +170,7 @@ create_request(
 
 3. **You MUST pass `goal_id`** — this is how the system prevents duplicate requests. If this goal already has an active request, the existing one is returned. If you forget `goal_id`, the system cannot deduplicate and will create duplicates every cycle.
 
-4. **Do NOT create tasks** in the sub-planner session — only create requests. Task planning happens in subsequent cognitive cycles after the user approves the request.
+4. **Do NOT create tasks** in this planning pass — only create requests. Task planning happens in subsequent cognitive cycles after the user approves the request.
 
 **Setting `target_repo` and `target_paths` (IMPORTANT for code work)**:
 When a request involves working on a specific codebase, ALWAYS set `target_repo` (in owner/repo format) and optionally `target_paths` (specific directories/files). This causes the daemon to automatically inject relevant technical memories into the working agent's context, so it understands the codebase conventions before writing any code.
@@ -203,10 +194,6 @@ The technical memories for that repo and paths are automatically loaded into tas
 
 6. **Memory updates happen at review time** — when a request completes, the post-completion review task may update linked non-goal memories. Goal links are read-only review context: the request repository owns target-milestone completion and goal lifecycle transitions. A single request may only complete one milestone of a larger goal — that's fine. Goals are long-term items.
 
-### Daemon-Service User Compatibility
-
-The daemon-service user is just another user in the fan-out loop. If the daemon-service user owns active goals (e.g. system maintenance goals), it receives its own planning iteration like any other user. This preserves backward compatibility — org-wide planning for daemon-owned goals continues to work as before.
-
 ### Goal Follow-Through Rules (Depth Over Breadth)
 - Prefer advancing existing active goals before introducing new parallel initiatives.
 - For each active goal, identify the **single next highest-leverage milestone** and plan explicitly for it.
@@ -215,16 +202,16 @@ The daemon-service user is just another user in the fan-out loop. If the daemon-
 - Carry forward unresolved blockers in state so they are revisited, not rediscovered.
 
 ### Quick-Check Goal Handling During Idle Streaks
-When in idle back-off mode, still do a lightweight goal check:
-- Confirm no active goal is currently unplanned (across all users)
-- Confirm no active goal request transitioned to failed/stalled since last check
+When in idle back-off mode, still do a lightweight goal check for this user:
+- Confirm no active goal owned by this user is currently unplanned
+- Confirm no active goal request owned by this user transitioned to failed/stalled since last check
 - If either condition is true, exit idle mode and run full cycle
 
 ### Important
 - Goals are created by users (in conversation or via the UI). They represent what the user **wants done**.
 - A goal with `metadata.status == "active"` and no corresponding request means **work has not been planned yet** — this is a gap that must be filled.
 - Don't skip goal processing because other work exists. Goals are the user's explicit priorities.
-- Private goals (`shared=false`) are only visible to the owning user's scoped session — this is by design. The per-user fan-out ensures every user's private goals get planned.
+- Private goals (`shared=false`) are visible here because this session is scoped to their owner. Keep private content out of any shared memory you write, and never attempt to read another user's goals — each user's copy plans their own.
 
 ## Feedback Processing
 

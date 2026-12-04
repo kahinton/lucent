@@ -9,19 +9,20 @@ import hmac
 import json
 from datetime import datetime, timedelta, timezone
 from typing import Any, Final
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from asyncpg import Pool
 
-from lucent.secrets.utils import validate_sandbox_config_references
 from lucent.db.pool import (
-    AuthTablePolicy,
     AuthorizedDatabasePool,
+    AuthTablePolicy,
     get_authorized_pool_for_user,
     runner_guc_preamble,
     scoped_acquire,
     tenant_guc_scrub,
 )
+from lucent.secrets.utils import validate_sandbox_config_references
 
 ALLOWED_SCHEDULE_COLUMNS = frozenset(
     {
@@ -59,10 +60,62 @@ WORKFLOW_SCHEDULE_TYPES = TIME_BASED_SCHEDULE_TYPES | frozenset(
 )
 
 
-SYSTEM_SCHEDULE_PROTECTION_MSG = (
-    "Built-in system schedules cannot be modified by the daemon. "
-    "Update the on-disk source file instead."
-)
+class WorkflowScopeError(PermissionError):
+    """Raised when a workflow query is attempted without a user scope.
+
+    Owner scoping on workflows is fail-closed: an operation that cannot name
+    the user it acts for must not fall back to an organization-wide query.
+    """
+
+
+def is_valid_uuid(value: object) -> bool:
+    """Cheap shape check so a malformed id cannot reach a ``::uuid`` cast.
+
+    A workflow id that is not a UUID can only match nothing, so it must be
+    treated exactly like a nonexistent id — ``None``/``False``/the same
+    not-found error — rather than surfacing an asyncpg cast error (a 500) that
+    both leaks that the value was parsed and distinguishes malformed input from
+    a real miss. Mirrors ``lucent.services.entitlements._is_uuid``: a policy
+    question must not become a 500.
+    """
+    try:
+        UUID(str(value))
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return True
+
+
+
+def resolve_workflow_user_scope(user_id: str | None = None) -> str:
+    """Return the owner a workflow operation runs as, or raise.
+
+    Precedence:
+
+    1. an explicit ``user_id`` argument,
+    2. the request-scoped authenticated principal
+       (``lucent.auth.get_current_user``, set by the API/web/MCP entry points
+       and by impersonation),
+    3. otherwise :class:`WorkflowScopeError`.
+
+    There is deliberately no organization-wide fallback. A caller that cannot
+    establish a user scope fails closed rather than reading or writing another
+    user's workflow. Background/system paths that legitimately span users use a
+    separate, explicitly named system-plane method instead of this helper.
+    """
+    if user_id is not None and str(user_id).strip():
+        return str(user_id)
+    # Imported lazily: ``lucent.auth`` imports ``lucent.db`` at module load, so
+    # a top-level import here would create a package import cycle.
+    from lucent.auth import get_current_user
+
+    current = get_current_user()
+    if current and current.get("id"):
+        return str(current["id"])
+    raise WorkflowScopeError(
+        "Workflow query refused: no user scope on this path. Pass user_id= "
+        "explicitly, or run inside an authenticated request. Workflow reads, "
+        "writes and triggers are never widened to the whole organization."
+    )
 
 
 # ── Clearance-driven usage reads ──────────────────────────────────────────
@@ -70,10 +123,10 @@ SYSTEM_SCHEDULE_PROTECTION_MSG = (
 # Schedules follow the definitions/sandbox pattern: *use* (a user listing or
 # opening their own workflows, triggering, attaching) is clearance-driven and
 # default-deny — ownership (123) and explicit user/group grants live in
-# auth_clearances. A plain pool is fail-closed. Management reads (admin
-# route listings, summary, run history) stay on the legacy org-scoped path
-# with their `include_daemon_created` gates. System schedules are infra:
-# never cleared for members.
+# auth_clearances. A plain pool is fail-closed. Every principal, including an
+# admin/owner, reads only the rows it owns (`user_id` == caller) on the
+# owner-scoped path; there is no org-wide management widening. System-plane
+# enumeration is the explicitly named `get_due_server_system_schedules`.
 
 SCHEDULE_AUTH_POLICY: Final[AuthTablePolicy] = AuthTablePolicy(
     "schedules", direct_columns=()
@@ -569,77 +622,44 @@ def compute_next_run_at(
     return None
 
 
+#: Durable built-in workflow identity -> the work check that gates it.
+#: Keyed by ``schedules.builtin_key`` (migration 177), never by title: titles are
+#: editable and have already been renamed once, so a title is not an identity.
+#: Legacy pre-backfill rows (no ``builtin_key`` yet) are mapped by their current
+#: title only as a transitional fallback.
+_BUILTIN_WORK_TITLE_FALLBACK: dict[str, str] = {
+    "Cognitive Planning": "cognitive_planning",
+    "Learning Extraction": "learning_extraction",
+    "Experience Compression": "experience_compression",
+    "Shadow Forget Scoring": "shadow_forget_scoring",
+}
+
+
 class ScheduleRepository:
     """Manages scheduled tasks and their run history."""
 
     def __init__(self, pool: Pool):
         self.pool = pool
 
-    async def has_active_request_by_title(self, title: str, org_id: str) -> bool:
+    async def has_active_request_by_title(
+        self, title: str, org_id: str, *, user_id: str | None = None
+    ) -> bool:
+        """Whether an active request with this title exists.
+
+        Per-user: when ``user_id`` is supplied the check is narrowed to requests
+        that user owns, so one user's running workflow can never suppress
+        another user's same-titled workflow. Callers on the trigger path pass
+        the workflow's effective owner.
+        """
         from lucent.db.requests import RequestRepository
 
         return await RequestRepository(self.pool).active_request_exists_by_title(
             title,
             org_id,
+            user_id=user_id,
         )
 
-    async def _check_system_schedule_protection(
-        self,
-        schedule_id: str,
-        org_id: str,
-        requester_role: str | None,
-    ) -> None:
-        """Raise ValueError if a daemon tries to modify a system schedule.
-
-        System (built-in) schedules have their source of truth on disk or in the
-        seeding logic.  The daemon should not modify them — changes would be
-        overwritten on restart.
-        """
-        if requester_role != "daemon":
-            return
-        async with scoped_acquire(organization_id=org_id, role="daemon") as conn:
-            is_sys = await conn.fetchval(
-                "SELECT is_system FROM schedules "
-                "WHERE id = $1::uuid AND organization_id = $2::uuid",
-                schedule_id, org_id,
-            )
-        if is_sys:
-            raise ValueError(SYSTEM_SCHEDULE_PROTECTION_MSG)
-
     # ── System schedules ──────────────────────────────────────────────────
-
-    async def retire_vitality_scoring_workflow_schedules(self, title: str) -> int:
-        """Remove a retired system schedule and all of its recorded runs."""
-        async with self.pool.acquire() as conn:
-            await conn.execute(runner_guc_preamble())
-            try:
-                schedule_ids = [
-                    str(row["id"])
-                    for row in await conn.fetch(
-                        "SELECT id FROM schedules WHERE title = $1 AND is_system = true",
-                        title,
-                    )
-                ]
-                if not schedule_ids:
-                    return 0
-                await conn.execute(
-                    "DELETE FROM schedule_runs WHERE schedule_id = ANY($1::uuid[])",
-                    schedule_ids,
-                )
-                deleted = await conn.fetchval(
-                    """
-                    WITH deleted AS (
-                        DELETE FROM schedules
-                        WHERE id = ANY($1::uuid[])
-                        RETURNING id
-                    )
-                    SELECT COUNT(*) FROM deleted
-                    """,
-                    schedule_ids,
-                )
-            finally:
-                await conn.execute(tenant_guc_scrub())
-        return int(deleted or 0)
 
     async def list_daemon_service_users(self) -> list[dict]:
         """Return each organization with its optional daemon service identity."""
@@ -715,16 +735,23 @@ class ScheduleRepository:
         cron_expression: str | None = None,
         prompt: str = "",
         created_by: str | None = None,
+        user_id: str | None = None,
         trigger_config: dict | None = None,
         request_template: dict | None = None,
         actions: list[dict] | None = None,
         review_instructions: str = "",
     ) -> dict:
-        """Create a system schedule if it doesn't exist, or refresh and return it.
+        """Create a system-owned schedule if missing, or refresh and return it.
 
-        System schedules are identified by title + org_id + is_system=true.
-        Their source-controlled definition fields are refreshed by startup
-        seeding; runtime state such as enabled/next_run_at is preserved.
+        Identified by title + org_id + is_system=true. Definition fields are
+        refreshed from the seeding source; runtime state (enabled/status/
+        next_run_at, run history) is preserved.
+
+        ``user_id`` is the row's owner under the per-user framework (migration
+        177). The owner is what makes the row runnable and attributable: a
+        system row without an owner is skipped by the trigger path, so callers
+        that can name the service identity as owner must pass it. ``created_by``
+        remains the value the 123 owner-clearance trigger keys off.
         """
         trigger_type = _derive_trigger_type(schedule_type, "schedule")
         trigger_config = _default_trigger_config(
@@ -773,6 +800,7 @@ class ScheduleRepository:
                                                      request_template = ($11::text)::jsonb,
                                                      actions = ($12::text)::jsonb,
                                                      review_instructions = $13,
+                           user_id = COALESCE($14::uuid, user_id),
                            updated_at = NOW()
                        WHERE id = $1::uuid AND organization_id = $2::uuid
                          AND is_system = true
@@ -790,6 +818,7 @@ class ScheduleRepository:
                     json.dumps(request_template),
                     json.dumps(actions),
                     review_instructions or "",
+                    user_id,
                 )
                 return dict(row)
 
@@ -805,11 +834,11 @@ class ScheduleRepository:
                 """INSERT INTO schedules
                    (title, organization_id, description, agent_type, schedule_type,
                     interval_seconds, cron_expression, next_run_at, prompt,
-                          created_by, is_system, trigger_type, trigger_config,
+                          created_by, user_id, is_system, trigger_type, trigger_config,
                           request_template, actions, review_instructions)
                          VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8, $9,
-                              $10::uuid, true, $11, ($12::text)::jsonb,
-                              ($13::text)::jsonb, ($14::text)::jsonb, $15)
+                              $10::uuid, $11::uuid, true, $12, ($13::text)::jsonb,
+                              ($14::text)::jsonb, ($15::text)::jsonb, $16)
                    RETURNING *""",
                 title,
                 org_id,
@@ -821,6 +850,7 @@ class ScheduleRepository:
                 next_run_at,
                 prompt,
                 created_by,
+                user_id,
                 trigger_type,
                 json.dumps(trigger_config),
                 json.dumps(request_template),
@@ -857,7 +887,10 @@ class ScheduleRepository:
         actions: list[dict] | None = None,
         review_instructions: str = "",
         webhook_secret_hash: str | None = None,
+        user_id: str | None = None,
     ) -> dict:
+        owner = resolve_workflow_user_scope(user_id)
+        created_by = created_by or owner
         validate_sandbox_config_references(sandbox_config)
         for action in actions or []:
             if isinstance(action, dict):
@@ -912,20 +945,23 @@ class ScheduleRepository:
                 )
             ]
 
-        async with scoped_acquire(organization_id=org_id, role="daemon") as conn:
+        async with scoped_acquire(
+            user_id=owner, organization_id=org_id, role="daemon"
+        ) as conn:
             row = await conn.fetchrow(
                 """INSERT INTO schedules
                    (title, organization_id, description, agent_type, model, task_template,
                     reasoning_effort, sandbox_config, sandbox_template_id, schedule_type,
                     cron_expression, interval_seconds, next_run_at, timezone,
                     max_runs, expires_at, created_by, prompt, trigger_type, trigger_config,
-                    request_template, actions, review_instructions, webhook_secret_hash)
+                    request_template, actions, review_instructions, webhook_secret_hash,
+                    user_id)
                    VALUES ($1, $2::uuid, $3, $4, $5, ($6::text)::jsonb, $7,
                        ($8::text)::jsonb,
                        $9::uuid, $10, $11, $12, $13, $14, $15, $16,
                        $17::uuid, $18, $19, ($20::text)::jsonb,
                        ($21::text)::jsonb, ($22::text)::jsonb,
-                       $23, $24)
+                       $23, $24, $25::uuid)
                    RETURNING *""",
                 title,
                 org_id,
@@ -953,6 +989,7 @@ class ScheduleRepository:
                 json.dumps(actions),
                 review_instructions or "",
                 webhook_secret_hash,
+                owner,
             )
             return dict(row)
 
@@ -960,35 +997,52 @@ class ScheduleRepository:
         self,
         schedule_id: str,
         org_id: str,
-        created_by: str | None = None,
-        include_daemon_created: bool = False,
+        *,
+        user_id: str | None = None,
     ) -> dict | None:
-        async with scoped_acquire(organization_id=org_id) as conn:
-            creator_clause = ""
-            params = [schedule_id, org_id]
-            if created_by:
-                creator_clause = """
-                    AND (
-                        schedules.created_by = $3::uuid
-                        OR ($4::boolean AND (
-                            schedules.is_system
-                            OR EXISTS (
-                                SELECT 1 FROM users creator
-                                WHERE creator.id = schedules.created_by
-                                  AND (
-                                      creator.role = 'daemon'
-                                      OR creator.external_id LIKE 'daemon-service:%'
-                                  )
-                            )
-                        ))
-                    )"""
-                params.extend([created_by, include_daemon_created])
+        """Load one workflow owned by ``user_id`` in ``org_id``.
+
+        Owner scoping is structural: the row must match both the organization
+        and the effective user. A foreign id (another user's row, or another
+        organization's) returns ``None`` — identical to a nonexistent id, so
+        there is no existence leak and no creator/daemon escape hatch.
+        """
+        owner = resolve_workflow_user_scope(user_id)
+        if not is_valid_uuid(schedule_id):
+            return None
+        async with scoped_acquire(user_id=owner, organization_id=org_id) as conn:
             row = await conn.fetchrow(
-                "SELECT * FROM schedules WHERE id = $1::uuid AND organization_id = $2::uuid"
-                + creator_clause,
-                *params,
+                "SELECT * FROM schedules "
+                "WHERE id = $1::uuid AND organization_id = $2::uuid "
+                "AND user_id = $3::uuid",
+                schedule_id,
+                org_id,
+                owner,
             )
             return dict(row) if row else None
+
+    async def get_schedule_system(self, schedule_id: str, org_id: str) -> dict | None:
+        """SYSTEM PLANE: load any workflow by id within one organization.
+
+        This is the daemon scheduler's by-id fetch. The scheduler fires every
+        owner's due workflows in the org, so it cannot be scoped to a single
+        user by construction — but it is still org-scoped and explicitly named.
+        The caller must derive the *effective owner* from the returned row's
+        ``user_id`` and use that for every subsequent run/trigger operation, so
+        execution acts as the workflow's owner rather than as the service
+        identity. It is never reachable from a user-facing API/MCP/web request:
+        those use ``get_schedule`` (owner + org predicate).
+        """
+        if not is_valid_uuid(schedule_id):
+            return None
+        async with scoped_acquire(organization_id=org_id, role="daemon") as conn:
+            row = await conn.fetchrow(
+                "SELECT * FROM schedules "
+                "WHERE id = $1::uuid AND organization_id = $2::uuid",
+                schedule_id,
+                org_id,
+            )
+        return dict(row) if row else None
 
     async def get_schedule_by_id(self, schedule_id: str) -> dict | None:
         """Load an ACTIVE WEBHOOK workflow by ID without org context.
@@ -1006,6 +1060,8 @@ class ScheduleRepository:
 
         This is the ONE documented pre-auth by-ID fetch in the system.
         """
+        if not is_valid_uuid(schedule_id):
+            return None
         async with scoped_acquire(role="system") as conn:
             row = await conn.fetchrow(
                 """
@@ -1025,18 +1081,28 @@ class ScheduleRepository:
         org_id: str,
         schedule_run_id: str | None = None,
         request_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict | None:
+        owner = resolve_workflow_user_scope(user_id)
         if schedule_run_id:
-            clause = "WHERE sr.id = $1::uuid AND s.organization_id = $2::uuid"
-            params: tuple = (schedule_run_id, org_id)
+            if not is_valid_uuid(schedule_run_id):
+                return None
+            clause = (
+                "WHERE sr.id = $1::uuid AND s.organization_id = $2::uuid "
+                "AND s.user_id = $3::uuid"
+            )
+            params: tuple = (schedule_run_id, org_id, owner)
         elif request_id:
+            if not is_valid_uuid(request_id):
+                return None
             clause = """WHERE sr.request_id = $1::uuid
                          AND s.organization_id = $2::uuid
+                         AND s.user_id = $3::uuid
                        ORDER BY sr.created_at DESC LIMIT 1"""
-            params = (request_id, org_id)
+            params = (request_id, org_id, owner)
         else:
             return None
-        async with scoped_acquire(organization_id=org_id) as conn:
+        async with scoped_acquire(user_id=owner, organization_id=org_id) as conn:
             row = await conn.fetchrow(
                 f"""SELECT sr.id::text AS schedule_run_id,
                            s.id::text AS workflow_id,
@@ -1062,37 +1128,28 @@ class ScheduleRepository:
         org_id: str,
         status: str | None = None,
         enabled: bool | None = None,
-        created_by: str | None = None,
-        include_daemon_created: bool = False,
         limit: int = 25,
         offset: int = 0,
         search: str | None = None,
         trigger_type: str | None = None,
+        *,
+        user_id: str | None = None,
     ) -> dict:
-        async with scoped_acquire(organization_id=org_id) as conn:
-            conditions = ["organization_id = $1::uuid"]
-            params: list[Any] = [org_id]
-            idx = 2
+        """List workflows owned by ``user_id`` in ``org_id``.
 
-            if created_by:
-                conditions.append(
-                    f"""(
-                        schedules.created_by = ${idx}::uuid
-                        OR (${idx + 1}::boolean AND (
-                            schedules.is_system
-                            OR EXISTS (
-                                SELECT 1 FROM users creator
-                                WHERE creator.id = schedules.created_by
-                                  AND (
-                                      creator.role = 'daemon'
-                                      OR creator.external_id LIKE 'daemon-service:%'
-                                  )
-                            )
-                        ))
-                    )"""
-                )
-                params.extend([created_by, include_daemon_created])
-                idx += 2
+        The owner predicate is unconditional; there is no creator or
+        daemon-created widening path. Membership in the organization is not
+        enough to see another user's workflow.
+        """
+        owner = resolve_workflow_user_scope(user_id)
+        async with scoped_acquire(user_id=owner, organization_id=org_id) as conn:
+            conditions = [
+                "organization_id = $1::uuid",
+                "user_id = $2::uuid",
+            ]
+            params: list[Any] = [org_id, owner]
+            idx = 3
+
             if status:
                 conditions.append(f"status = ${idx}")
                 params.append(status)
@@ -1131,15 +1188,7 @@ class ScheduleRepository:
 
             params.extend([limit, offset])
             rows = await conn.fetch(
-                f"""SELECT schedules.*,
-                           EXISTS (
-                               SELECT 1 FROM users creator
-                               WHERE creator.id = schedules.created_by
-                                 AND (
-                                     creator.role = 'daemon'
-                                     OR creator.external_id LIKE 'daemon-service:%'
-                                 )
-                           ) AS is_daemon_created
+                f"""SELECT schedules.*
                     FROM schedules
                     WHERE {where}
                     ORDER BY
@@ -1157,11 +1206,19 @@ class ScheduleRepository:
             }
 
     async def update_schedule(
-        self, schedule_id: str, org_id: str, *, requester_role: str | None = None, **fields,
+        self,
+        schedule_id: str,
+        org_id: str,
+        *,
+        requester_role: str | None = None,
+        user_id: str | None = None,
+        **fields,
     ) -> dict | None:
-        await self._check_system_schedule_protection(schedule_id, org_id, requester_role)
+        owner = resolve_workflow_user_scope(user_id)
+        if not is_valid_uuid(schedule_id):
+            return None
         if not fields:
-            return await self.get_schedule(schedule_id, org_id)
+            return await self.get_schedule(schedule_id, org_id, user_id=owner)
 
         if "sandbox_config" in fields:
             validate_sandbox_config_references(fields["sandbox_config"])
@@ -1194,11 +1251,12 @@ class ScheduleRepository:
         params.append(datetime.now(timezone.utc))
         idx += 1
 
-        params.extend([schedule_id, org_id])
-        async with scoped_acquire(organization_id=org_id) as conn:
+        params.extend([schedule_id, org_id, owner])
+        async with scoped_acquire(user_id=owner, organization_id=org_id) as conn:
             row = await conn.fetchrow(
                 f"""UPDATE schedules SET {", ".join(sets)}
                     WHERE id = ${idx}::uuid AND organization_id = ${idx + 1}::uuid
+                      AND user_id = ${idx + 2}::uuid
                     RETURNING *""",
                 *params,
             )
@@ -1206,22 +1264,30 @@ class ScheduleRepository:
 
     async def toggle_schedule(
         self, schedule_id: str, org_id: str, enabled: bool,
-        *, requester_role: str | None = None,
+        *, requester_role: str | None = None, user_id: str | None = None,
     ) -> dict | None:
         return await self.update_schedule(
-            schedule_id, org_id, requester_role=requester_role, enabled=enabled,
+            schedule_id, org_id,
+            requester_role=requester_role, user_id=user_id, enabled=enabled,
         )
 
-    async def delete_schedule(self, schedule_id: str, org_id: str) -> bool:
-        async with scoped_acquire(organization_id=org_id) as conn:
+    async def delete_schedule(
+        self, schedule_id: str, org_id: str, *, user_id: str | None = None
+    ) -> bool:
+        owner = resolve_workflow_user_scope(user_id)
+        if not is_valid_uuid(schedule_id):
+            return False
+        async with scoped_acquire(user_id=owner, organization_id=org_id) as conn:
             # System schedules cannot be deleted — only modified or disabled
             is_sys = await conn.fetchval(
                 (
                     "SELECT is_system FROM schedules "
-                    "WHERE id = $1::uuid AND organization_id = $2::uuid"
+                    "WHERE id = $1::uuid AND organization_id = $2::uuid "
+                    "AND user_id = $3::uuid"
                 ),
                 schedule_id,
                 org_id,
+                owner,
             )
             if is_sys:
                 raise ValueError("System schedules cannot be deleted. Disable it instead.")
@@ -1229,26 +1295,41 @@ class ScheduleRepository:
                 (
                     "DELETE FROM schedules "
                     "WHERE id = $1::uuid AND organization_id = $2::uuid "
+                    "AND user_id = $3::uuid "
                     "AND (is_system IS NOT TRUE)"
                 ),
                 schedule_id,
                 org_id,
+                owner,
             )
             return result == "DELETE 1"
 
     # ── Due schedules (called by daemon) ──────────────────────────────────
 
-    async def get_due_schedules(self, org_id: str | None = None) -> list[dict]:
-        """Return schedules whose next_run_at is in the past and are active."""
-        async with scoped_acquire(organization_id=org_id) as conn:
+    async def get_due_schedules(
+        self,
+        org_id: str | None = None,
+        *,
+        user_id: str | None = None,
+    ) -> list[dict]:
+        """Return this owner's due time-based workflows.
+
+        User-plane: scoped to the caller's user by construction, so the endpoint
+        that exposes it returns only the caller's own due workflows. A
+        cross-user sweep (the API-side system runner) uses the explicitly named
+        ``get_due_server_system_schedules`` system-plane method instead.
+        """
+        owner = resolve_workflow_user_scope(user_id)
+        async with scoped_acquire(user_id=owner, organization_id=org_id) as conn:
             conditions = [
                 "enabled = true",
                 "status = 'active'",
                 "trigger_type = 'schedule'",
                 "next_run_at <= now()",
+                "user_id = $1::uuid",
             ]
-            params: list[Any] = []
-            idx = 1
+            params: list[Any] = [owner]
+            idx = 2
 
             if org_id:
                 conditions.append(f"organization_id = ${idx}::uuid")
@@ -1261,6 +1342,40 @@ class ScheduleRepository:
                     ORDER BY next_run_at ASC
                     LIMIT 10""",
                 *params,
+            )
+            return [dict(r) for r in rows]
+
+    async def get_due_schedules_for_org_system(self, org_id: str) -> list[dict]:
+        """SYSTEM PLANE: every owner's due time-based workflow in one org.
+
+        The daemon scheduler must fire each user's own workflows, and the
+        user-scoped ``get_due_schedules`` cannot enumerate a whole org without
+        being a user. This named system-plane method is that enumeration: it
+        returns every due ``trigger_type='schedule'`` row in the org, each
+        carrying its ``user_id``. It deliberately excludes
+        ``execution_mode='server_side'`` rows (the API-process runner owns
+        those), so the daemon never double-fires a server-side built-in.
+
+        The daemon must then trigger each row as that row's owner (see
+        ``get_schedule_system`` + ``_trigger_schedule_execution``), never as the
+        org's service identity. Rows with a NULL ``user_id`` are legacy
+        org-global rows awaiting the per-user backfill; they are skipped rather
+        than handed to an arbitrary caller.
+        """
+        async with scoped_acquire(organization_id=org_id, role="daemon") as conn:
+            rows = await conn.fetch(
+                """SELECT * FROM schedules
+                   WHERE organization_id = $1::uuid
+                     AND enabled = true
+                     AND status = 'active'
+                     AND trigger_type = 'schedule'
+                     AND next_run_at <= now()
+                     AND user_id IS NOT NULL
+                     AND COALESCE(trigger_config->>'execution_mode', '')
+                         <> 'server_side'
+                   ORDER BY next_run_at ASC
+                   LIMIT 100""",
+                org_id,
             )
             return [dict(r) for r in rows]
 
@@ -1277,6 +1392,12 @@ class ScheduleRepository:
         others would never be recovered. Enumerating all due server-side system
         schedules keeps each org's maintenance from being starved by unrelated
         schedules ahead of it.
+
+        SYSTEM PLANE — the one sanctioned cross-user enumeration. It exists so
+        the API-side runner can reach every owner's server-side built-in; it is
+        not a user-facing read. Each returned row carries its ``user_id``, which
+        the runner must pass to ``mark_schedule_run`` / ``complete_run`` so the
+        trigger itself stays owner-scoped.
         """
         async with scoped_acquire(organization_id=None) as conn:
             rows = await conn.fetch(
@@ -1298,27 +1419,29 @@ class ScheduleRepository:
         title: str,
         org_id: str,
         *,
+        builtin_key: str | None = None,
         schedule_id: str | None = None,
     ) -> bool | None:
         """Return whether a built-in schedule has actionable work.
 
-        ``None`` means the schedule is not a known model-backed built-in and
-        should proceed through the normal generic trigger path.
+        The durable identity is ``schedules.builtin_key``. ``title`` is only a
+        transitional fallback for legacy rows seeded before migration 177 gave
+        them a key. ``None`` means the schedule is not a known model-backed
+        built-in and should proceed through the normal generic trigger path.
         """
-        if title == "Experience Compression":
+        key = builtin_key or _BUILTIN_WORK_TITLE_FALLBACK.get(title)
+        if key == "experience_compression":
             return await self.experience_compression_has_work(org_id)
-        if title == "Learning Extraction":
-            return await self.learning_extraction_has_work(org_id, schedule_id=schedule_id)
-        if title == "Memory Consolidation":
-            return False
-        if title == "Procedural Consolidation":
-            return await self.procedural_consolidation_has_work(org_id)
-        if title == "Memory Vitality Scoring":
-            return await self.memory_vitality_scoring_has_work(org_id)
-        if title == "Shadow Forget Scoring":
+        if key == "learning_extraction":
+            return await self.learning_extraction_has_work(
+                org_id, schedule_id=schedule_id
+            )
+        if key == "shadow_forget_scoring":
             return await self.shadow_forget_scoring_has_work(org_id)
-        if title == "Cognitive Planning":
-            return await self.cognitive_planning_has_work(org_id, schedule_id=schedule_id)
+        if key == "cognitive_planning":
+            return await self.cognitive_planning_has_work(
+                org_id, schedule_id=schedule_id
+            )
         return None
 
     async def experience_compression_has_work(self, org_id: str) -> bool:
@@ -1430,70 +1553,6 @@ class ScheduleRepository:
             )
         return int(memory_count or 0) > 0 or int(audit_pattern_count or 0) > 0
 
-    async def procedural_consolidation_has_work(self, org_id: str) -> bool:
-        """True when legacy procedural/skill entries need consolidation."""
-        async with scoped_acquire(organization_id=org_id) as conn:
-            count = await conn.fetchval(
-                """
-                WITH procedural_memories AS (
-                    SELECT id, lower(left(content, 160)) AS fingerprint
-                    FROM memories
-                    WHERE organization_id = $1::uuid
-                      AND deleted_at IS NULL
-                      AND COALESCE(lifecycle_stage, 'active') = 'active'
-                      AND (
-                          type = 'procedural'
-                          OR COALESCE(tags, '{}'::text[])
-                             && ARRAY[
-                                 'procedure', 'procedural', 'skill',
-                                 'daemon-task-procedure'
-                             ]::text[]
-                      )
-                      AND NOT (
-                          COALESCE(tags, '{}'::text[])
-                          && ARRAY['pinned', 'do_not_consolidate']::text[]
-                      )
-                ),
-                flagged_memories AS (
-                    SELECT COUNT(*) AS n
-                    FROM memories
-                    WHERE organization_id = $1::uuid
-                      AND deleted_at IS NULL
-                      AND COALESCE(lifecycle_stage, 'active') = 'active'
-                      AND COALESCE(tags, '{}'::text[])
-                          && ARRAY[
-                              'needs-merge', 'needs-archive',
-                              'needs-canonicalization'
-                          ]::text[]
-                ),
-                duplicate_memories AS (
-                    SELECT COUNT(*) AS n
-                    FROM (
-                        SELECT fingerprint
-                        FROM procedural_memories
-                        GROUP BY fingerprint
-                        HAVING COUNT(*) > 1
-                    ) dupes
-                ),
-                duplicate_skills AS (
-                    SELECT COUNT(*) AS n
-                    FROM (
-                        SELECT lower(name) AS name_key
-                        FROM skill_definitions
-                        WHERE organization_id = $1::uuid
-                          AND status NOT IN ('rejected', 'archived')
-                        GROUP BY lower(name)
-                        HAVING COUNT(*) > 1
-                    ) dupes
-                )
-                SELECT (SELECT n FROM flagged_memories)
-                     + (SELECT n FROM duplicate_memories)
-                     + (SELECT n FROM duplicate_skills)
-                """,
-                org_id,
-            )
-        return int(count or 0) > 0
-
     async def memory_vitality_scoring_has_work(self, org_id: str) -> bool:
         """True when a non-forgotten memory needs missing or stale vitality."""
         async with scoped_acquire(organization_id=org_id) as conn:
@@ -1546,14 +1605,14 @@ class ScheduleRepository:
         *,
         schedule_id: str | None = None,
     ) -> bool:
-        """True when cognitive fan-out has work it can actually process.
+        """True when cognitive planning has actionable work in this org.
 
-        The scheduled cognitive task is dispatched through the daemon's
-        per-user goal/rejection fan-out path.  Dispatcher-visible requests,
-        reviews, proposed definitions, and generic feedback are handled by
-        other loops; counting them here creates empty Cognitive Planning
-        requests that immediately discover ``targets=0``.  Keep this predicate
-        aligned with ``LucentDaemon._run_cognitive_planning_fanout``.
+        A request in ``rejection_processing`` or any plannable goal milestone
+        counts. Per-user built-in rows each run under their own owner's scope;
+        this predicate is org-wide, so a true result may wake a row whose owner
+        has no personal work — that pass discovers ``targets=0`` and returns
+        cleanly without creating anything. Dispatcher-visible requests, reviews,
+        proposed definitions, and generic feedback are handled by other loops.
         """
         async with scoped_acquire(organization_id=org_id) as conn:
             signal_count = await conn.fetchval(
@@ -1585,17 +1644,27 @@ class ScheduleRepository:
         force: bool = False,
         advance_schedule: bool = True,
         org_id: str | None = None,
+        user_id: str | None = None,
     ) -> dict | None:
         """Record a run and advance the schedule's next_run_at.
 
         Returns None if the schedule was already advanced (idempotency guard).
         Pass force=True to bypass the time check (e.g. manual trigger via API).
+
+        Owner-scoped: the schedule is selected and advanced with
+        ``user_id = <owner>``, so a trigger can never fire another user's
+        workflow even with a correct schedule id.
         """
-        async with scoped_acquire(organization_id=org_id) as conn:
+        owner = resolve_workflow_user_scope(user_id)
+        if not is_valid_uuid(schedule_id):
+            raise ValueError(f"Schedule {schedule_id} not found")
+        async with scoped_acquire(user_id=owner, organization_id=org_id) as conn:
             async with conn.transaction():
                 sched = await conn.fetchrow(
-                    "SELECT * FROM schedules WHERE id = $1::uuid FOR UPDATE",
+                    "SELECT * FROM schedules "
+                    "WHERE id = $1::uuid AND user_id = $2::uuid FOR UPDATE",
                     schedule_id,
+                    owner,
                 )
                 if not sched:
                     raise ValueError(f"Schedule {schedule_id} not found")
@@ -1655,51 +1724,89 @@ class ScheduleRepository:
                     """UPDATE schedules SET
                        last_run_at = $2, run_count = $3,
                        next_run_at = $4, status = $5, updated_at = $2
-                       WHERE id = $1::uuid""",
+                       WHERE id = $1::uuid AND user_id = $6::uuid""",
                     schedule_id,
                     now,
                     new_run_count,
                     next_run,
                     new_status,
+                    owner,
                 )
 
                 return dict(run)
 
     async def complete_run(
-        self, run_id: str, result: str | None = None, org_id: str | None = None
+        self,
+        run_id: str,
+        result: str | None = None,
+        org_id: str | None = None,
+        *,
+        user_id: str | None = None,
     ) -> dict | None:
-        async with scoped_acquire(organization_id=org_id) as conn:
+        owner = resolve_workflow_user_scope(user_id)
+        if not is_valid_uuid(run_id):
+            return None
+        async with scoped_acquire(user_id=owner, organization_id=org_id) as conn:
             row = await conn.fetchrow(
-                """UPDATE schedule_runs SET
+                """UPDATE schedule_runs sr SET
                    status = 'completed', completed_at = now(), result = $2
-                   WHERE id = $1::uuid RETURNING *""",
+                   FROM schedules s
+                   WHERE sr.id = $1::uuid
+                     AND s.id = sr.schedule_id
+                     AND s.user_id = $3::uuid
+                   RETURNING sr.*""",
                 run_id,
                 result,
+                owner,
             )
             return dict(row) if row else None
 
     async def fail_run(
-        self, run_id: str, error: str | None = None, org_id: str | None = None
+        self,
+        run_id: str,
+        error: str | None = None,
+        org_id: str | None = None,
+        *,
+        user_id: str | None = None,
     ) -> dict | None:
-        async with scoped_acquire(organization_id=org_id) as conn:
+        owner = resolve_workflow_user_scope(user_id)
+        if not is_valid_uuid(run_id):
+            return None
+        async with scoped_acquire(user_id=owner, organization_id=org_id) as conn:
             row = await conn.fetchrow(
-                """UPDATE schedule_runs SET
+                """UPDATE schedule_runs sr SET
                    status = 'failed', completed_at = now(), error = $2
-                   WHERE id = $1::uuid RETURNING *""",
+                   FROM schedules s
+                   WHERE sr.id = $1::uuid
+                     AND s.id = sr.schedule_id
+                     AND s.user_id = $3::uuid
+                   RETURNING sr.*""",
                 run_id,
                 error,
+                owner,
             )
             return dict(row) if row else None
 
     async def link_run_to_request(
-        self, run_id: str, request_id: str, org_id: str | None = None
+        self,
+        run_id: str,
+        request_id: str,
+        org_id: str | None = None,
+        *,
+        user_id: str | None = None,
     ) -> None:
         """Set the request_id on a schedule run after the request is created."""
-        async with scoped_acquire(organization_id=org_id) as conn:
+        owner = resolve_workflow_user_scope(user_id)
+        async with scoped_acquire(user_id=owner, organization_id=org_id) as conn:
             await conn.execute(
-                "UPDATE schedule_runs SET request_id = $2::uuid WHERE id = $1::uuid",
+                """UPDATE schedule_runs sr SET request_id = $2::uuid
+                   FROM schedules s
+                   WHERE sr.id = $1::uuid
+                     AND s.id = sr.schedule_id
+                     AND s.user_id = $3::uuid""",
                 run_id,
                 request_id,
+                owner,
             )
 
     # ── Run history ───────────────────────────────────────────────────────
@@ -1710,18 +1817,36 @@ class ScheduleRepository:
         limit: int = 25,
         offset: int = 0,
         org_id: str | None = None,
+        *,
+        user_id: str | None = None,
     ) -> dict:
-        async with scoped_acquire(organization_id=org_id) as conn:
+        owner = resolve_workflow_user_scope(user_id)
+        if not is_valid_uuid(schedule_id):
+            return {
+                "items": [],
+                "total_count": 0,
+                "offset": offset,
+                "limit": limit,
+                "has_more": False,
+            }
+        conditions = ["sr.schedule_id = $1::uuid", "s.user_id = $2::uuid"]
+        params: list[Any] = [schedule_id, owner]
+        if org_id:
+            conditions.append(f"s.organization_id = ${len(params) + 1}::uuid")
+            params.append(org_id)
+        join = "FROM schedule_runs sr JOIN schedules s ON s.id = sr.schedule_id"
+        where = " AND ".join(conditions)
+        async with scoped_acquire(user_id=owner, organization_id=org_id) as conn:
             count_row = await conn.fetchrow(
-                "SELECT COUNT(*) AS total FROM schedule_runs WHERE schedule_id = $1::uuid",
-                schedule_id,
+                f"SELECT COUNT(*) AS total {join} WHERE {where}",
+                *params,
             )
             total_count = count_row["total"] if count_row else 0
             rows = await conn.fetch(
-                """SELECT * FROM schedule_runs
-                   WHERE schedule_id = $1::uuid
-                   ORDER BY created_at DESC LIMIT $2 OFFSET $3""",
-                schedule_id,
+                f"""SELECT sr.* {join} WHERE {where}
+                    ORDER BY sr.created_at DESC
+                    LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}""",
+                *params,
                 limit,
                 offset,
             )
@@ -1737,21 +1862,23 @@ class ScheduleRepository:
         self,
         schedule_id: str,
         org_id: str,
-        created_by: str | None = None,
-        include_daemon_created: bool = False,
+        *,
+        user_id: str | None = None,
     ) -> dict | None:
-        """Load a schedule with its recent run history."""
+        """Load a workflow owned by ``user_id`` with its recent run history."""
+        owner = resolve_workflow_user_scope(user_id)
         sched = await self.get_schedule(
             schedule_id,
             org_id,
-            created_by=created_by,
-            include_daemon_created=include_daemon_created,
+            user_id=owner,
         )
         if not sched:
             return None
         # Pass org_id explicitly: list_runs() fails closed via scoped_acquire,
         # and MCP tool calls carry no ambient tenant scope to fall back on.
-        sched["runs"] = (await self.list_runs(schedule_id, org_id=org_id))["items"]
+        sched["runs"] = (
+            await self.list_runs(schedule_id, org_id=org_id, user_id=owner)
+        )["items"]
         return sched
 
     # ── Summary ───────────────────────────────────────────────────────────
@@ -1759,29 +1886,13 @@ class ScheduleRepository:
     async def get_summary(
         self,
         org_id: str,
-        created_by: str | None = None,
-        include_daemon_created: bool = False,
+        *,
+        user_id: str | None = None,
     ) -> dict:
-        async with scoped_acquire(organization_id=org_id) as conn:
-            creator_clause = ""
-            params = [org_id]
-            if created_by:
-                creator_clause = """
-                    AND (
-                        schedules.created_by = $2::uuid
-                        OR ($3::boolean AND (
-                            schedules.is_system
-                            OR EXISTS (
-                                SELECT 1 FROM users creator
-                                WHERE creator.id = schedules.created_by
-                                  AND (
-                                      creator.role = 'daemon'
-                                      OR creator.external_id LIKE 'daemon-service:%'
-                                  )
-                            )
-                        ))
-                    )"""
-                params.extend([created_by, include_daemon_created])
+        """Counts over the caller's own workflows only (owner + org)."""
+        owner = resolve_workflow_user_scope(user_id)
+        async with scoped_acquire(user_id=owner, organization_id=org_id) as conn:
+            params: list[Any] = [org_id, owner]
             row = await conn.fetchrow(
                 """SELECT
                    count(*) as total,
@@ -1799,8 +1910,9 @@ class ScheduleRepository:
                    count(*) FILTER (WHERE trigger_type = 'webhook') as webhook,
                    count(*) FILTER (WHERE trigger_type = 'manual') as manual,
                    count(*) FILTER (WHERE trigger_type = 'integration_event') as integration_event
-                         FROM schedules WHERE organization_id = $1::uuid"""
-                     + creator_clause,
+                         FROM schedules
+                         WHERE organization_id = $1::uuid
+                           AND user_id = $2::uuid""",
                      *params,
             )
             return dict(row)
@@ -1916,12 +2028,29 @@ class ScheduleRepository:
         )
         return dict(row) if row else {}
 
-    async def get_usable_schedule(self, schedule_id: str) -> dict | None:
-        """By-ID *usage* probe: the schedule must be cleared for this principal."""
+    async def get_usable_schedule(
+        self, schedule_id: str, org_id: str | None = None
+    ) -> dict | None:
+        """By-ID *usage* probe: the schedule must be cleared for this principal.
+
+        ``org_id`` is an explicit tenant boundary in the caller's SQL (defense in
+        depth over the clearance rewrite): a caller that names a workflow id from
+        another organization receives the same ``None`` as a nonexistent id.
+        """
         if not isinstance(self.pool, AuthorizedDatabasePool):
             raise TypeError("Schedule usage reads require an AuthorizedDatabasePool")
-        row = await self._authorized_fetchrow(
-            "SELECT sc.* FROM schedules sc WHERE id = $1::uuid",
-            schedule_id,
-        )
+        if not is_valid_uuid(schedule_id):
+            return None
+        if org_id:
+            row = await self._authorized_fetchrow(
+                "SELECT sc.* FROM schedules sc "
+                "WHERE sc.id = $1::uuid AND sc.organization_id = $2::uuid",
+                schedule_id,
+                org_id,
+            )
+        else:
+            row = await self._authorized_fetchrow(
+                "SELECT sc.* FROM schedules sc WHERE sc.id = $1::uuid",
+                schedule_id,
+            )
         return dict(row) if row else None
