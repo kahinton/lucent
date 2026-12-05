@@ -889,6 +889,20 @@ class ScheduleRepository:
         webhook_secret_hash: str | None = None,
         user_id: str | None = None,
     ) -> dict:
+        # Creation-time owner default. This is the one place ``created_by`` may
+        # stand in for the owner, and it is attribution — not widening. A caller
+        # creating a workflow supplies an explicit ``created_by`` naming its
+        # creator, and the creator owns the row they create, so deriving the
+        # owner from it records who the row already belongs to rather than
+        # granting access to anyone else's work. No read path (`get`, `list`,
+        # `update`, `delete`, run history, due discovery) consults ``created_by``
+        # for scope; they all remain fail-closed through
+        # ``resolve_workflow_user_scope``. A caller that names neither ``user_id``
+        # nor ``created_by`` has no identifiable owner and still fails loudly
+        # below — e.g. a system-originated webhook with no creator at all must
+        # not have one invented for it.
+        if user_id is None and created_by is not None and str(created_by).strip():
+            user_id = str(created_by)
         owner = resolve_workflow_user_scope(user_id)
         created_by = created_by or owner
         validate_sandbox_config_references(sandbox_config)
@@ -1361,19 +1375,34 @@ class ScheduleRepository:
         org's service identity. Rows with a NULL ``user_id`` are legacy
         org-global rows awaiting the per-user backfill; they are skipped rather
         than handed to an arbitrary caller.
+
+        Rows owned by a daemon identity are skipped as well. A daemon is never
+        a human owner, and such a row cannot be triggered consistently: the
+        trigger resolves one owner for the run context while the run bookkeeping
+        is owner-scoped, so a daemon-owned row would resolve a human for the
+        context and then fail to find its own row. Skipping is the only
+        consistent treatment — it is the same predicate the seeding paths use
+        (``role <> 'daemon'``), so the two can never disagree.
         """
         async with scoped_acquire(organization_id=org_id, role="daemon") as conn:
             rows = await conn.fetch(
-                """SELECT * FROM schedules
-                   WHERE organization_id = $1::uuid
-                     AND enabled = true
-                     AND status = 'active'
-                     AND trigger_type = 'schedule'
-                     AND next_run_at <= now()
-                     AND user_id IS NOT NULL
-                     AND COALESCE(trigger_config->>'execution_mode', '')
+                """SELECT s.* FROM schedules s
+                   WHERE s.organization_id = $1::uuid
+                     AND s.enabled = true
+                     AND s.status = 'active'
+                     AND s.trigger_type = 'schedule'
+                     AND s.next_run_at <= now()
+                     AND s.user_id IS NOT NULL
+                     AND COALESCE(s.trigger_config->>'execution_mode', '')
                          <> 'server_side'
-                   ORDER BY next_run_at ASC
+                     AND EXISTS (
+                         SELECT 1 FROM users u
+                         WHERE u.id = s.user_id
+                           AND u.role <> 'daemon'
+                           AND COALESCE(u.external_id, '')
+                               NOT LIKE 'daemon-service:%'
+                     )
+                   ORDER BY s.next_run_at ASC
                    LIMIT 100""",
                 org_id,
             )

@@ -11,6 +11,7 @@ import json
 import os
 from datetime import UTC, datetime
 from typing import Any
+from uuid import UUID
 
 import asyncpg
 
@@ -200,13 +201,35 @@ async def execute_stale_task_reaper_schedule(
     schedule_id = str(sched["id"])
     org_id = str(sched["organization_id"])
     # Owner-scoped trigger (migration 177). A built-in workflow belongs to one
-    # user; a legacy org-global row has no owner until the backfill runs, and
-    # must not be fired org-wide. Skip it rather than widening the trigger.
+    # user; a row with no owner must not be fired org-wide. Skip it rather than
+    # widening the trigger.
     owner = str(sched["user_id"]) if sched.get("user_id") else None
     if owner is None:
+        # The system organization is excluded from the per-user backfill by
+        # design: it holds instance secrets only, has no daemon-service identity
+        # and therefore no possible owner. Its reaper row is expected to stay
+        # ownerless — describing it as a pending backfill would be wrong.
+        from lucent.builtin_definitions import SYSTEM_ORG_NAME
+        from lucent.db.organization import OrganizationRepository
+
+        org = await OrganizationRepository(pool).get_by_id(
+            UUID(org_id)
+        )
+        if org and org.get("name") == SYSTEM_ORG_NAME:
+            logger.debug(
+                "Skipping system workflow %s in %s; the system organization is "
+                "excluded from per-user ownership by design.",
+                schedule_id,
+                SYSTEM_ORG_NAME,
+            )
+            return {
+                "schedule": sched,
+                "skipped": True,
+                "reason": "excluded_by_design",
+            }
         logger.warning(
-            "Skipping legacy org-global system workflow %s (no user_id); "
-            "the per-user backfill has not assigned an owner yet.",
+            "Skipping system workflow %s (no user_id); the row has no owner and "
+            "cannot be triggered until it is assigned one.",
             schedule_id,
         )
         return {"schedule": sched, "skipped": True, "reason": "no_owner"}

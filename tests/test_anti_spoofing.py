@@ -790,7 +790,7 @@ class TestTaskWriteOwnership:
             )
             payload = json.loads(result)
             assert "error" in payload
-            assert "not found" in payload["error"].lower()
+            assert "is a different task's id" in payload["error"].lower()
         finally:
             set_current_user(None)
 

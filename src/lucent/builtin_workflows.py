@@ -460,9 +460,10 @@ async def ensure_builtin_workflows_for_org(
     """Seed every active human user in an organization.
 
     Provided for the backfill task so it reuses this service instead of writing
-    a second implementation. Skips the daemon-service identity, which is
-    infrastructure rather than a person and must not collect a human's
-    per-user built-in copies.
+    a second implementation. Skips every daemon identity — the
+    ``daemon-service:*`` account and any other ``role='daemon'`` user such as a
+    remote-engine agent — because a daemon is infrastructure rather than a
+    person and must not collect a human's per-user built-in copies.
     """
     org = str(organization_id)
     if pool is None:
@@ -488,12 +489,17 @@ async def ensure_builtin_workflows_for_org(
 
 
 async def _active_human_user_ids(conn: Any, organization_id: str) -> list[str]:
+    # A daemon identity is never a human owner: the role excludes every daemon
+    # account (including remote-engine identities such as
+    # ``remote-agent+<target>@lucent.local``), and the external_id prefix keeps
+    # older ``daemon-service:*`` rows out even if their role ever drifts.
     rows = await conn.fetch(
         """
         SELECT id
         FROM users
         WHERE organization_id = $1::uuid
           AND is_active = true
+          AND role <> 'daemon'
           AND COALESCE(external_id, '') NOT LIKE 'daemon-service:%'
         ORDER BY created_at
         """,

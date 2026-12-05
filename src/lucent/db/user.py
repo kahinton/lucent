@@ -91,9 +91,14 @@ class UserRepository:
                 # Seed this user's own copy of the built-in workflow set in the
                 # same transaction as the user row. If seeding fails the insert
                 # rolls back too, so a user is never left created but silently
-                # unseeded. The daemon-service identity is infrastructure, not a
-                # person: it must not collect a human's per-user copies.
-                if not str(external_id).startswith("daemon-service:"):
+                # unseeded. A daemon identity is infrastructure, not a person:
+                # neither the daemon-service account nor a daemon-role identity
+                # (e.g. ``remote-agent:<target>``) may collect a human's
+                # per-user copies — such a row can never be triggered, because
+                # due discovery scopes every run to a human owner.
+                if str(role) != "daemon" and not str(external_id).startswith(
+                    "daemon-service:"
+                ):
                     from lucent.builtin_workflows import ensure_builtin_workflows
 
                     await ensure_builtin_workflows(

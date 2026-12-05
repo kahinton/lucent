@@ -113,6 +113,7 @@ _SQL_ORGS_WITH_USERS = """
 SELECT DISTINCT organization_id
 FROM users
 WHERE is_active = true
+  AND role <> 'daemon'
   AND COALESCE(external_id, '') NOT LIKE 'daemon-service:%'
 ORDER BY organization_id
 """
@@ -122,6 +123,7 @@ SELECT id, organization_id, email, role
 FROM users
 WHERE organization_id = $1::uuid
   AND is_active = true
+  AND role <> 'daemon'
   AND COALESCE(external_id, '') NOT LIKE 'daemon-service:%'
 ORDER BY created_at
 """

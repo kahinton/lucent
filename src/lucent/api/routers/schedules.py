@@ -3,7 +3,6 @@
 import json
 import logging
 from datetime import datetime, timezone
-from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
@@ -77,25 +76,21 @@ async def _require_model_access(pool, model_id: str, user: AuthenticatedUser) ->
         raise HTTPException(403, "Model is not available to this user")
 
 
-async def _schedule_owner_context(
-    pool,
-    sched: dict,
-    fallback_user: AuthenticatedUser | None,
-) -> tuple[str, str]:
+async def _schedule_owner_context(pool, sched: dict) -> tuple[str, str]:
     """Return (owner_user_id, owner_role) for work created by a schedule.
 
     Per-user model (migration 177): a workflow row's ``user_id`` **is** its
-    owner, so work the daemon triggers on a user's behalf is attributed to that
-    human rather than to the daemon-service identity. ``created_by`` is only a
-    fallback for legacy rows that predate the owner column, and a daemon creator
-    then falls back to the triggering human / the org's human owner — never to
-    the service account.
+    owner, and it is the only owner this function returns. The caller passes
+    that same id to ``mark_schedule_run``, which scopes its UPDATE by it, so
+    the context and the bookkeeping can never disagree — resolving one owner
+    while updating another is exactly how a valid row produced a 500.
+
+    Rows with no owner are legacy org-global rows the backfill quarantines;
+    they are not triggerable. A daemon-owned row is reported with role
+    ``daemon`` so the caller refuses it rather than attributing work to a
+    service identity.
     """
-    owner_id = str(
-        sched.get("user_id")
-        or sched.get("created_by")
-        or (fallback_user.id if fallback_user else "")
-    )
+    owner_id = str(sched.get("user_id") or "")
     if not owner_id:
         raise RuntimeError("Workflow has no owner user to create request work")
     try:
@@ -103,21 +98,11 @@ async def _schedule_owner_context(
 
         owner = await UserRepository(pool).get_by_id(owner_id)
         if owner and owner.get("role"):
-            owner_ext = owner.get("external_id") or ""
-            owner_is_daemon = (
-                owner.get("role") == "daemon"
-                or owner_ext.startswith("daemon-service:")
-            )
-            if owner_is_daemon:
-                if fallback_user is not None and not _is_daemon_user(fallback_user):
-                    return str(fallback_user.id), str(fallback_user.role)
-                from lucent.db.user import UserRepository
-
-                human_owner = await UserRepository(pool).get_first_non_daemon_owner(
-                    UUID(str(sched.get("organization_id"))),
-                )
-                if human_owner:
-                    return str(human_owner["id"]), str(human_owner["role"] or "member")
+            external_id = str(owner.get("external_id") or "")
+            if str(owner["role"]) == "daemon" or external_id.startswith(
+                "daemon-service:"
+            ):
+                return owner_id, "daemon"
             return owner_id, str(owner["role"])
     except Exception:
         logger.debug("Failed to resolve schedule owner %s", owner_id, exc_info=True)
@@ -674,8 +659,10 @@ async def _trigger_schedule_execution(
 
     # The workflow row's owner is the effective user for every downstream
     # operation (run bookkeeping, request/task creation, model/agent access).
-    # Resolve it *before* the run is recorded so the run is owner-scoped too.
-    owner_user_id, owner_role = await _schedule_owner_context(pool, sched, user)
+    # Resolve it *before* the run is recorded so the run is owner-scoped too,
+    # and never substitute a different user: the id below is the id its row is
+    # updated by.
+    owner_user_id, owner_role = await _schedule_owner_context(pool, sched)
 
     trigger_type = sched.get("trigger_type") or "schedule"
     if advance_schedule is None:
@@ -699,6 +686,16 @@ async def _trigger_schedule_execution(
     interaction_actions = [
         a for a in actions if a.get("action_type") == "user_interaction"
     ]
+
+    if owner_role == "daemon":
+        # Server-side workflows above run in-process and create no request work,
+        # so they are unaffected. Everything below materializes requests/tasks
+        # as the owner; a daemon identity is never a human owner, and the due
+        # enumerator already skips such rows. Refusing here keeps work out of a
+        # service account instead of silently re-attributing it to someone else.
+        raise HTTPException(
+            409, "Workflow is owned by a daemon identity and cannot be triggered"
+        )
 
     run = await sched_repo.mark_schedule_run(
         schedule_id,
