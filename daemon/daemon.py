@@ -283,8 +283,6 @@ SCHEDULER_CHECK_SECONDS = runtime_settings.daemon_scheduler_check_seconds()
 # Time-based intervals for independent loops (derive defaults from cycle-count configs)
 AUTONOMIC_MINUTES = runtime_settings.daemon_autonomic_minutes()
 LEARNING_MINUTES = runtime_settings.daemon_learning_minutes()
-# Daily experience compression: runs once per day (default 1440 minutes = 24 hours)
-COMPRESSION_MINUTES = runtime_settings.daemon_compression_minutes()
 
 # Approval flow: when enabled, tasks go to needs-review before completing.
 # When disabled, tasks complete immediately after successful execution.
@@ -417,7 +415,6 @@ def _refresh_config_from_runtime_settings() -> None:
     global WORKER_MIN_WARM, WORKER_IDLE_SECONDS, WORKER_RECONCILE_SECONDS
     global DISPATCH_POLL_SECONDS
     global SCHEDULER_CHECK_SECONDS, AUTONOMIC_MINUTES, LEARNING_MINUTES
-    global COMPRESSION_MINUTES
     global REQUIRE_APPROVAL
     global REQUEST_REVIEW_AGENT_TYPE, REQUEST_REVIEW_FALLBACK_AGENT_TYPE
     global REQUEST_REVIEW_MODEL, ALLOW_GIT_COMMIT, ALLOW_GIT_PUSH, MCP_URL
@@ -441,7 +438,6 @@ def _refresh_config_from_runtime_settings() -> None:
     SCHEDULER_CHECK_SECONDS = runtime_settings.daemon_scheduler_check_seconds()
     AUTONOMIC_MINUTES = runtime_settings.daemon_autonomic_minutes()
     LEARNING_MINUTES = runtime_settings.daemon_learning_minutes()
-    COMPRESSION_MINUTES = runtime_settings.daemon_compression_minutes()
     REQUIRE_APPROVAL = runtime_settings.completion_human_approval_required()
     REQUEST_REVIEW_AGENT_TYPE = runtime_settings.request_review_agent_type()
     REQUEST_REVIEW_FALLBACK_AGENT_TYPE = runtime_settings.request_review_fallback_agent_type()

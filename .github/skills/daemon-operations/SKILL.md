@@ -161,7 +161,7 @@ The interval is the **pause between cycles**, not cycle duration. Actual time be
 
 ### Memory Cleanup Triggers
 
-The autonomic layer runs every `AUTONOMIC_INTERVAL` (8) cycles and dispatches the `memory` sub-agent for maintenance. Learning extraction runs every `LEARNING_INTERVAL` (16) cycles.
+The autonomic layer no longer dispatches the `memory` sub-agent for maintenance — technical memory consolidation is retired. Learning extraction runs every `LEARNING_INTERVAL` (16) cycles.
 
 If memories are growing too fast:
 1. Check if `daemon-result` memories are being created but never consolidated

@@ -55,9 +55,7 @@ async def _make_due(db_pool, schedule_id):
 
 
 BUILT_IN_MODEL_BACKED_SCHEDULES = [
-    ("Experience Compression", "memory"),
     ("Learning Extraction", "reflection"),
-    ("Shadow Forget Scoring", "memory"),
     ("Cognitive Planning", "planning"),
 ]
 
@@ -107,25 +105,7 @@ async def _insert_positive_candidate(
     user_id: str,
 ) -> None:
     async with db_pool.acquire() as conn:
-        if schedule_title == "Experience Compression":
-            yesterday = datetime.now(timezone.utc) - timedelta(days=1)
-            await conn.execute(
-                """
-                INSERT INTO memories (
-                    username, type, content, tags, organization_id, user_id,
-                    created_at, updated_at
-                )
-                VALUES (
-                    (SELECT COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), id::text)
-                     FROM users WHERE id = $2::uuid), 'experience', 'older experience',
-                    ARRAY[]::text[], $1::uuid, $2::uuid, $3, $3
-                )
-                """,
-                org_id,
-                user_id,
-                yesterday,
-            )
-        elif schedule_title == "Learning Extraction":
+        if schedule_title == "Learning Extraction":
             await conn.execute(
                 """
                 INSERT INTO memories (
@@ -135,21 +115,6 @@ async def _insert_positive_candidate(
                     (SELECT COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), id::text)
                      FROM users WHERE id = $2::uuid), 'experience', 'validated daemon result',
                     ARRAY['daemon-result', 'validated']::text[], $1::uuid, $2::uuid
-                )
-                """,
-                org_id,
-                user_id,
-            )
-        elif schedule_title == "Shadow Forget Scoring":
-            await conn.execute(
-                """
-                INSERT INTO memories (
-                    username, type, content, tags, organization_id, user_id
-                )
-                VALUES (
-                    (SELECT COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), id::text)
-                     FROM users WHERE id = $2::uuid), 'experience', 'needs shadow score',
-                    ARRAY[]::text[], $1::uuid, $2::uuid
                 )
                 """,
                 org_id,
@@ -1534,13 +1499,21 @@ class TestBuiltInScheduleEligibility:
                 "DELETE FROM memories WHERE organization_id = $1::uuid", org_id
             )
 
-        assert await repo.experience_compression_has_work(org_id) is False
         assert await repo.learning_extraction_has_work(org_id) is False
         assert await repo.memory_vitality_scoring_has_work(org_id) is False
-        assert await repo.shadow_forget_scoring_has_work(org_id) is False
         assert await repo.cognitive_planning_has_work(org_id) is False
-        # Unknown/removed built-ins have no work gate at all (None), so the
-        # generic trigger path — not a skip — applies.
+        # The retired built-ins have no work gate (or gate method) at all, so
+        # the generic trigger path — not a skip — applies to them.
+        assert not hasattr(repo, "experience_compression_has_work")
+        assert not hasattr(repo, "shadow_forget_scoring_has_work")
+        assert (
+            await repo.built_in_schedule_has_work("Experience Compression", org_id)
+            is None
+        )
+        assert (
+            await repo.built_in_schedule_has_work("Shadow Forget Scoring", org_id)
+            is None
+        )
         assert await repo.built_in_schedule_has_work("Memory Consolidation", org_id) is None
 
     async def test_cognitive_planning_ignores_nonterminal_request_activity(
@@ -1687,7 +1660,6 @@ class TestBuiltInScheduleEligibility:
         repo,
         db_pool,
         test_user,
-        monkeypatch,
         schedule_title,
         agent_type,
     ):
@@ -1696,8 +1668,6 @@ class TestBuiltInScheduleEligibility:
 
         org_id = str(test_user["organization_id"])
         user_id = str(test_user["id"])
-        if schedule_title == "Shadow Forget Scoring":
-            monkeypatch.setenv("LUCENT_SHADOW_FORGET_ENABLED", "true")
         await _insert_positive_candidate(db_pool, schedule_title, org_id, user_id)
         await _insert_agent_definition(db_pool, org_id, user_id, agent_type)
 
@@ -1890,45 +1860,31 @@ class TestBuiltInScheduleEligibility:
         assert result["request"]["created_by"] == test_user["id"]
         assert result["tasks"][0]["requesting_user_id"] == test_user["id"]
 
-    async def test_shadow_forget_positive_requires_feature_flag(
-        self,
-        repo,
-        db_pool,
-        test_user,
-        monkeypatch,
+    async def test_retired_builtin_work_checks_are_gone(
+        self, repo, test_organization
     ):
-        org_id = str(test_user["organization_id"])
-        user_id = str(test_user["id"])
-        await _insert_positive_candidate(db_pool, "Shadow Forget Scoring", org_id, user_id)
-
-        monkeypatch.delenv("LUCENT_SHADOW_FORGET_ENABLED", raising=False)
-        assert await repo.shadow_forget_scoring_has_work(org_id) is False
-
-        monkeypatch.setenv("LUCENT_SHADOW_FORGET_ENABLED", "true")
-        assert await repo.shadow_forget_scoring_has_work(org_id) is True
-
-    async def test_experience_compression_positive_candidate(self, repo, db_pool, test_user):
-        org_id = str(test_user["organization_id"])
-        yesterday = datetime.now(timezone.utc) - timedelta(days=1)
-        async with db_pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO memories (
-                    username, type, content, tags, organization_id, user_id,
-                    created_at, updated_at
-                )
-                VALUES (
-                    (SELECT COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), id::text)
-                     FROM users WHERE id = $2::uuid), 'experience', 'older experience',
-                    ARRAY[]::text[], $1::uuid, $2::uuid, $3, $3
-                )
-                """,
+        """Experience Compression and Shadow Forget Scoring are no longer
+        dispatchable built-ins: their gate methods and keyed dispatch are gone.
+        """
+        org_id = str(test_organization["id"])
+        assert not hasattr(repo, "experience_compression_has_work")
+        assert not hasattr(repo, "shadow_forget_scoring_has_work")
+        assert (
+            await repo.built_in_schedule_has_work(
+                "Experience Compression",
                 org_id,
-                str(test_user["id"]),
-                yesterday,
+                builtin_key="experience_compression",
             )
-
-        assert await repo.experience_compression_has_work(org_id) is True
+            is None
+        )
+        assert (
+            await repo.built_in_schedule_has_work(
+                "Shadow Forget Scoring",
+                org_id,
+                builtin_key="shadow_forget_scoring",
+            )
+            is None
+        )
 
     async def test_learning_extraction_positive_candidate(self, repo, db_pool, test_user):
         org_id = str(test_user["organization_id"])
@@ -1973,12 +1929,12 @@ class TestBuiltInScheduleEligibility:
         from lucent.api.routers.schedules import trigger_now
 
         sched = await repo.create_schedule(
-            title="Experience Compression",
+            title="Learning Extraction",
             org_id=str(test_user["organization_id"]),
             schedule_type="interval",
             interval_seconds=3600,
-            description="compress experiences",
-            agent_type="memory",
+            description="extract lessons",
+            agent_type="reflection",
             created_by=str(test_user["id"]),
         )
         user = CurrentUser(
@@ -1995,7 +1951,7 @@ class TestBuiltInScheduleEligibility:
         assert result["event"] == {
             "event_type": "schedule.skipped",
             "schedule_id": str(sched["id"]),
-            "schedule_name": "Experience Compression",
+            "schedule_name": "Learning Extraction",
             "reason": "no_eligible_work",
             "candidate_count": 0,
         }
@@ -2023,46 +1979,18 @@ class TestBuiltInScheduleEligibility:
 
         org_id = str(test_user["organization_id"])
         user_id = str(test_user["id"])
-        yesterday = datetime.now(timezone.utc) - timedelta(days=1)
-        async with db_pool.acquire() as conn:
-            await conn.execute(
-                """
-                INSERT INTO memories (
-                    username, type, content, tags, organization_id, user_id,
-                    created_at, updated_at
-                )
-                VALUES (
-                    (SELECT COALESCE(NULLIF(display_name, ''), NULLIF(email, ''), id::text)
-                     FROM users WHERE id = $2::uuid), 'experience', 'older experience to compress',
-                    ARRAY[]::text[], $1::uuid, $2::uuid, $3, $3
-                )
-                """,
-                org_id,
-                user_id,
-                yesterday,
-            )
-            await conn.execute(
-                """
-                INSERT INTO agent_definitions (
-                    name, description, content, status, scope,
-                    organization_id, created_by, owner_user_id
-                )
-                VALUES (
-                    'memory', 'test memory agent', 'agent content', 'active', 'instance',
-                    $1::uuid, $2::uuid, $2::uuid
-                )
-                """,
-                org_id,
-                user_id,
-            )
+        await _insert_positive_candidate(
+            db_pool, "Learning Extraction", org_id, user_id
+        )
+        await _insert_agent_definition(db_pool, org_id, user_id, "reflection")
 
         sched = await repo.create_schedule(
-            title="Experience Compression",
+            title="Learning Extraction",
             org_id=org_id,
             schedule_type="interval",
             interval_seconds=3600,
-            description="compress experiences",
-            agent_type="memory",
+            description="extract lessons",
+            agent_type="reflection",
             created_by=user_id,
         )
         user = CurrentUser(

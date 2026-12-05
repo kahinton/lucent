@@ -1128,7 +1128,7 @@ eligibility check finds no candidates:
   "skipped": true,
   "event": {
     "event_type": "schedule.skipped",
-    "schedule_name": "Experience Compression",
+    "schedule_name": "Learning Extraction",
     "reason": "no_eligible_work",
     "candidate_count": 0
   }

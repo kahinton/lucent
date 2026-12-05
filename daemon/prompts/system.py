@@ -72,47 +72,6 @@ LEARNING_EXTRACTION_PROMPT = (
     "- Skip runtime heartbeat or telemetry records if any legacy records are still present."
 )
 
-EXPERIENCE_COMPRESSION_PROMPT = (
-    "Compress experience memories into daily digests.\n\n"
-    "## Process\n\n"
-    "1. Search for experience memories that are NOT tagged 'daily-digest' "
-    "and not runtime heartbeat/telemetry records (use search_memories with type='experience', limit=50).\n\n"
-    "2. Group the results by date (use the created_at or updated_at field). "
-    "Skip memories from today - only compress older ones.\n\n"
-    "3. For each date that has 2+ experience memories:\n"
-    "   a. Write a concise narrative digest of what happened that day. "
-    "Include: what was worked on, key decisions made, outcomes, who was involved.\n"
-    "   b. Create ONE experience memory tagged 'daily-digest' with the date in the content title. "
-    "Format: '## Daily Digest - YYYY-MM-DD\\n\\n<narrative>'\n"
-    "   c. Delete the individual experience memories that were merged into the digest.\n\n"
-    "4. For dates with only 1 experience memory, just tag it 'daily-digest' to prevent "
-    "reprocessing. Don't create a new memory for a single entry.\n\n"
-    "## Rules\n"
-    "- Each day gets AT MOST one digest memory.\n"
-    "- If a daily digest already exists for a date, update it instead of creating a new one.\n"
-    "- If multiple digest candidates exist for one date, keep the highest-vitality digest as canonical "
-    "(missing vitality_score = 0.5) and absorb lower-vitality fragments into it.\n"
-    "- The narrative should be practical: what happened and why it matters, not raw logs.\n"
-    "- Compression reduces repetition, not information: never drop a distinct durable fact\n"
-    "  to satisfy a count target.\n"
-    "- Keep digests concise - aim for 200-500 words per day, not a transcript.\n"
-    "- NEVER touch memories tagged 'pinned' or 'do_not_consolidate'."
-)
-
-SHADOW_FORGET_SCORING_PROMPT = (
-    "Run Candidate-A Graph-Centrality Pruning in SHADOW MODE.\n\n"
-    "Required actions:\n"
-    "1. Call compute_shadow_forget_scores with strategy='gcp-v1' and batch_size=500.\n"
-    "2. Confirm all writes are sidecar-only in memory_shadow_scores.\n"
-    "3. Report the five comparison metrics from the run:\n"
-    "   - top-K agreement\n"
-    "   - orphan reclaim\n"
-    "   - load-bearing protection\n"
-    "   - LDR edges-at-risk\n"
-    "   - compute overhead\n"
-    "4. Do NOT mutate vitality_score, lifecycle_stage, search ranking, or memory content."
-)
-
 
 async def build_cognitive_prompt(
     *,

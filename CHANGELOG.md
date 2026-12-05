@@ -36,6 +36,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   - Resolution is best-effort and tenant-scoped; an unresolved request keeps the
     previous badge and shows no chain.
 
+### Removed
+
+- **Experience Compression and Shadow Forget Scoring are no longer built-in
+  workflows.** The per-user built-in set is now Cognitive Planning and Learning
+  Extraction. New installs and user creation seed only those two, and the
+  scheduler no longer dispatches either retired workflow. Their
+  `daemon.compression_minutes`, `daemon.shadow_forget_scoring_minutes`, and
+  `daemon.shadow_forget_offset_minutes` settings are gone with them. The
+  shadow-forgetting sidecar, its feature flag, and the LDR observation path on
+  memory delete are unchanged.
+
 ### Fixed
 
 - **Live request progress boxes reloaded on every refresh.**

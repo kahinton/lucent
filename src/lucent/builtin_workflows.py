@@ -38,8 +38,7 @@ Canonical definitions
 The workflow prompts are not copied into this module. They are resolved at
 seed time from their existing authoritative locations:
 
-* ``daemon.prompts.system`` for the Learning Extraction, Experience
-  Compression, and Shadow Forget Scoring prompts;
+* ``daemon.prompts.system`` for the Learning Extraction prompt;
 * ``daemon/prompts/cognitive.md`` plus :data:`COGNITIVE_CYCLE_INSTRUCTION` for
   Cognitive Planning.
 
@@ -67,8 +66,6 @@ logger = get_logger("builtin_workflows")
 BUILTIN_WORKFLOW_KEYS: tuple[str, ...] = (
     "cognitive_planning",
     "learning_extraction",
-    "experience_compression",
-    "shadow_forget_scoring",
 )
 
 # Appended to the raw cognitive.md prompt. Kept here so both the per-user
@@ -212,41 +209,6 @@ def builtin_workflow_definitions(
             )
             * 60,
             prompt_attribute="LEARNING_EXTRACTION_PROMPT",
-        ),
-        BuiltinWorkflowDefinition(
-            key="experience_compression",
-            title="Experience Compression",
-            description=(
-                "Daily compression of granular experience memories into "
-                "concise daily digests. Short-circuits with schedule.skipped "
-                "when there are no eligible experience memories before today."
-            ),
-            agent_type="memory",
-            schedule_type="cron",
-            cron_expression="0 4 * * *",
-            prompt_attribute="EXPERIENCE_COMPRESSION_PROMPT",
-        ),
-        BuiltinWorkflowDefinition(
-            key="shadow_forget_scoring",
-            title="Shadow Forget Scoring",
-            description=(
-                "Run Candidate-A graph-centrality pruning as shadow-only "
-                "scoring. Writes sidecar rows and emits comparison metrics "
-                "only. Short-circuits with schedule.skipped when shadow "
-                "forgetting is disabled or no memories need fresh sidecar "
-                "scores."
-            ),
-            agent_type="memory",
-            schedule_type="interval",
-            interval_seconds=settings.daemon_shadow_forget_scoring_minutes(
-                organization_id=org
-            )
-            * 60,
-            startup_offset_seconds=settings.daemon_shadow_forget_offset_minutes(
-                organization_id=org
-            )
-            * 60,
-            prompt_attribute="SHADOW_FORGET_SCORING_PROMPT",
         ),
     )
 

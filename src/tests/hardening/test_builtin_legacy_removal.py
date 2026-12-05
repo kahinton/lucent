@@ -71,9 +71,7 @@ def test_has_work_returns_none_for_unknown_builtin():
 @pytest.mark.parametrize(
     "key, method",
     [
-        ("experience_compression", "experience_compression_has_work"),
         ("learning_extraction", "learning_extraction_has_work"),
-        ("shadow_forget_scoring", "shadow_forget_scoring_has_work"),
         ("cognitive_planning", "cognitive_planning_has_work"),
     ],
 )
@@ -84,3 +82,18 @@ def test_every_seeded_builtin_key_is_dispatchable(key, method):
 
     assert key in BUILTIN_WORKFLOW_KEYS
     assert hasattr(ScheduleRepository, method)
+
+
+def test_retired_compression_and_shadow_scoring_are_gone():
+    """Experience Compression and Shadow Forget Scoring are no longer built-ins."""
+    from lucent.builtin_workflows import BUILTIN_WORKFLOW_KEYS
+    from lucent.db.schedules import ScheduleRepository
+
+    assert set(BUILTIN_WORKFLOW_KEYS) == {
+        "cognitive_planning",
+        "learning_extraction",
+    }
+    assert "experience_compression" not in BUILTIN_WORKFLOW_KEYS
+    assert "shadow_forget_scoring" not in BUILTIN_WORKFLOW_KEYS
+    assert not hasattr(ScheduleRepository, "experience_compression_has_work")
+    assert not hasattr(ScheduleRepository, "shadow_forget_scoring_has_work")

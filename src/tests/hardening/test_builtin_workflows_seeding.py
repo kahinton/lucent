@@ -103,6 +103,16 @@ async def _rows_for(pool, org_id: uuid.UUID, user_id: uuid.UUID) -> list[dict]:
     ]
 
 
+def test_builtin_catalog_is_exactly_two_workflows():
+    """The seeded per-user set is Cognitive Planning + Learning Extraction."""
+    assert set(BUILTIN_WORKFLOW_KEYS) == {
+        "cognitive_planning",
+        "learning_extraction",
+    }
+    assert "experience_compression" not in BUILTIN_WORKFLOW_KEYS
+    assert "shadow_forget_scoring" not in BUILTIN_WORKFLOW_KEYS
+
+
 @pytest.mark.asyncio
 async def test_one_row_per_builtin(pool, org):
     user = await _add_user(pool, org)

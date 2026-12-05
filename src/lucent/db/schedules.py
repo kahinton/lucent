@@ -630,8 +630,6 @@ def compute_next_run_at(
 _BUILTIN_WORK_TITLE_FALLBACK: dict[str, str] = {
     "Cognitive Planning": "cognitive_planning",
     "Learning Extraction": "learning_extraction",
-    "Experience Compression": "experience_compression",
-    "Shadow Forget Scoring": "shadow_forget_scoring",
 }
 
 
@@ -1459,43 +1457,15 @@ class ScheduleRepository:
         built-in and should proceed through the normal generic trigger path.
         """
         key = builtin_key or _BUILTIN_WORK_TITLE_FALLBACK.get(title)
-        if key == "experience_compression":
-            return await self.experience_compression_has_work(org_id)
         if key == "learning_extraction":
             return await self.learning_extraction_has_work(
                 org_id, schedule_id=schedule_id
             )
-        if key == "shadow_forget_scoring":
-            return await self.shadow_forget_scoring_has_work(org_id)
         if key == "cognitive_planning":
             return await self.cognitive_planning_has_work(
                 org_id, schedule_id=schedule_id
             )
         return None
-
-    async def experience_compression_has_work(self, org_id: str) -> bool:
-        """True when there are compressible experience memories before today."""
-        async with scoped_acquire(organization_id=org_id) as conn:
-            memory_count = await conn.fetchval(
-                """
-                SELECT COUNT(*)
-                FROM memories
-                WHERE organization_id = $1::uuid
-                  AND type = 'experience'
-                  AND deleted_at IS NULL
-                  AND COALESCE(lifecycle_stage, 'active') = 'active'
-                  AND created_at < date_trunc('day', now())
-                  AND NOT (
-                      COALESCE(tags, '{}'::text[])
-                      && ARRAY[
-                          'daily-digest', 'pinned', 'do_not_consolidate',
-                          'heartbeat', 'state', 'telemetry'
-                      ]::text[]
-                  )
-                """,
-                org_id,
-            )
-        return int(memory_count or 0) > 0
 
     async def learning_extraction_has_work(
         self,
@@ -1596,32 +1566,6 @@ class ScheduleRepository:
                       vitality_computed_at IS NULL
                       OR vitality_computed_at < updated_at
                       OR vitality_computed_at < now() - interval '6 hours'
-                  )
-                """,
-                org_id,
-            )
-        return int(count or 0) > 0
-
-    async def shadow_forget_scoring_has_work(self, org_id: str) -> bool:
-        """True when shadow forgetting is enabled and fresh sidecar scores are missing."""
-        from lucent.settings import shadow_forget_enabled
-
-        if not shadow_forget_enabled():
-            return False
-        async with scoped_acquire(organization_id=org_id) as conn:
-            count = await conn.fetchval(
-                """
-                SELECT COUNT(*)
-                FROM memories m
-                WHERE m.organization_id = $1::uuid
-                  AND m.deleted_at IS NULL
-                  AND COALESCE(m.lifecycle_stage, 'active') != 'forgotten'
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM memory_shadow_scores s
-                      WHERE s.memory_id = m.id
-                        AND s.strategy = 'gcp-v1'
-                        AND s.computed_at >= now() - interval '6 hours'
                   )
                 """,
                 org_id,

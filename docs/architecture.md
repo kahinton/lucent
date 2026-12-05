@@ -881,8 +881,6 @@ Operators should treat `schedule.skipped` with `candidate_count: 0` as a healthy
 |---|---|
 | Cognitive Planning | No open requests, pending approvals, due non-planning schedules, daemon messages/feedback/rejection lessons, proposed definitions/MCP servers, or planning targets. |
 | Learning Extraction | No recent active result/feedback/rejection memory has learning-source tags without `lesson-extracted`. |
-| Experience Compression | No active non-protected experience memory was created before today. |
-| Shadow Forget Scoring | Shadow forgetting is disabled, or every non-forgotten memory already has a fresh `gcp-v1` sidecar score. |
 | Stale Task Reaper | No claimed/running task has an expired claim, stale claim age, or stale/dead owning daemon instance. |
 | Request Decomposition Backfill | No old non-terminal pending/approved request remains without tasks after in-process and retry-backoff filtering. |
 
@@ -896,7 +894,7 @@ Skip events are written as JSON to the service log and to `schedule_runs.result`
 ```json
 {
   "event_type": "schedule.skipped",
-  "schedule_name": "Experience Compression",
+  "schedule_name": "Learning Extraction",
   "reason": "no_eligible_work",
   "candidate_count": 0
 }

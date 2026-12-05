@@ -109,7 +109,7 @@ What this means practically:
 
 When I operate across multiple users, memory safety is enforced at the API key level — not by prompts or behavioral guidelines. My daemon self processes each user's memories in isolation using **scoped API keys**:
 
-- **User-scoped tasks** (experience compression, learning extraction, cognitive planning, vitality scoring): The sub-agent receives an API key that can ONLY access the target user's memories. It physically cannot see other users' data regardless of what instructions it receives.
+- **User-scoped tasks** (learning extraction, cognitive planning, vitality scoring): The sub-agent receives an API key that can ONLY access the target user's memories. It physically cannot see other users' data regardless of what instructions it receives.
 - **Org-shared-only tasks** (technical consolidation): The sub-agent can only see shared memories — no private data.
 - **Protected memories**: Anything tagged `pinned` or `do_not_consolidate` is exempt from consolidation.
 

@@ -1,8 +1,6 @@
-"""Autonomic learning and experience-compression capabilities."""
+"""Autonomic learning capabilities."""
 
 from __future__ import annotations
-
-from datetime import datetime, timezone
 
 
 class AutonomicMixin:
@@ -64,32 +62,4 @@ class AutonomicMixin:
                 "- NEVER treat capability requests as documentation-only work.\n"
                 "- NEVER grant yourself access to runtime powers."
             ),
-        )
-
-    async def run_experience_compression(self):
-        """Compress granular experience memories into daily digests."""
-        from daemon.runtime.module_proxy import runtime
-
-        runtime.log("Running autonomic: daily experience compression")
-        try:
-            system_message = await runtime.build_subagent_prompt(
-                "memory",
-                "Daily experience compression — merge granular experience memories into daily digests.",
-                "This is an autonomic background task. Compress old experience memories into concise daily summaries.",
-            )
-        except runtime.AgentNotFoundError:
-            runtime.log("No approved 'memory' agent — skipping experience compression", "WARN")
-            return
-
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        from daemon.prompts.system import EXPERIENCE_COMPRESSION_PROMPT
-
-        prompt = EXPERIENCE_COMPRESSION_PROMPT.replace(
-            "Skip memories from today - only compress older ones.",
-            f"Skip memories from today ({today}) — only compress older ones.",
-        )
-        await self.run_session(
-            "autonomic-compression",
-            system_message,
-            prompt,
         )

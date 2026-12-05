@@ -31,15 +31,14 @@ scores.
   payload records the source memory id, any canonical replacement id derived
   from metadata, the count of incoming related-memory edges that would be
   broken, and whether the delete is a compliance/forced delete.
-- **Candidate A — GCP shadow scoring job.** A scheduled job
-  (`Shadow Forget Scoring`) runs at the same cadence as the existing vitality
-  job, offset by `LUCENT_SHADOW_FORGET_OFFSET_MINUTES` (default `+15`
-  minutes). It computes a graph-centrality protection score per memory and
-  writes one row per scored memory to `memory_shadow_scores` with
-  `strategy='gcp-v1'` and a divergence tag comparing the shadow decision
-  against the current vitality lifecycle stage. The schedule short-circuits
-  with `schedule.skipped` when the feature flag is off or every eligible memory
-  already has a fresh `gcp-v1` sidecar score.
+- **Candidate A — GCP shadow scoring.** The `Shadow Forget Scoring` built-in
+  workflow schedule has been retired: it is no longer seeded per user or
+  dispatched by the scheduler. The underlying `compute_shadow_forget_scores`
+  repository method remains available for manual/operator runs. It computes a
+  graph-centrality protection score per memory and writes one row per scored
+  memory to `memory_shadow_scores` with `strategy='gcp-v1'` and a divergence
+  tag comparing the shadow decision against the current vitality lifecycle
+  stage.
 - **MCP tools** `compute_shadow_forget_scores` and
   `get_shadow_forget_comparison` become functional (they no-op when the flag
   is off).
@@ -145,11 +144,10 @@ window and sign-off recorded against the goal memory
 - [ ] Confirm `LUCENT_SHADOW_FORGET_ENABLED` is unset or `false` in any
   environment that has not explicitly opted into the soak.
 - [ ] Apply migration `065` and verify the sidecar table and indexes exist.
-- [ ] When opting into the soak, record the start date in the goal memory and
-   verify the `Shadow Forget Scoring` schedule is registered and runs at
-   vitality cadence + offset. A `schedule.skipped` no-work run is not a failure,
-   but repeated skips during a soak should be explainable by fresh sidecar
-   scores or an intentionally empty memory set.
+- [ ] When opting into the soak, record the start date in the goal memory.
+   The `Shadow Forget Scoring` built-in schedule has been retired, so
+   Candidate-A scores are produced only by a manual/operator invocation of
+   `compute_shadow_forget_scores`, not by a seeded workflow.
 - [ ] Watch the five `lucent.shadow_forget.*` metrics; investigate any gap
   longer than 24h and reset the soak clock if one occurs.
 - [ ] Do **not** wire the sidecar into delete or ranking paths for any reason

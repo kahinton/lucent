@@ -381,11 +381,9 @@ class RuntimeLoopsMixin:
         from daemon.runtime.module_proxy import runtime
 
         runtime.log(
-            f"Autonomic loop started (learning: {runtime.LEARNING_MINUTES}m, "
-            f"compression: {runtime.COMPRESSION_MINUTES}m)"
+            f"Autonomic loop started (learning: {runtime.LEARNING_MINUTES}m)"
         )
         learning_file = Path("/tmp/lucent_last_learning")
-        compression_file = Path("/tmp/lucent_last_compression")
 
         def minutes_since(path: Path) -> float:
             try:
@@ -400,10 +398,6 @@ class RuntimeLoopsMixin:
                     if await runtime._verify_and_provision_key(self.instance_id):
                         learning_file.write_text(str(time.time()))
                         await self.run_learning_extraction()
-                if minutes_since(compression_file) >= runtime.COMPRESSION_MINUTES:
-                    if await runtime._verify_and_provision_key(self.instance_id):
-                        compression_file.write_text(str(time.time()))
-                        await self.run_experience_compression()
             except asyncio.CancelledError:
                 break
             except Exception as error:

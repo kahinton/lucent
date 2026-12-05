@@ -1457,39 +1457,6 @@ _RUNTIME_SETTING_DEFINITIONS: tuple[RuntimeSettingDefinition, ...] = (
         requires_restart=True,
     ),
     RuntimeSettingDefinition(
-        key="daemon.shadow_forget_scoring_minutes",
-        env_var="LUCENT_SHADOW_FORGET_SCORING_MINUTES",
-        value_type="integer",
-        default=360,
-        title="Shadow forget scoring minutes",
-        section="Daemon",
-        description="Interval for shadow-forgetting score computation.",
-        min_value=1,
-        requires_restart=True,
-    ),
-    RuntimeSettingDefinition(
-        key="daemon.shadow_forget_offset_minutes",
-        env_var="LUCENT_SHADOW_FORGET_OFFSET_MINUTES",
-        value_type="integer",
-        default=15,
-        title="Shadow forget offset minutes",
-        section="Daemon",
-        description="Offset from vitality scoring before shadow-forgetting runs.",
-        min_value=0,
-        requires_restart=True,
-    ),
-    RuntimeSettingDefinition(
-        key="daemon.compression_minutes",
-        env_var="LUCENT_COMPRESSION_MINUTES",
-        value_type="integer",
-        default=1440,
-        title="Experience compression minutes",
-        section="Daemon",
-        description="Interval for daily experience memory compression.",
-        min_value=1,
-        requires_restart=True,
-    ),
-    RuntimeSettingDefinition(
         key="server.rate_limit_per_minute",
         env_var="LUCENT_RATE_LIMIT_PER_MINUTE",
         value_type="integer",
@@ -2507,18 +2474,6 @@ def daemon_learning_minutes(*, organization_id: Any | None = None) -> int:
 
 def daemon_vitality_scoring_minutes(*, organization_id: Any | None = None) -> int:
     return _setting_int("daemon.vitality_scoring_minutes", organization_id=organization_id)
-
-
-def daemon_shadow_forget_scoring_minutes(*, organization_id: Any | None = None) -> int:
-    return _setting_int("daemon.shadow_forget_scoring_minutes", organization_id=organization_id)
-
-
-def daemon_shadow_forget_offset_minutes(*, organization_id: Any | None = None) -> int:
-    return _setting_int("daemon.shadow_forget_offset_minutes", organization_id=organization_id)
-
-
-def daemon_compression_minutes(*, organization_id: Any | None = None) -> int:
-    return _setting_int("daemon.compression_minutes", organization_id=organization_id)
 
 
 def daemon_git_commit_allowed(*, organization_id: Any | None = None) -> bool:
