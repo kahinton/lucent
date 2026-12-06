@@ -1784,6 +1784,7 @@ class TestBuiltInScheduleEligibility:
             interval_seconds=3600,
             description="Should run as the triggering user, not daemon",
             agent_type="code",
+            user_id=user_id,
             created_by=daemon_id,
             actions=[
                 {

@@ -190,7 +190,9 @@ async def test_webhook_workflows_are_not_due_schedules(
         webhook_secret_hash=webhook_secret_hash("secret"),
     )
 
-    due = await repo.get_due_schedules(str(test_organization["id"]))
+    due = await repo.get_due_schedules(
+        str(test_organization["id"]), user_id=str(test_user["id"])
+    )
     assert str(workflow["id"]) not in {str(item["id"]) for item in due}
     assert workflow["next_run_at"] is None
     assert workflow["status"] == "active"

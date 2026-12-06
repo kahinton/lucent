@@ -1848,7 +1848,9 @@ async def test_inline_config_round_trips_through_workflow_storage(
             created_by=str(test_user["id"]),
         )
 
-        fetched = await repo.get_schedule(str(created["id"]), org_id)
+        fetched = await repo.get_schedule(
+            str(created["id"]), org_id, user_id=str(test_user["id"])
+        )
         assert fetched is not None
         stored = fetched["actions"]
         if isinstance(stored, str):

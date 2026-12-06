@@ -59,6 +59,11 @@ WORKFLOW_SCHEDULE_TYPES = TIME_BASED_SCHEDULE_TYPES | frozenset(
     {"manual", "webhook", "integration_event"}
 )
 
+SYSTEM_SCHEDULE_PROTECTION_MSG = (
+    "Built-in system schedules cannot be modified by the daemon. "
+    "Update the on-disk source file instead."
+)
+
 
 class WorkflowScopeError(PermissionError):
     """Raised when a workflow query is attempted without a user scope.
@@ -1217,6 +1222,33 @@ class ScheduleRepository:
                 "has_more": offset + len(rows) < total_count,
             }
 
+    async def _check_system_schedule_protection(
+        self,
+        schedule_id: str,
+        org_id: str,
+        requester_role: str | None,
+    ) -> None:
+        """Raise ValueError if a daemon tries to modify a system schedule.
+
+        System (built-in) schedules have their source of truth on disk or in the
+        seeding logic.  The daemon should not modify them — changes would be
+        overwritten on restart.  This is a data-layer guard: it runs before any
+        owner-scope resolution so it holds even for a caller that bypassed the
+        route's own role check.
+        """
+        if requester_role != "daemon":
+            return
+        if not is_valid_uuid(schedule_id):
+            return
+        async with scoped_acquire(organization_id=org_id, role="daemon") as conn:
+            is_sys = await conn.fetchval(
+                "SELECT is_system FROM schedules "
+                "WHERE id = $1::uuid AND organization_id = $2::uuid",
+                schedule_id, org_id,
+            )
+        if is_sys:
+            raise ValueError(SYSTEM_SCHEDULE_PROTECTION_MSG)
+
     async def update_schedule(
         self,
         schedule_id: str,
@@ -1226,6 +1258,9 @@ class ScheduleRepository:
         user_id: str | None = None,
         **fields,
     ) -> dict | None:
+        await self._check_system_schedule_protection(
+            schedule_id, org_id, requester_role
+        )
         owner = resolve_workflow_user_scope(user_id)
         if not is_valid_uuid(schedule_id):
             return None

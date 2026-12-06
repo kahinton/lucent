@@ -497,6 +497,7 @@ class TestScheduleSystemProtection:
             str(sched["id"]),
             str(org_and_users["org"]["id"]),
             requester_role="admin",
+            user_id=str(org_and_users["owner"]["id"]),
             description="admin-updated",
         )
         assert result is not None
@@ -518,6 +519,7 @@ class TestScheduleSystemProtection:
             str(org_and_users["org"]["id"]),
             False,
             requester_role="owner",
+            user_id=str(org_and_users["owner"]["id"]),
         )
         assert result is not None
         assert result["enabled"] is False
@@ -537,6 +539,7 @@ class TestScheduleSystemProtection:
             str(sched["id"]),
             str(org_and_users["org"]["id"]),
             requester_role="daemon",
+            user_id=str(org_and_users["daemon"]["id"]),
             description="daemon-updated",
         )
         assert result is not None
@@ -558,6 +561,7 @@ class TestScheduleSystemProtection:
             str(org_and_users["org"]["id"]),
             False,
             requester_role="daemon",
+            user_id=str(org_and_users["daemon"]["id"]),
         )
         assert result is not None
         assert result["enabled"] is False

@@ -285,7 +285,7 @@ async def test_disabled_workflow_refuses_webhook(webhook_env, db_pool):
     wf = await _make_workflow(db_pool, org_id, user_id, secret=secret)
     created.append(str(wf["id"]))
     await ScheduleRepository(db_pool).update_schedule(
-        str(wf["id"]), org_id, enabled=False
+        str(wf["id"]), org_id, enabled=False, user_id=user_id
     )
 
     async with _client() as client:
