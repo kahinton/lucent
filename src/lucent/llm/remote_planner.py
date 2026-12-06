@@ -181,6 +181,13 @@ def _render_system_message(
     if owner_context:
         parts.append(owner_context)
 
+    task_id = str(task.get("id") or "")
+    if task_id:
+        # Sub-agents log progress and record outputs against this task. Naming
+        # it in the prompt means they can pass it explicitly; the tool also
+        # falls back to the session binding when it is omitted.
+        parts.append(f"--- DISPATCH CONTEXT ---\nTask ID: {task_id}")
+
     parts.append(f"--- YOUR TASK ---\n{task.get('description') or task.get('title') or ''}")
     if sibling_results:
         parts.append(

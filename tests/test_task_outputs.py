@@ -450,6 +450,168 @@ class TestTaskOutputMcp:
         assert result["title"] == "Generated doc"
 
 
+class TestTaskOutputTaskResolution:
+    """record_task_output resolves its producing task like log_task_event.
+
+    An explicit id always wins; a dispatched session that carries none may
+    fall back to the one task it is bound to; with neither, the call fails
+    loudly instead of silently discarding the deliverable.
+    """
+
+    @pytest.fixture(autouse=True)
+    def clear_lineage_context(self):
+        from lucent.auth import set_current_api_key_info
+
+        clear_llm_context()
+        set_current_api_key_info(None)
+        yield
+        clear_llm_context()
+        set_current_api_key_info(None)
+        set_current_user(None)
+
+    @staticmethod
+    def _as_member(user):
+        set_current_user(
+            {
+                "id": user["id"],
+                "organization_id": user["organization_id"],
+                "role": "member",
+                "display_name": user.get("display_name"),
+                "email": user.get("email"),
+            }
+        )
+
+    @pytest.mark.asyncio
+    async def test_explicit_task_id_wins(self, mcp_outputs, db_pool, test_user):
+        repo = RequestRepository(db_pool)
+        _req, task = await _create_request_and_task(repo, test_user)
+
+        self._as_member(test_user)
+        result = await _call(
+            mcp_outputs,
+            "record_task_output",
+            {
+                "task_id": str(task["id"]),
+                "title": "Explicit deliverable",
+                "url": "https://example.com/explicit",
+            },
+        )
+
+        assert "error" not in result
+        assert result["title"] == "Explicit deliverable"
+
+    @pytest.mark.asyncio
+    async def test_resolves_session_bound_task_when_omitted(
+        self, mcp_outputs, db_pool, test_user, test_organization
+    ):
+        """A dispatched session may omit task_id and attach to its own task.
+
+        That task's request is daemon-owned (a scheduled pass scoped to this
+        user), so the user-scoped request visibility rule hides it — the
+        fallback is what lets the output land at all.
+        """
+        from lucent.auth import set_current_api_key_info
+        from lucent.tools.requests import _request_visibility_args
+
+        repo = RequestRepository(db_pool)
+        req = await repo.create_request(
+            title="Daemon-owned output request",
+            org_id=str(test_organization["id"]),
+        )
+        task = await repo.create_task(
+            request_id=str(req["id"]),
+            title="Dispatched output task",
+            org_id=str(test_organization["id"]),
+        )
+        task_id = str(task["id"])
+
+        # The task is real but invisible under the user-scoped request rule.
+        assert (
+            await repo.get_task_for_requester(
+                task_id,
+                str(test_organization["id"]),
+                **_request_visibility_args(test_user["id"], "daemon", "user"),
+            )
+            is None
+        )
+
+        set_current_user(
+            {
+                "id": test_user["id"],
+                "organization_id": test_user["organization_id"],
+                "role": "daemon",
+                "display_name": test_user.get("display_name"),
+                "email": test_user.get("email"),
+                "memory_scope": "user",
+                "memory_scope_user_id": str(test_user["id"]),
+            }
+        )
+        set_current_api_key_info(
+            {"name": f"scoped-user-{str(test_user['id'])[:8]}-deadbeef"}
+        )
+        set_llm_context(task_id=task_id)
+
+        result = await _call(
+            mcp_outputs,
+            "record_task_output",
+            {"title": "Bound deliverable", "url": "https://example.com/bound"},
+        )
+
+        assert "error" not in result
+        assert result["title"] == "Bound deliverable"
+        persisted = await repo.list_request_outputs(
+            str(req["id"]), str(test_organization["id"])
+        )
+        assert [o["title"] for o in persisted] == ["Bound deliverable"]
+
+    @pytest.mark.asyncio
+    async def test_errors_clearly_when_no_task_available(
+        self, mcp_outputs, db_pool, test_user
+    ):
+        self._as_member(test_user)
+
+        result = await _call(
+            mcp_outputs,
+            "record_task_output",
+            {"title": "Orphaned deliverable"},
+        )
+
+        assert "error" in result
+        assert "task_id is required" in result["error"]
+        assert "not bound to a task" in result["error"]
+        assert "dispatch context" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_rejects_foreign_task(
+        self, mcp_outputs, db_pool, test_user, test_organization, clean_test_data
+    ):
+        from lucent.db import UserRepository
+
+        repo = RequestRepository(db_pool)
+        req, task = await _create_request_and_task(repo, test_user)
+
+        other = await UserRepository(db_pool).create(
+            external_id=f"{clean_test_data}output_intruder",
+            provider="local",
+            organization_id=test_organization["id"],
+            email=f"{clean_test_data}output_intruder@test.com",
+            display_name="Output Intruder",
+        )
+        self._as_member(other)
+
+        result = await _call(
+            mcp_outputs,
+            "record_task_output",
+            {"task_id": str(task["id"]), "title": "Spoofed deliverable"},
+        )
+
+        assert result.get("error") == "Task not found"
+        persisted = await repo.list_request_outputs(
+            str(req["id"]), str(test_organization["id"])
+        )
+        assert persisted == []
+
+
 class TestReviewOutputGuidance:
     @pytest.mark.asyncio
     async def test_review_task_prompt_includes_recorded_outputs(self, monkeypatch):

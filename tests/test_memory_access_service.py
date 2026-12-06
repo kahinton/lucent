@@ -290,3 +290,41 @@ async def test_search_full_filters_repo_tagged_results() -> None:
     assert kwargs.get("accessible_repos") == ["org/allowed"]
     assert [m["id"] for m in result["memories"]] == [1, 3]
     assert result["total_count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_filter_memory_links_marks_whether_caller_owns_each_memory() -> None:
+    """Read access is not write access: the review gate needs the distinction.
+
+    A user-scoped review credential can read an org-visible memory it does not
+    own, but ``update_memory`` refuses the write. The link carries
+    ``owned_by_caller`` so the review's mandatory-update set excludes memories
+    the session could never satisfy.
+    """
+    caller = uuid4()
+    other_owner = uuid4()
+    own_id = uuid4()
+    foreign_id = uuid4()
+
+    repo = AsyncMock()
+    repo.get_accessible = AsyncMock(
+        side_effect=[
+            {"id": own_id, "user_id": caller, "content": "mine"},
+            {"id": foreign_id, "user_id": other_owner, "content": "theirs"},
+        ]
+    )
+    repo.is_org_shared = AsyncMock(return_value=False)
+    github_access = AsyncMock()
+    github_access.check_access = AsyncMock(return_value=True)
+    service = MemoryAccessService(repo, github_access)
+
+    links = [
+        {"memory_id": own_id, "relation": "context"},
+        {"memory_id": foreign_id, "relation": "context"},
+    ]
+
+    filtered = await service.filter_memory_links(
+        links, user_id=caller, organization_id=uuid4()
+    )
+
+    assert [link["owned_by_caller"] for link in filtered] == [True, False]

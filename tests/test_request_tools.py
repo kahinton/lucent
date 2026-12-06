@@ -504,6 +504,109 @@ class TestCreateTask:
 
 
 # ============================================================================
+# list_sandbox_templates
+# ============================================================================
+
+
+class TestListSandboxTemplates:
+    """The non-admin/planner path must return lists, not repository envelopes.
+
+    ``list_templates_accessible_by`` returns a pagination dict, while the
+    admin branch's ``list_proposed`` returns a plain list. The handler used
+    to iterate both as lists, so every non-admin call raised
+    ``TypeError: string indices must be integers, not 'str'``.
+    """
+
+    @pytest_asyncio.fixture(autouse=True)
+    async def clean_sandbox_templates(self, db_pool, auth_user):
+        """Delete templates before the shared teardown removes their creator."""
+        yield
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM sandbox_templates WHERE organization_id = $1",
+                auth_user["organization_id"],
+            )
+
+    @pytest.mark.asyncio
+    async def test_member_with_no_templates_returns_empty_lists(
+        self, mcp, auth_user
+    ):
+        result = await _call(mcp, "list_sandbox_templates")
+        assert result["approved"] == []
+        assert result["proposed_pending_review"] == []
+        assert result["sandboxes_enabled"] is True
+
+    @pytest.mark.asyncio
+    async def test_member_sees_approved_template_fields(
+        self, mcp, auth_user, db_pool
+    ):
+        from lucent.db.sandbox_template import SandboxTemplateRepository
+
+        repo = SandboxTemplateRepository(db_pool)
+        created = await repo.create(
+            name="member-visible-template",
+            organization_id=str(auth_user["organization_id"]),
+            description="A template the member can plan with",
+            image="lucent-sandbox:base",
+            scope="instance",
+            owner_user_id=str(auth_user["id"]),
+            created_by=str(auth_user["id"]),
+        )
+
+        result = await _call(mcp, "list_sandbox_templates")
+        matches = [
+            t for t in result["approved"] if t["name"] == "member-visible-template"
+        ]
+        assert len(matches) == 1
+        template = matches[0]
+        assert template["id"] == str(created["id"])
+        assert template["image"] == "lucent-sandbox:base"
+        assert template["description"] == "A template the member can plan with"
+        assert result["proposed_pending_review"] == []
+
+    @pytest.mark.asyncio
+    async def test_owner_still_sees_approved_and_proposed_lists(
+        self, mcp, auth_user, db_pool
+    ):
+        from lucent.db.sandbox_template import SandboxTemplateRepository
+
+        set_current_user(
+            {
+                "id": auth_user["id"],
+                "organization_id": auth_user["organization_id"],
+                "role": "owner",
+                "display_name": "Test User",
+                "email": "test@test.com",
+            }
+        )
+        org_id = str(auth_user["organization_id"])
+        repo = SandboxTemplateRepository(db_pool)
+        approved = await repo.create(
+            name="owner-approved-template",
+            organization_id=org_id,
+            description="Approved",
+            scope="instance",
+            owner_user_id=str(auth_user["id"]),
+            created_by=str(auth_user["id"]),
+        )
+        proposed = await repo.create(
+            name="owner-proposed-template",
+            organization_id=org_id,
+            description="Awaiting review",
+            scope="instance",
+            status="proposed",
+            proposed_by=str(auth_user["id"]),
+            created_by=str(auth_user["id"]),
+        )
+
+        result = await _call(mcp, "list_sandbox_templates")
+        assert [t["id"] for t in result["approved"]] == [str(approved["id"])]
+        assert [t["id"] for t in result["proposed_pending_review"]] == [
+            str(proposed["id"])
+        ]
+
+
+# ============================================================================
 # log_task_event
 # ============================================================================
 
@@ -684,6 +787,208 @@ class TestLogTaskEvent:
         )
         assert "id" in result
         assert result["event_type"] == "progress"
+
+    @pytest.mark.asyncio
+    async def test_log_event_uses_session_binding_when_task_id_omitted(
+        self, mcp, auth_user, repo, test_organization,
+    ):
+        """A dispatched session may omit task_id and log against its own task.
+
+        The sub-agent prompt never carried the task id, so requiring one left
+        sub-agent timelines dark. The session binding is the fallback: the key
+        shape was minted by the controller with this task's id in it.
+        """
+        from lucent.auth import set_current_api_key_info
+        from lucent.llm.context import set_llm_context
+
+        req = await repo.create_request(
+            title="Daemon-owned bound event request",
+            org_id=str(test_organization["id"]),
+        )
+        task = await repo.create_task(
+            request_id=str(req["id"]),
+            title="Dispatched bound event task",
+            org_id=str(test_organization["id"]),
+        )
+        task_id = str(task["id"])
+
+        set_current_user(
+            {
+                "id": auth_user["id"],
+                "organization_id": auth_user["organization_id"],
+                "role": "daemon",
+                "display_name": auth_user["display_name"],
+                "email": auth_user["email"],
+                "memory_scope": "user",
+                "memory_scope_user_id": str(auth_user["id"]),
+            }
+        )
+        set_current_api_key_info(
+            {"name": f"scoped-user-{str(auth_user['id'])[:8]}-deadbeef"}
+        )
+        set_llm_context(task_id=task_id)
+
+        result = await _call(
+            mcp,
+            "log_task_event",
+            {"event_type": "progress", "detail": "no explicit id"},
+        )
+
+        assert "id" in result
+        assert result["event_type"] == "progress"
+        events = await repo.list_task_events(
+            task_id, org_id=str(test_organization["id"])
+        )
+        progress = [e for e in events["items"] if e["event_type"] == "progress"]
+        assert [e["detail"] for e in progress] == ["no explicit id"]
+
+    @pytest.mark.asyncio
+    async def test_log_event_errors_clearly_when_no_task_available(
+        self, mcp, auth_user,
+    ):
+        """A caller with no explicit id and no dispatch binding is told why."""
+        result = await _call(
+            mcp,
+            "log_task_event",
+            {"event_type": "progress", "detail": "orphaned"},
+        )
+
+        assert "id" not in result
+        assert "task_id is required" in result["error"]
+        assert "not bound to a task" in result["error"]
+        assert "dispatch context" in result["error"]
+
+    @pytest.mark.asyncio
+    async def test_log_event_explicit_id_wins_over_session_binding(
+        self, mcp, auth_user, repo, test_organization,
+    ):
+        """An explicit id is used even when the session is bound to another task."""
+        from lucent.auth import set_current_api_key_info
+        from lucent.llm.context import set_llm_context
+
+        bound_req = await repo.create_request(
+            title="Bound request", org_id=str(test_organization["id"]),
+        )
+        bound_task = await repo.create_task(
+            request_id=str(bound_req["id"]),
+            title="Bound task",
+            org_id=str(test_organization["id"]),
+        )
+        explicit_req = await repo.create_request(
+            title="Explicit request",
+            org_id=str(test_organization["id"]),
+            created_by=str(auth_user["id"]),
+        )
+        explicit_task = await repo.create_task(
+            request_id=str(explicit_req["id"]),
+            title="Explicit task",
+            org_id=str(test_organization["id"]),
+        )
+        bound_id = str(bound_task["id"])
+        explicit_id = str(explicit_task["id"])
+
+        set_current_user(
+            {
+                "id": auth_user["id"],
+                "organization_id": auth_user["organization_id"],
+                "role": "daemon",
+                "display_name": auth_user["display_name"],
+                "email": auth_user["email"],
+                "memory_scope": "user",
+                "memory_scope_user_id": str(auth_user["id"]),
+            }
+        )
+        set_current_api_key_info(
+            {"name": f"scoped-user-{str(auth_user['id'])[:8]}-deadbeef"}
+        )
+        set_llm_context(task_id=bound_id)
+
+        result = await _call(
+            mcp,
+            "log_task_event",
+            {"task_id": explicit_id, "event_type": "progress", "detail": "explicit"},
+        )
+
+        assert "id" in result
+        explicit_events = await repo.list_task_events(
+            explicit_id, org_id=str(test_organization["id"])
+        )
+        bound_events = await repo.list_task_events(
+            bound_id, org_id=str(test_organization["id"])
+        )
+        assert [e["detail"] for e in explicit_events["items"]
+                if e["event_type"] == "progress"] == ["explicit"]
+        assert [
+            e for e in bound_events["items"] if e["event_type"] == "progress"
+        ] == []
+
+    @pytest.mark.asyncio
+    async def test_log_event_rejects_foreign_task_even_when_session_bound(
+        self, mcp, auth_user, repo, test_organization,
+    ):
+        """A foreign explicit id is rejected and never redirected to the bound task.
+
+        The fallback must not turn a wrong id into a silent write on whatever
+        task the session happens to be bound to.
+        """
+        from lucent.auth import set_current_api_key_info
+        from lucent.llm.context import set_llm_context
+
+        bound_req = await repo.create_request(
+            title="Bound request", org_id=str(test_organization["id"]),
+        )
+        bound_task = await repo.create_task(
+            request_id=str(bound_req["id"]),
+            title="Bound task",
+            org_id=str(test_organization["id"]),
+        )
+        foreign_req = await repo.create_request(
+            title="Foreign request", org_id=str(test_organization["id"]),
+        )
+        foreign_task = await repo.create_task(
+            request_id=str(foreign_req["id"]),
+            title="Foreign task",
+            org_id=str(test_organization["id"]),
+        )
+        bound_id = str(bound_task["id"])
+        foreign_id = str(foreign_task["id"])
+
+        set_current_user(
+            {
+                "id": auth_user["id"],
+                "organization_id": auth_user["organization_id"],
+                "role": "daemon",
+                "display_name": auth_user["display_name"],
+                "email": auth_user["email"],
+                "memory_scope": "user",
+                "memory_scope_user_id": str(auth_user["id"]),
+            }
+        )
+        set_current_api_key_info(
+            {"name": f"scoped-user-{str(auth_user['id'])[:8]}-deadbeef"}
+        )
+        set_llm_context(task_id=bound_id)
+
+        result = await _call(
+            mcp,
+            "log_task_event",
+            {"task_id": foreign_id, "event_type": "progress", "detail": "spoofed"},
+        )
+
+        assert "id" not in result
+        assert "a different task's id" in result["error"]
+        bound_events = await repo.list_task_events(
+            bound_id, org_id=str(test_organization["id"])
+        )
+        foreign_events = await repo.list_task_events(
+            foreign_id, org_id=str(test_organization["id"])
+        )
+        assert [
+            e for e in bound_events["items"] if e["event_type"] == "progress"
+        ] == []
+        assert [
+            e for e in foreign_events["items"] if e["event_type"] == "progress"
+        ] == []
 
     @pytest.mark.asyncio
     async def test_log_event_header_alone_does_not_grant_access(

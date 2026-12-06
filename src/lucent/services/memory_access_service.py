@@ -135,6 +135,16 @@ class MemoryAccessService:
             safe_link["memory_type"] = memory.get("type")
             safe_link["tags"] = memory.get("tags") or []
             safe_link["metadata"] = memory.get("metadata") or {}
+            # Read access is not write access. A user-scoped credential may
+            # read an org-shared or otherwise visible memory it does not own,
+            # but `update_memory` refuses the write. Callers that *require* a
+            # write (the post-completion review's mandatory memory step) need
+            # to know which links they can actually satisfy; expose the
+            # comparison rather than the owner's identifier.
+            owner_id = memory.get("user_id")
+            safe_link["owned_by_caller"] = (
+                owner_id is not None and str(owner_id) == str(user_id)
+            )
             filtered.append(safe_link)
         return filtered
 

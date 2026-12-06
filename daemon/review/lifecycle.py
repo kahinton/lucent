@@ -109,17 +109,49 @@ def _review_updatable_memories(linked_memories: list[dict]) -> list[dict]:
 
     Document-sized memories are excluded for the same reason: a review agent
     cannot safely reproduce content it only sees as a prompt excerpt.
+
+    Memories the review session does not own are excluded too. The review runs
+    under a user-scoped credential (``memory_scope=user``), and ``update_memory``
+    refuses a memory whose owner is someone else. Demanding that update would
+    ask the reviewer to do something structurally impossible, and the daemon's
+    attestation check would then send the request back for rework the task
+    agent cannot fix — burning a rework slot on the reviewer's credential.
+    ``owned_by_caller`` is carried on the link by the API's memory-access
+    filter; absence preserves the historical behaviour for callers that build
+    links directly.
     """
     return [
         memory
         for memory in linked_memories
         if memory.get("memory_type") != "goal"
         and len(memory.get("content") or "") <= _REVIEW_MAX_INLINE_MEMORY_CHARS
+        and memory.get("owned_by_caller") is not False
     ]
 
 
 #: Tools the MANDATORY MEMORY UPDATE STEP cannot be satisfied without.
 _REVIEW_REQUIRED_MEMORY_TOOLS = ("get_memory", "update_memory")
+
+#: Every Lucent tool the request-review gate names as a required action.
+#: The review prompt (:func:`_create_request_review_task`) and the
+#: ``request-review`` agent definition instruct the reviewer to call these; a
+#: gate that names a tool the session cannot reach would force a verdict the
+#: reviewer is structurally unable to support. ``test_request_review_gate_
+#: composition`` pins that each is registered on the MCP server, that the
+#: task carrier resolves them, and that the agent definition cannot drift past
+#: this set without failing.
+_REVIEW_GATE_TOOLS = (
+    "create_memory",
+    "get_memory",
+    "link_task_memory",
+    "log_task_event",
+    "record_task_output",
+    "search_memories",
+    "send_handoff",
+    "store_user_file",
+    "update_goal_milestone",
+    "update_memory",
+)
 
 #: Phrases a runtime uses when it refuses a tool the session never allowlisted.
 #: Claude Code's ``... but you haven't granted it yet.`` is emitted by the CLI,
@@ -472,6 +504,27 @@ Memories and review prose do not satisfy this requirement. If the research outco
             '\n\nLinked document memories (CONTEXT ONLY — do NOT call `update_memory` on them):\n'
             + '\n'.join(protected_lines)
             + '\nThese memories are too long to reproduce in this prompt, and rewriting one from an excerpt would destroy its content. Leave them untouched; record any needed change in the FEEDBACK section instead.\n'
+        )
+    foreign_memories = [
+        memory
+        for memory in linked_memories
+        if memory.get("memory_type") != "goal"
+        and len(memory.get("content") or "") <= _REVIEW_MAX_INLINE_MEMORY_CHARS
+        and memory.get("owned_by_caller") is False
+    ]
+    if foreign_memories:
+        foreign_lines = [
+            f"- Memory ID: {mem['memory_id']}, relation: {mem['relation']}, "
+            f"type: {mem.get('memory_type', 'unknown')}"
+            for mem in foreign_memories
+        ]
+        memory_section += (
+            '\n\nLinked memories owned by another user '
+            '(CONTEXT ONLY — do NOT call `update_memory` on them):\n'
+            + '\n'.join(foreign_lines)
+            + '\nThis review session cannot write these memories and must not '
+            'list them in MEMORIES_UPDATED. Record any needed change in the '
+            'FEEDBACK section instead.\n'
         )
     if updatable_memories:
         mem_lines = []

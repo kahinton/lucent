@@ -288,6 +288,53 @@ def _task_id_rejection_message(received: str, kind: str | None) -> str:
     )
 
 
+async def _resolve_caller_task(
+    repo: RequestRepository,
+    task_id: str | UUID | None,
+    *,
+    user_id: UUID | None,
+    org_id: UUID | None,
+    user_role: str | None,
+    memory_scope: str | None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Resolve the task a tool call acts on, without widening access.
+
+    The single rule shared by every tool that writes to a task timeline or
+    task output. An explicit id always wins and is validated exactly as
+    before; when it is omitted, a dispatched session falls back to the one
+    task it is bound to. Both paths then pass through the same ownership
+    check, and the fallback can never substitute a different task for an
+    explicit one — a foreign explicit id is rejected even when the session is
+    bound to some other task.
+
+    Returns ``(task_id, task)``. ``task_id`` is None when there is no id to
+    try (no explicit id and no session binding); ``task`` is None when the
+    resolved id names no task this caller may write to.
+    """
+    if task_id not in (None, ""):
+        # Validate before the repository turns it into a bare ValueError.
+        resolved = _require_uuid_argument("task_id", task_id)
+    else:
+        resolved = _session_bound_task_id(user_role)
+        if not resolved:
+            return None, None
+
+    task = await repo.get_task_for_requester(
+        resolved,
+        str(org_id),
+        **_request_visibility_args(user_id, user_role, memory_scope),
+    )
+    if not task:
+        # A dispatched task session is bound to exactly one task. That task's
+        # request can be daemon-owned (a scheduled pass scoped to this user),
+        # which the user-scoped request-visibility rule hides, so accept the
+        # session's own task — confirmed inside this org, and only when the
+        # resolved id is that exact task.
+        if _session_bound_task_id(user_role) == resolved:
+            task = await repo.get_task(resolved, org_id=str(org_id))
+    return resolved, task
+
+
 def _reference_key(ref: dict[str, Any]) -> str:
     ref_type = str(ref.get("reference_type") or ref.get("type") or "other")
     ref_id = ref.get("reference_id") or ref.get("id")
@@ -2542,9 +2589,10 @@ fall back to inline sandbox_config (it's no longer accepted)."""
             legacy_repo = SandboxTemplateRepository(pool)
             proposed = await legacy_repo.list_proposed(str(org_id))
         else:
-            proposed = await repo.list_templates_accessible_by(
+            proposed_result = await repo.list_templates_accessible_by(
                 str(user_id), str(org_id), status="proposed"
             )
+            proposed = proposed_result["items"]
 
         def _summary(tpl: dict) -> dict:
             return {
@@ -2740,16 +2788,17 @@ Use during task execution to record progress, state changes, or noteworthy actio
 Events appear in the task's timeline in the UI.
 
 Args:
-    task_id: ID of the task
     event_type: Type of event \u2014 'progress', 'info', 'warning',
         'agent_dispatched', 'agent_completed', etc.
+    task_id: Optional ID of the task; defaults to the task this session is
+        executing when it was dispatched for one
     detail: Human-readable description of what happened
 
 Returns: JSON confirmation."""
     )
     async def log_task_event(
-        task_id: str,
         event_type: str,
+        task_id: str = "",
         detail: str = "",
     ) -> str:
         # Anti-spoofing V6: require authentication
@@ -2759,33 +2808,39 @@ Returns: JSON confirmation."""
         if not org_id:
             return json.dumps({"error": "No organization context"})
 
-        # Validate before the repository turns it into a bare ValueError.
+        # An explicit id always wins; otherwise the session's own dispatch
+        # binding is used. Both go through the same ownership check, so this
+        # can never write to a task the caller could not name.
         received_task_id = str(task_id)
-        task_id = _require_uuid_argument("task_id", task_id)
-
         repo = await _get_request_repository()
-        # The task id is caller-supplied: confirm the task is one this caller can
-        # see before writing to its timeline.
-        task = await repo.get_task_for_requester(
+        resolved_task_id, task = await _resolve_caller_task(
+            repo,
             task_id,
-            str(org_id),
-            **_request_visibility_args(user_id, user_role, memory_scope),
+            user_id=user_id,
+            org_id=org_id,
+            user_role=user_role,
+            memory_scope=memory_scope,
         )
+        if resolved_task_id is None:
+            return json.dumps(
+                {
+                    "error": (
+                        "task_id is required: no task_id was supplied and this "
+                        "session is not bound to a task. Pass the id of the "
+                        "task this session is executing — the id shown in "
+                        "your dispatch context."
+                    )
+                }
+            )
         if not task:
-            # A dispatched task session is bound to exactly one task. That
-            # task's request can be daemon-owned (a scheduled pass scoped to
-            # this user), which the user-scoped request-visibility rule hides,
-            # so accept the session's own task — confirmed inside this org,
-            # and only when the supplied id is that exact task.
-            if _session_bound_task_id(user_role) == task_id:
-                task = await repo.get_task(task_id, org_id=str(org_id))
-        if not task:
-            kind = await repo.classify_identifier(task_id, str(org_id))
+            kind = await repo.classify_identifier(resolved_task_id, str(org_id))
             return json.dumps(
                 {"error": _task_id_rejection_message(received_task_id, kind)}
             )
         try:
-            event = await repo.add_task_event(task_id, event_type, detail, org_id=str(org_id))
+            event = await repo.add_task_event(
+                resolved_task_id, event_type, detail, org_id=str(org_id)
+            )
         except ValueError as exc:
             return json.dumps({"error": str(exc)})
         return json.dumps({"id": str(event["id"]), "event_type": event_type})
@@ -2997,7 +3052,8 @@ memory, deployment, artifact, handoff, other. If output_type='link' and the URL 
 GitHub issue/PR or mailto/document URL, Lucent will infer a more specific type.
 
 Args:
-    task_id: ID of the task that produced the output
+    task_id: ID of the task that produced the output. Optional — when omitted,
+        the task this session is bound to is used.
     title: Short human-readable label
     url: Openable URL, if available
     output_type: Output classification for icon/display
@@ -3011,8 +3067,8 @@ Args:
 Returns: JSON with the created output artifact."""
     )
     async def record_task_output(
-        task_id: str,
         title: str,
+        task_id: str = "",
         url: str = "",
         output_type: str = "link",
         provider: str = "",
@@ -3028,18 +3084,32 @@ Returns: JSON with the created output artifact."""
         if not org_id:
             return json.dumps({"error": "No organization context"})
 
-        # Validate before the repository turns it into a bare ValueError.
-        task_id = _require_uuid_argument("task_id", task_id)
-
+        # An explicit id always wins; otherwise the session's own dispatch
+        # binding is used. Both go through the same ownership check, so the
+        # fallback cannot reach a task the caller could not name.
         repo = await _get_request_repository()
-        # Caller-supplied task id: only attach outputs to a task this caller sees.
-        task = await repo.get_task_for_requester(
+        resolved_task_id, task = await _resolve_caller_task(
+            repo,
             task_id,
-            str(org_id),
-            **_request_visibility_args(user_id, user_role, memory_scope),
+            user_id=user_id,
+            org_id=org_id,
+            user_role=user_role,
+            memory_scope=memory_scope,
         )
+        if resolved_task_id is None:
+            return json.dumps(
+                {
+                    "error": (
+                        "task_id is required: no task_id was supplied and "
+                        "this session is not bound to a task. Pass the id "
+                        "of the task that produced this output — the id "
+                        "shown in your dispatch context."
+                    )
+                }
+            )
         if not task:
             return json.dumps({"error": "Task not found"})
+        task_id = resolved_task_id
 
         try:
             output = await repo.create_task_output(

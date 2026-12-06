@@ -292,6 +292,28 @@ def test_remote_without_capabilities_keeps_plain_behaviour():
     )
 
 
+def test_render_system_message_names_the_task_for_event_logging():
+    """The sub-agent prompt carries the task id explicitly.
+
+    log_task_event and record_task_output fall back to the session binding,
+    but an explicit id in the dispatch context is the primary instruction.
+    """
+    from lucent.llm.remote_planner import _render_system_message
+
+    task_id = str(uuid4())
+    prompt = _render_system_message(
+        agent={"name": "lucent-dev", "content": "definition"},
+        skills=[],
+        managed_tools=[],
+        task={"id": task_id, "description": "do the thing"},
+        sibling_results="",
+        owner_context="",
+    )
+
+    assert f"--- DISPATCH CONTEXT ---\nTask ID: {task_id}" in prompt
+    assert "--- YOUR TASK ---\ndo the thing" in prompt
+
+
 def test_client_reports_what_is_missing_instead_of_a_bare_exit_code(tmp_path):
     """The agent must name the task's actual gap, not just 'exit code 2'."""
     result = agent.execute_engine(

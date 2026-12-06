@@ -292,3 +292,54 @@ def test_review_without_linked_memories_is_unaffected(monkeypatch):
 
     assert api.requeued == [WORK_TASK_ID]
     assert "request_review_memory_update_blocked" not in api.event_types()
+
+
+# ── 4. The gate must not demand an update this session cannot write ────────
+#
+# The review runs under a user-scoped credential (``memory_scope=user``), and
+# ``update_memory`` refuses a memory owned by someone else. A linked memory
+# the session can read but not write is therefore not a satisfiable mandatory
+# target: requiring it turns the attestation check into a forced NEEDS_REWORK
+# that charges the task agent for a credential boundary it cannot see.
+
+OWN_MEMORY = {**LINKED_MEMORY, "owned_by_caller": True}
+FOREIGN_MEMORY_ID = "8f1668ac-02d5-42a6-a1db-07dd96f9f72f"
+FOREIGN_MEMORY = {
+    "memory_id": FOREIGN_MEMORY_ID,
+    "relation": "context",
+    "memory_type": "technical",
+    "content": "Another user's operational note.",
+    "status": "active",
+    "owned_by_caller": False,
+}
+
+
+def test_review_mandatory_set_excludes_memories_the_session_cannot_write():
+    updatable = lifecycle._review_updatable_memories([OWN_MEMORY, FOREIGN_MEMORY])
+
+    assert [memory["memory_id"] for memory in updatable] == [MEMORY_ID]
+
+
+def test_approved_review_of_a_request_that_satisfies_the_gate_is_not_sent_back(
+    monkeypatch,
+):
+    """A genuinely satisfied request must approve, not bounce to needs_rework.
+
+    The only linked memory the session cannot write is context; the reviewer
+    attests to the one it can. Before the gate correction the attestation set
+    included the foreign memory, so this exact output was marked incomplete
+    and the request was set to ``needs_rework`` — spending a rework slot on a
+    verdict that was neither wrong nor actionable by the task agent.
+    """
+    approved_output = f"""REQUEST_REVIEW_DECISION: APPROVED
+FEEDBACK: The deliverable was produced, recorded, and matches the request.
+MEMORIES_UPDATED: {MEMORY_ID}
+HANDOFF_SENT: none
+"""
+    api = _Api(linked_memories=[OWN_MEMORY, FOREIGN_MEMORY])
+
+    _run(monkeypatch, api=api, mcp_config=CARRIER_GRANTED, output=approved_output)
+
+    assert api.status_updates == ["completed"]
+    assert "request_review_memory_update_missing" not in api.event_types()
+    assert "request_review_needs_rework" not in api.event_types()

@@ -4483,6 +4483,16 @@ class LucentDaemon(
                     except Exception as e:
                         log(f"Technical context injection failed (non-fatal): {e}", "DEBUG")
 
+            # Name the task so the sub-agent can pass it explicitly to
+            # log_task_event / record_task_output; both tools also fall back to
+            # the session binding when it is omitted.
+            dispatch_context = f"--- DISPATCH CONTEXT ---\nTask ID: {task_id}"
+            task_context = (
+                f"{dispatch_context}\n\n{task_context}"
+                if task_context
+                else dispatch_context
+            )
+
             # Build and run the sub-agent
             agent_def_id = task.get("agent_definition_id")
             sandbox_config = task.get("sandbox_config")
