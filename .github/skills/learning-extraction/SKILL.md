@@ -59,12 +59,15 @@ Write **no memory** — emit the text summary and finish.
 ## Step 1: Find Unprocessed Experiences
 
 ```
-search_memories(tags=["daemon-result"], limit=20)
 search_memories(tags=["rejection-lesson"], limit=10)
-search_memories(tags=["approval-rejected"], limit=10)
-search_memories(tags=["correction"], limit=10)
-search_memories(tags=["feedback-processed"], limit=10)
+search_memories(tags=["feedback-rejected"], limit=10)
+search_memories(tags=["validated"], limit=10)
+search_memories(tags=["review-outcome"], limit=10)
 ```
+
+This is exactly the tag set the schedule gate (`learning_extraction_has_work`
+memory leg) searches — keep the two in lockstep. Do not add a tag here unless a
+code path or instruction actually writes it.
 
 Filter to memories that do NOT have the `lesson-extracted` tag.
 
@@ -165,20 +168,40 @@ happened since.
 
 ## Step 4: Mark Sources as Processed
 
-```
-update_memory(
-  memory_id="<source_id>",
-  tags=[...existing_tags, "lesson-extracted"]
-)
-```
+`update_memory` is **owner-only**: it accepts a write only when the memory's owner
+is the current effective user. Extraction sources are often `daemon-result` or
+`feedback-rejected` memories created by other users' daemon agents, so tagging
+them is not always possible. Read the source's `username` / `user_id` from the
+search or `get_memory` result and branch on ownership before writing:
+
+- **Owned by the current effective user** — call `update_memory` with the existing
+  tags plus `lesson-extracted`:
+
+  ```
+  update_memory(
+    memory_id="<source_id>",
+    tags=[...existing_tags, "lesson-extracted"]
+  )
+  ```
+
+- **Not owned by the current effective user** — do **not** call `update_memory`.
+  The write is deterministic to fail with
+  `Permission denied: only the owner can update this memory`. Instead, list the
+  processed source IDs in the task result. That result is the durable record of
+  what was processed this run, and leaving the source untouched for its owner is
+  the correct outcome.
 
 Apply `lesson-extracted` **only** when Step 2.5 passed and the recorded content
 includes the sections from Step 3.5.
 
 If a source was reviewed but is not a qualifying lesson (digest, status summary,
-technical KB, general docs), just apply `lesson-extracted` and write nothing. A
-source marked as processed with no memory written is the correct outcome for
-routine material.
+technical KB, general docs) and you own it, just apply `lesson-extracted` and
+write nothing. A source marked as processed with no memory written is the correct
+outcome for routine material.
+
+**Never retry** a `Permission denied: only the owner can update this memory`
+rejection. A retry cannot succeed, because ownership does not change between
+calls.
 
 ## Step 5: Do Not Accumulate
 
@@ -216,7 +239,7 @@ Skipped: J routine experiences
 - **Creating a memory to record that extraction ran** — a no-op run writes nothing.
 - **Extracting from a single trivial occurrence** — wait for a confirming instance before recording a pattern.
 - **Writing lessons too vaguely to be actionable** — "be careful with X" is not a lesson.
-- **Not marking sources as `lesson-extracted`** — leads to re-processing loops.
+- **Not marking owned sources as `lesson-extracted`** — leads to re-processing loops. Sources you do not own cannot be marked; report them in the task result instead.
 - **Tagging digests/KBs as qualifying lessons** — this dilutes lesson quality metrics and breaks extraction audits.
 - **Narrating your own compliance** — recording that you followed the rules this run is not knowledge.
 

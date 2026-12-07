@@ -1537,8 +1537,8 @@ class ScheduleRepository:
                   AND (
                       COALESCE(tags, '{}'::text[])
                       && ARRAY[
-                          'daemon-result', 'rejection-lesson',
-                          'feedback-rejected', 'feedback-approved', 'validated'
+                          'rejection-lesson', 'feedback-rejected',
+                          'validated', 'review-outcome'
                       ]::text[]
                   )
                   AND NOT ('lesson-extracted' = ANY(COALESCE(tags, '{}'::text[])))

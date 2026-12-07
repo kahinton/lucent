@@ -3,7 +3,9 @@
 Covers: cron parsing, schedule CRUD, due schedules, run lifecycle, summary.
 """
 
+import inspect
 import json
+import re
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
 
@@ -1886,6 +1888,37 @@ class TestBuiltInScheduleEligibility:
             )
             is None
         )
+
+    def test_learning_extraction_gate_matches_producer_written_tags(self):
+        """The gate's memory leg must search exactly the tags a producer writes.
+
+        Producer set (task 0 table):
+        - ``rejection-lesson`` / ``feedback-rejected`` — rejection paths in
+          ``src/lucent/api/routers/reviews.py`` and ``src/lucent/web/routes/daemon.py``.
+        - ``validated`` — written by the cognitive / workflow instructions.
+        - ``review-outcome`` — written by the post-completion reviewer
+          (``.github/agents/definitions/request-review/AGENT.md`` Step 7).
+
+        ``daemon-result`` and ``feedback-approved`` have no producer at all and
+        must not be searched: a zero from them is structural, not a drained
+        queue. Keep this assertion in lockstep with the learning-extraction
+        skill's Step 1 search set.
+        """
+        source = inspect.getsource(
+            ScheduleRepository.learning_extraction_has_work
+        )
+        match = re.search(
+            r"&&\s*ARRAY\[(.*?)\]\s*::text\[\]", source, re.DOTALL
+        )
+        assert match, "source-tag ARRAY literal not found in gate SQL"
+        gate_tags = set(re.findall(r"'([^']+)'", match.group(1)))
+
+        assert gate_tags == {
+            "rejection-lesson",
+            "feedback-rejected",
+            "validated",
+            "review-outcome",
+        }
 
     async def test_learning_extraction_positive_candidate(self, repo, db_pool, test_user):
         org_id = str(test_user["organization_id"])
