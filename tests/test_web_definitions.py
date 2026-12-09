@@ -892,7 +892,7 @@ class TestAgentApproveReject:
     async def test_reject_redirects(self, client, agent_def):
         resp = await client.post(
             f"/definitions/agents/{agent_def['id']}/reject",
-            data=_csrf_data(client),
+            data=_csrf_data(client, {"reason": "test rejection"}),
             follow_redirects=False,
         )
         assert resp.status_code == 303
@@ -901,7 +901,7 @@ class TestAgentApproveReject:
         _user, org, _token = web_user
         await client.post(
             f"/definitions/agents/{agent_def['id']}/reject",
-            data=_csrf_data(client),
+            data=_csrf_data(client, {"reason": "test rejection"}),
         )
         repo = DefinitionRepository(db_pool)
         agent = await repo.get_agent(str(agent_def["id"]), str(org["id"]))
@@ -1007,7 +1007,7 @@ class TestSkillApproveReject:
         _user, org, _token = web_user
         await client.post(
             f"/definitions/skills/{skill_def['id']}/reject",
-            data=_csrf_data(client),
+            data=_csrf_data(client, {"reason": "test rejection"}),
         )
         repo = DefinitionRepository(db_pool)
         skill = await repo.get_skill(str(skill_def["id"]), str(org["id"]))
@@ -1148,7 +1148,7 @@ class TestHookApproveReject:
         _user, org, _token = web_user
         await client.post(
             f"/definitions/hooks/{hook_def['id']}/reject",
-            data=_csrf_data(client),
+            data=_csrf_data(client, {"reason": "test rejection"}),
         )
         repo = DefinitionRepository(db_pool)
         hook = await repo.get_hook(str(hook_def["id"]), str(org["id"]))
@@ -1304,7 +1304,7 @@ class TestMcpApproveReject:
         _user, org, _token = web_user
         await client.post(
             f"/definitions/mcp-servers/{mcp_def['id']}/reject",
-            data=_csrf_data(client),
+            data=_csrf_data(client, {"reason": "test rejection"}),
         )
         repo = DefinitionRepository(db_pool)
         server = await repo.get_mcp_server(str(mcp_def["id"]), str(org["id"]))
@@ -1603,7 +1603,7 @@ class TestMemberRoleBlocked:
     async def test_member_can_reject_owned_agent(self, member_client, member_agent_def):
         resp = await member_client.post(
             f"/definitions/agents/{member_agent_def['id']}/reject",
-            data=_csrf_data(member_client),
+            data=_csrf_data(member_client, {"reason": "test rejection"}),
         )
         assert resp.status_code == 303
 
@@ -1642,7 +1642,7 @@ class TestMemberRoleBlocked:
     async def test_member_can_reject_owned_skill(self, member_client, member_skill_def):
         resp = await member_client.post(
             f"/definitions/skills/{member_skill_def['id']}/reject",
-            data=_csrf_data(member_client),
+            data=_csrf_data(member_client, {"reason": "test rejection"}),
         )
         assert resp.status_code == 303
 
@@ -1698,7 +1698,7 @@ class TestMemberRoleBlocked:
         # owner via can_modify). Members without ownership stay blocked.
         resp = await member_client.post(
             f"/definitions/hooks/{member_hook_def['id']}/reject",
-            data=_csrf_data(member_client),
+            data=_csrf_data(member_client, {"reason": "test rejection"}),
             follow_redirects=False,
         )
         assert resp.status_code == 303
@@ -1723,7 +1723,7 @@ class TestMemberRoleBlocked:
         )
         resp2 = await member_client.post(
             f"/definitions/hooks/{shared['id']}/reject",
-            data=_csrf_data(member_client),
+            data=_csrf_data(member_client, {"reason": "test rejection"}),
             follow_redirects=False,
         )
         assert resp2.status_code in (403, 404)
@@ -1767,7 +1767,7 @@ class TestMemberRoleBlocked:
     async def test_member_cannot_reject_mcp(self, member_client, member_mcp_def):
         resp = await member_client.post(
             f"/definitions/mcp-servers/{member_mcp_def['id']}/reject",
-            data=_csrf_data(member_client),
+            data=_csrf_data(member_client, {"reason": "test rejection"}),
         )
         assert resp.status_code == 403
 

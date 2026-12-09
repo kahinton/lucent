@@ -9,6 +9,14 @@ from mcp.server import MCPServer as FastMCP
 from lucent.db import get_pool
 from lucent.db.definitions import BuiltInProtectionError, DefinitionRepository
 from lucent.llm.context import get_llm_context
+from lucent.services.proposal_review import (
+    ProposalRejectionForbiddenError,
+    ProposalRejectionNotFoundError,
+    ProposalRejectionValidationError,
+)
+from lucent.services.proposal_review import (
+    reject_proposal as reject_definition_proposal,
+)
 from lucent.tools.annotations import READ_ONLY
 from lucent.tools.memories import _get_current_user_context
 from lucent.url_validation import SSRFError, validate_url
@@ -528,10 +536,19 @@ Returns: JSON with the skill details, or an error if not found."""
         return json.dumps(skill, default=_serialize)
 
     @mcp.tool(
-        description="""List all pending proposals (agents, skills, MCP servers,
-and sandbox templates awaiting approval).
+        description="""List all pending proposals (agents, skills, hooks, managed
+tools, MCP servers, and sandbox templates awaiting approval).
 
-Returns: JSON with agents, skills, mcp_servers, sandbox_templates arrays and total count."""
+This is the pre-flight check before proposing: search it for the same subject.
+Rejected proposals are preserved with their rejection reason but are
+deliberately excluded from this list, so their absence does not mean the
+subject was never considered. To check whether a subject was rejected, use the
+kind-specific list tool with status='rejected' to find the proposal, then read
+its rejection_reason from the detail view; a repeat attempt on a rejected
+subject also returns the rejection in its 'suppressed' outcome.
+
+Returns: JSON with agents, skills, hooks, managed_tools, mcp_servers,
+sandbox_templates arrays and total count."""
     )
     async def list_proposals() -> str:
         user_id, org_id, role, memory_scope, _ = await _get_current_user_context()
@@ -592,6 +609,53 @@ Returns: JSON with agents, skills, mcp_servers, sandbox_templates arrays and tot
             result.setdefault("sandbox_templates", [])
 
         return json.dumps(result, default=_serialize)
+
+    @mcp.tool(
+        description="""Reject a proposed definition with a required reason.
+
+The proposal is preserved, not deleted: its content, evidence, and metadata
+remain retrievable, and the reviewer's reason, identity, and timestamp are
+recorded. The rejected row leaves the pending-proposal queue.
+
+Args:
+    kind: one of agent, skill, hook, managed_tool, mcp_server
+    proposal_id: UUID of the proposal
+    reason: non-empty explanation for the rejection (required)
+
+Returns: JSON with the preserved record — its id, status 'rejected',
+``rejection_reason``, and the rejecting user and timestamp. The decision is
+final: do not retry it. An already-rejected proposal returns the existing
+record and changes nothing. An error means the rejection did not happen and a
+retry will not change that: 422 for a blank reason or unknown kind, 403 when
+the rejection is not yours to make, 404 when no rejectable proposal is visible
+to you."""
+    )
+    async def reject_proposal(kind: str, proposal_id: str, reason: str) -> str:
+        user_id, org_id, user_role, memory_scope, _ = await _get_current_user_context()
+        if not org_id:
+            return json.dumps({"error": "No organization context"})
+        if not user_id:
+            return json.dumps({"error": "No user context"})
+
+        pool = await get_pool()
+        try:
+            record = await reject_definition_proposal(
+                pool=pool,
+                kind=kind,
+                proposal_id=proposal_id,
+                reason=reason,
+                user_id=user_id,
+                org_id=org_id,
+                role=user_role,
+                memory_scope=memory_scope,
+            )
+        except ProposalRejectionValidationError as exc:
+            return json.dumps({"error": str(exc), "code": 422})
+        except ProposalRejectionForbiddenError as exc:
+            return json.dumps({"error": str(exc), "code": 403})
+        except ProposalRejectionNotFoundError as exc:
+            return json.dumps({"error": str(exc), "code": 404})
+        return json.dumps(record, default=_serialize)
 
     # ── Write tools ──────────────────────────────────────────────────────
 
@@ -1994,6 +2058,8 @@ Returns: JSON with the recorded decision, or an error."""
 
         from lucent.db.definitions import (
             DefinitionRepository as _Repo,
+        )
+        from lucent.db.definitions import (
             get_authorized_definitions_pool,
             normalize_capability_type,
         )

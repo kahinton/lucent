@@ -347,11 +347,11 @@ def test_definition_mutations_audited_without_audit_repo(entity, mutate, actor_o
     "mutate",
     [
         lambda repo: repo.approve_agent(AGENT_ID, ORG_ID, USER_ID),
-        lambda repo: repo.reject_agent(AGENT_ID, ORG_ID, USER_ID),
+        lambda repo: repo.reject_agent(AGENT_ID, ORG_ID, USER_ID, reason="test"),
         lambda repo: repo.approve_skill(AGENT_ID, ORG_ID, USER_ID),
         lambda repo: repo.approve_hook(AGENT_ID, ORG_ID, USER_ID),
         lambda repo: repo.approve_managed_tool(TOOL_ID, ORG_ID, USER_ID),
-        lambda repo: repo.reject_managed_tool(TOOL_ID, ORG_ID, USER_ID),
+        lambda repo: repo.reject_managed_tool(TOOL_ID, ORG_ID, USER_ID, reason="test"),
         lambda repo: repo.approve_mcp_server(AGENT_ID, ORG_ID, USER_ID),
     ],
 )

@@ -14,6 +14,7 @@ Covers:
 from unittest.mock import AsyncMock, patch
 from uuid import UUID, uuid4
 
+import pytest
 import pytest_asyncio
 
 from lucent.db import AuditRepository, OrganizationRepository, UserRepository
@@ -236,6 +237,7 @@ class TestAgentLifecycleAudit:
         agent = await _create_test_agent(def_repo, da_org["id"], da_user["id"])
         await def_repo.reject_agent(
             str(agent["id"]), str(da_org["id"]), str(da_user["id"]),
+            reason="test rejection",
         )
         entries = await _fetch_audit_entries(db_pool, da_org["id"])
 
@@ -311,6 +313,7 @@ class TestSkillLifecycleAudit:
         skill = await _create_test_skill(def_repo, da_org["id"], da_user["id"])
         await def_repo.reject_skill(
             str(skill["id"]), str(da_org["id"]), str(da_user["id"]),
+            reason="test rejection",
         )
         entries = await _fetch_audit_entries(db_pool, da_org["id"])
 
@@ -329,6 +332,59 @@ class TestSkillLifecycleAudit:
         assert len(delete_entries) == 1
         assert delete_entries[0]["context"]["definition_type"] == "skill"
         assert delete_entries[0]["context"]["definition_id"] == skill_id
+
+    async def test_reject_skill_persists_reason_and_is_idempotent(
+        self, db_pool, def_repo, da_org, da_user
+    ):
+        skill = await _create_test_skill(def_repo, da_org["id"], da_user["id"])
+        before = dict(skill)
+
+        first = await def_repo.reject_skill(
+            str(skill["id"]), str(da_org["id"]), str(da_user["id"]),
+            reason="  superseded by an existing skill  ",
+        )
+        assert first["status"] == "rejected"
+        assert first["rejection_reason"] == "superseded by an existing skill"
+        assert str(first["rejected_by"]) == str(da_user["id"])
+        assert first["rejected_at"] is not None
+        # The row and its content/metadata survive the rejection unchanged.
+        assert first["content"] == before["content"]
+        assert first["proposal_reason"] == before["proposal_reason"]
+        assert first["proposal_evidence"] == before["proposal_evidence"]
+
+        async with db_pool.acquire() as conn:
+            snapshot = dict(await conn.fetchrow(
+                "SELECT * FROM skill_definitions WHERE id = $1", skill["id"]
+            ))
+
+        second = await def_repo.reject_skill(
+            str(skill["id"]), str(da_org["id"]), str(da_user["id"]),
+            reason="a different reason",
+        )
+        async with db_pool.acquire() as conn:
+            after = dict(await conn.fetchrow(
+                "SELECT * FROM skill_definitions WHERE id = $1", skill["id"]
+            ))
+
+        # Idempotent: same record returned, no column (including timestamps)
+        # changed, and the original reason is retained.
+        assert second is not None
+        assert str(second["id"]) == str(skill["id"])
+        assert snapshot == after
+        assert after["rejection_reason"] == "superseded by an existing skill"
+
+    async def test_reject_skill_requires_non_empty_reason(
+        self, def_repo, da_org, da_user
+    ):
+        skill = await _create_test_skill(def_repo, da_org["id"], da_user["id"])
+        with pytest.raises(ValueError):
+            await def_repo.reject_skill(
+                str(skill["id"]), str(da_org["id"]), str(da_user["id"]),
+                reason="   ",
+            )
+        stored = await def_repo.get_skill(str(skill["id"]), str(da_org["id"]))
+        assert stored["status"] == "proposed"
+        assert stored["rejection_reason"] is None
 
 
 # ============================================================================
@@ -382,6 +438,7 @@ class TestMCPServerLifecycleAudit:
         mcp = await _create_test_mcp(def_repo, da_org["id"], da_user["id"])
         await def_repo.reject_mcp_server(
             str(mcp["id"]), str(da_org["id"]), str(da_user["id"]),
+            reason="test rejection",
         )
         entries = await _fetch_audit_entries(db_pool, da_org["id"])
 

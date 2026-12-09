@@ -331,9 +331,37 @@ class TestAgentApproval:
         )
         agent_id = create_resp.json()["id"]
 
-        resp = await client.post(f"/api/definitions/agents/{agent_id}/reject")
+        resp = await client.post(
+            f"/api/definitions/agents/{agent_id}/reject",
+            json={"reason": "Duplicate of an existing agent"},
+        )
         assert resp.status_code == 200
         assert resp.json()["status"] == "rejected"
+        assert resp.json()["rejection_reason"] == "Duplicate of an existing agent"
+
+    async def test_reject_requires_non_empty_reason(self, client, def_prefix):
+        create_resp = await client.post(
+            "/api/definitions/agents",
+            json={
+                "name": f"{def_prefix}reject_no_reason",
+                "description": "To reject",
+                "content": "# Reject me",
+            },
+        )
+        agent_id = create_resp.json()["id"]
+
+        missing = await client.post(f"/api/definitions/agents/{agent_id}/reject")
+        assert missing.status_code == 422
+
+        blank = await client.post(
+            f"/api/definitions/agents/{agent_id}/reject",
+            json={"reason": "   "},
+        )
+        assert blank.status_code == 422
+
+        # A refused rejection must not mutate the row.
+        get_resp = await client.get(f"/api/definitions/agents/{agent_id}")
+        assert get_resp.json()["status"] == "proposed"
 
     async def test_approve_already_active_fails(self, client, def_prefix):
         create_resp = await client.post(
@@ -453,9 +481,13 @@ class TestSkillCRUD:
         )
         skill_id = create_resp.json()["id"]
 
-        resp = await client.post(f"/api/definitions/skills/{skill_id}/reject")
+        resp = await client.post(
+            f"/api/definitions/skills/{skill_id}/reject",
+            json={"reason": "Not generalizable"},
+        )
         assert resp.status_code == 200
         assert resp.json()["status"] == "rejected"
+        assert resp.json()["rejection_reason"] == "Not generalizable"
 
     async def test_delete_skill(self, client, def_prefix):
         create_resp = await client.post(
@@ -548,9 +580,13 @@ class TestMCPServerCRUD:
         )
         server_id = create_resp.json()["id"]
 
-        resp = await client.post(f"/api/definitions/mcp-servers/{server_id}/reject")
+        resp = await client.post(
+            f"/api/definitions/mcp-servers/{server_id}/reject",
+            json={"reason": "Server is unreachable"},
+        )
         assert resp.status_code == 200
         assert resp.json()["status"] == "rejected"
+        assert resp.json()["rejection_reason"] == "Server is unreachable"
 
     async def test_discover_mcp_tools_uses_cache(self, client, def_prefix, monkeypatch):
         create_resp = await client.post(
@@ -977,3 +1013,59 @@ class TestProposals:
         resp = await client.get("/api/definitions/proposals")
         agent_names = [a["name"] for a in resp.json()["agents"]]
         assert f"{def_prefix}approved_not_proposed" not in agent_names
+
+
+# ============================================================================
+# Generic proposal rejection endpoint (same service as the MCP tool)
+# ============================================================================
+
+
+class TestGenericProposalRejection:
+    async def test_reject_skill_via_generic_endpoint(self, client, def_prefix):
+        create_resp = await client.post(
+            "/api/definitions/skills",
+            json={
+                "name": f"{def_prefix}generic_reject_skill",
+                "description": "To reject",
+                "content": "# Reject me\nbody preserved",
+            },
+        )
+        skill_id = create_resp.json()["id"]
+
+        resp = await client.post(
+            f"/api/definitions/proposals/skill/{skill_id}/reject",
+            json={"reason": "Duplicate of an existing skill"},
+        )
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["status"] == "rejected"
+        assert body["rejection_reason"] == "Duplicate of an existing skill"
+        assert body["content"] == "# Reject me\nbody preserved"
+
+    async def test_generic_endpoint_requires_non_empty_reason(self, client, def_prefix):
+        create_resp = await client.post(
+            "/api/definitions/skills",
+            json={
+                "name": f"{def_prefix}generic_no_reason",
+                "description": "To reject",
+                "content": "# Reject me",
+            },
+        )
+        skill_id = create_resp.json()["id"]
+
+        blank = await client.post(
+            f"/api/definitions/proposals/skill/{skill_id}/reject",
+            json={"reason": "   "},
+        )
+        assert blank.status_code == 422
+
+        get_resp = await client.get(f"/api/definitions/skills/{skill_id}")
+        assert get_resp.json()["status"] == "proposed"
+
+    async def test_generic_endpoint_unknown_id_is_404(self, client):
+        resp = await client.post(
+            f"/api/definitions/proposals/skill/{uuid4()}/reject",
+            json={"reason": "anything"},
+        )
+        assert resp.status_code == 404
+        assert resp.json()["detail"] == "Proposal not found"

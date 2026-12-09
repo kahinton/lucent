@@ -44,7 +44,7 @@
         <div class="flex gap-2 shrink-0">
             {% if can_approve and definition.status in ('proposed', 'owner_approved') %}
             <form method="POST" action="/definitions/{{ definition_type }}s/{{ definition.id }}/approve"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="px-4 py-2 text-sm bg-green-600 text-white rounded-md hover:bg-green-700 font-medium">{{ approval_label }}</button></form>
-            <form method="POST" action="/definitions/{{ definition_type }}s/{{ definition.id }}/reject"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><button type="submit" class="px-4 py-2 text-sm bg-red-50 text-red-700 rounded-md hover:bg-red-100 font-medium">Reject</button></form>
+            <form method="POST" action="/definitions/{{ definition_type }}s/{{ definition.id }}/reject" class="flex gap-2"><input type="hidden" name="csrf_token" value="{{ csrf_token }}"><input type="text" name="reason" required maxlength="2000" placeholder="Reason for rejecting" aria-label="Reason for rejecting" class="px-2 py-1 text-sm border border-gray-300 rounded-md"><button type="submit" class="px-4 py-2 text-sm bg-red-50 text-red-700 rounded-md hover:bg-red-100 font-medium">Reject</button></form>
             {% endif %}
             {% if definition.scope != 'built-in' %}
             <button type="button" id="edit-definition-btn" class="px-4 py-2 text-sm bg-gray-100 text-gray-700 rounded-md hover:bg-gray-200 font-medium">Edit</button>

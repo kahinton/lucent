@@ -18,6 +18,7 @@ The agent is the structural hub; see ``lucent.agent_capabilities``.
 """
 
 import copy
+import hashlib
 import json
 import logging
 import re
@@ -156,6 +157,148 @@ def _prepare_json_schema(schema: dict | None, field_name: str) -> dict | None:
     except SchemaError as exc:
         raise ValueError(f"{field_name} is not valid JSON Schema: {exc.message}") from exc
     return normalized
+
+
+# ── Proposal dedup (deterministic; no model call) ────────────────────────
+#
+# A "proposal" is a definition row inserted in a proposed/open state. Before a
+# second row is inserted for the same idea, the repository compares the attempt
+# against the existing rows with purely mechanical rules, so the outcome is
+# unit-testable with fixed inputs and cannot drift with model wording:
+#
+#   * subject    — the name lowercased, whitespace collapsed, and with a
+#                  trailing version marker (``-v2``/``_v3``) removed. Names are
+#                  unique per organization, so two proposals sharing a subject
+#                  are the same idea by construction.
+#   * content fp — sha256 of the content with line endings normalized and
+#                  trailing whitespace stripped; a reformatted copy of the same
+#                  definition is still the same content.
+#   * evidence   — compared as a set of canonical leaf facts. An attempt is
+#                  "materially new" iff it asserts at least one fact the
+#                  existing row does not. Byte-identical evidence is not new.
+#
+# Equivalence is name match OR content-fingerprint match. Deliberately
+# conservative: a genuinely different name *and* different content is a new
+# proposal even if it is semantically similar (a blind spot recorded in the
+# task report). When unsure the code CREATEs rather than swallowing a
+# proposal.
+
+PROPOSAL_OPEN_STATUSES: Final[tuple[str, ...]] = ("proposed", "owner_approved")
+PROPOSAL_HISTORY_KEY: Final[str] = "_proposal_history"
+PROPOSAL_PRIOR_REJECTION_KEY: Final[str] = "prior_rejection"
+PROPOSAL_OUTCOMES: Final[frozenset[str]] = frozenset(
+    {"created", "existing", "updated", "suppressed"}
+)
+
+_VERSION_SUFFIX_RE = re.compile(r"[-_ ]?v\d+$")
+
+
+def _normalize_proposal_name(name: str) -> str:
+    """Return the deterministic subject key for a proposal name."""
+    value = re.sub(r"\s+", " ", (name or "").strip().lower())
+    return _VERSION_SUFFIX_RE.sub("", value).strip()
+
+
+def _proposal_content_fingerprint(content: str) -> str:
+    """sha256 of content with line endings and trailing whitespace normalized.
+
+    Returns ``""`` for empty content: an empty body is not evidence that two
+    proposals (e.g. two config-only hooks) are the same one.
+    """
+    normalized = "\n".join(
+        line.rstrip()
+        for line in (content or "")
+        .replace("\r\n", "\n")
+        .replace("\r", "\n")
+        .strip()
+        .split("\n")
+    )
+    if not normalized:
+        return ""
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _canonical_json(value: Any) -> str:
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _evidence_facts(value: Any, prefix: str = "") -> frozenset[str]:
+    """Flatten evidence into canonical leaf facts (order-insensitive)."""
+    if isinstance(value, dict):
+        facts: set[str] = set()
+        for key in sorted(value):
+            if key == PROPOSAL_HISTORY_KEY:
+                continue
+            child = f"{prefix}.{key}" if prefix else str(key)
+            facts |= _evidence_facts(value[key], child)
+        return frozenset(facts)
+    if isinstance(value, list):
+        return frozenset(f"{prefix}[]={_canonical_json(item)}" for item in value)
+    return frozenset({f"{prefix}={_canonical_json(value)}"})
+
+
+def _materially_new_evidence(
+    new_evidence: dict | None, existing_evidence: dict | None,
+) -> list[str]:
+    """Facts asserted by the new attempt that the existing row never asserted.
+
+    An empty list means the attempt carries no materially new evidence — the
+    existing proposal (or its rejection) already covered it.
+    """
+    new_facts = _evidence_facts(new_evidence or {})
+    existing_facts = _evidence_facts(existing_evidence or {})
+    return sorted(new_facts - existing_facts)
+
+
+def _merge_proposal_evidence(
+    existing_evidence: dict | None,
+    new_evidence: dict | None,
+    *,
+    actor: str,
+    added: list[str],
+) -> dict:
+    """Merge new evidence into an existing proposal without losing history.
+
+    Newest value wins for a changed key; every merge is appended to
+    ``_proposal_history`` so a reviewer can see which attempt added what. The
+    row's ``created_at``/``created_by`` are never touched — only the caller's
+    evidence columns.
+    """
+    merged = dict(existing_evidence or {})
+    for key, value in (new_evidence or {}).items():
+        if key == PROPOSAL_HISTORY_KEY:
+            continue
+        merged[key] = copy.deepcopy(value)
+    history = list(merged.get(PROPOSAL_HISTORY_KEY) or [])
+    history.append({
+        "attempt": len(history) + 1,
+        "outcome": "updated",
+        "by": actor,
+        "at": datetime.now(timezone.utc).isoformat(),
+        "added_evidence": added,
+    })
+    merged[PROPOSAL_HISTORY_KEY] = history
+    return merged
+
+
+def _evidence_dict(value: Any) -> dict:
+    if isinstance(value, dict):
+        return dict(value)
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except (TypeError, ValueError):
+            return {}
+        return decoded if isinstance(decoded, dict) else {}
+    return {}
+
+
+def _iso_or_none(value: Any) -> str | None:
+    if value is None:
+        return None
+    if hasattr(value, "isoformat"):
+        return value.isoformat()
+    return str(value)
 VALID_HOOK_ACTION_TYPES = frozenset({"memory_lookup", "message_memory_lookup", "static_context", "command"})
 DEFAULT_AGENT_HOOK_NAMES = ("file-memory-lookup", "message-memory-lookup")
 
@@ -1014,6 +1157,208 @@ class DefinitionRepository:
             row = await conn.fetchrow(query, *params)
         return self._normalize_definition_row(row)
 
+    @staticmethod
+    def _best_proposal_match(
+        rows: Any, *, norm_name: str, fingerprint: str,
+    ) -> tuple[Any | None, str | None]:
+        """Pick the single best equivalent row, deterministically.
+
+        Ranking: name+content match first, content-only next, name-only last;
+        ties broken by oldest ``created_at`` then id so two callers always
+        agree on which row is "the" existing proposal.
+        """
+        scored: list[tuple[int, float, str, Any]] = []
+        for row in rows or ():
+            by_name = _normalize_proposal_name(row.get("name") or "") == norm_name
+            by_content = bool(fingerprint) and (
+                _proposal_content_fingerprint(row.get("content") or "") == fingerprint
+            )
+            if not (by_name or by_content):
+                continue
+            if by_name and by_content:
+                rank, matched_by = 0, "name_and_content"
+            elif by_content:
+                rank, matched_by = 1, "content"
+            else:
+                rank, matched_by = 2, "name"
+            created = row.get("created_at")
+            created_ts = created.timestamp() if hasattr(created, "timestamp") else 0.0
+            scored.append((rank, created_ts, str(row.get("id")), matched_by, row))
+        if not scored:
+            return None, None
+        scored.sort(key=lambda item: (item[0], item[1], item[2]))
+        best = scored[0]
+        return best[4], best[3]
+
+    async def _decide_proposal_attempt(
+        self,
+        conn: Any,
+        *,
+        table: str,
+        kind: str,
+        org_id: str,
+        name: str,
+        content: str,
+        proposal_evidence: dict | None,
+        created_by: str,
+        normalize: Any,
+    ) -> dict:
+        """Decide what a propose attempt should do, under a transaction lock.
+
+        MUST be called inside an open transaction: the advisory locks protect
+        the read-decide-write window, so two concurrent cycles cannot both
+        insert an equivalent row. Returns the outcome plus either the existing
+        row (``existing``/``updated``), the suppression record, or the evidence
+        the caller should insert.
+
+        Outcomes:
+          * ``existing``   — equivalent open proposal, nothing new; insert nothing.
+          * ``updated``    — same subject, materially new evidence; merged in place.
+          * ``suppressed`` — equivalent rejected proposal, nothing new; insert nothing.
+          * ``created``    — genuinely new; caller inserts (evidence may carry a
+                             ``prior_rejection`` reference when it supersedes a
+                             rejection with new evidence).
+        """
+        norm_name = _normalize_proposal_name(name)
+        fingerprint = _proposal_content_fingerprint(content)
+        candidate_evidence = _evidence_dict(proposal_evidence)
+
+        # Serialize on both the subject and the content fingerprint, in sorted
+        # order (stable lock ordering, no deadlock). Locking both means a
+        # rename and a reformat arriving together still see each other.
+        lock_keys = {f"{kind}:{org_id}:name:{norm_name}"}
+        if fingerprint:
+            lock_keys.add(f"{kind}:{org_id}:content:{fingerprint}")
+        for key in sorted(lock_keys):
+            await conn.execute(
+                "SELECT pg_advisory_xact_lock(hashtext($1)::bigint)", key,
+            )
+
+        open_rows = await conn.fetch(
+            f"SELECT * FROM {table} "
+            "WHERE organization_id = $1 AND status = ANY($2::text[])",
+            org_id,
+            list(PROPOSAL_OPEN_STATUSES),
+        )
+        open_match, open_matched_by = self._best_proposal_match(
+            open_rows, norm_name=norm_name, fingerprint=fingerprint,
+        )
+        if open_match is not None:
+            existing_evidence = _evidence_dict(open_match.get("proposal_evidence"))
+            added = _materially_new_evidence(candidate_evidence, existing_evidence)
+            if not added:
+                return {
+                    "outcome": "existing",
+                    "row": normalize(open_match),
+                    "matched_id": str(open_match["id"]),
+                    "matched_by": open_matched_by,
+                }
+            merged = _merge_proposal_evidence(
+                existing_evidence, candidate_evidence,
+                actor=created_by, added=added,
+            )
+            updated = await conn.fetchrow(
+                f"UPDATE {table} SET proposal_evidence = $1::jsonb, updated_at = NOW() "
+                "WHERE id = $2 AND organization_id = $3 RETURNING *",
+                json.dumps(merged),
+                open_match["id"],
+                org_id,
+            )
+            return {
+                "outcome": "updated",
+                "row": normalize(updated),
+                "matched_id": str(open_match["id"]),
+                "matched_by": open_matched_by,
+                "added_evidence": added,
+            }
+
+        rejected_rows = await conn.fetch(
+            f"SELECT * FROM {table} "
+            "WHERE organization_id = $1 AND status = 'rejected'",
+            org_id,
+        )
+        rejected_match, rejected_matched_by = self._best_proposal_match(
+            rejected_rows, norm_name=norm_name, fingerprint=fingerprint,
+        )
+        if rejected_match is not None:
+            rejected_evidence = _evidence_dict(rejected_match.get("proposal_evidence"))
+            added = _materially_new_evidence(candidate_evidence, rejected_evidence)
+            prior = {
+                "id": str(rejected_match["id"]),
+                "name": rejected_match.get("name"),
+                "reason": rejected_match.get("rejection_reason"),
+                "rejected_at": _iso_or_none(rejected_match.get("rejected_at")),
+                "rejected_by": _iso_or_none(rejected_match.get("rejected_by")),
+                "matched_by": rejected_matched_by,
+            }
+            if not added:
+                return {
+                    "outcome": "suppressed",
+                    "row": None,
+                    "suppressed_by": prior,
+                }
+            candidate_evidence[PROPOSAL_PRIOR_REJECTION_KEY] = prior
+            return {
+                "outcome": "created",
+                "row": None,
+                "evidence": candidate_evidence,
+                "prior_rejection": prior,
+            }
+
+        return {"outcome": "created", "row": None, "evidence": candidate_evidence}
+
+    async def _proposal_short_circuit(
+        self,
+        decision: dict,
+        *,
+        definition_type: str,
+        org_id: str,
+        created_by: str,
+        name: str,
+        proposal_reason: str | None,
+        proposal_evidence: dict | None,
+    ) -> dict:
+        """Build the return value when a propose attempt inserted nothing.
+
+        ``existing`` and ``suppressed`` mutate nothing at all. ``updated`` has
+        already written the merged row inside the transaction; this only adds
+        the audit trail for it.
+        """
+        outcome = decision["outcome"]
+        if outcome == "suppressed":
+            return {
+                "id": None,
+                "name": name,
+                "status": None,
+                "proposal_reason": proposal_reason,
+                "proposal_evidence": _evidence_dict(proposal_evidence),
+                "proposal_outcome": "suppressed",
+                "suppressed_by": decision["suppressed_by"],
+            }
+
+        result = decision["row"]
+        result["proposal_outcome"] = outcome
+        result["dedup"] = {
+            "matched_id": decision.get("matched_id"),
+            "matched_by": decision.get("matched_by"),
+        }
+        if outcome == "updated":
+            await self._audit(
+                DEFINITION_UPDATE, org_id, definition_type, str(result["id"]),
+                user_id=created_by,
+                context={
+                    "updated_fields": ["proposal_evidence"],
+                    "proposal_outcome": "updated",
+                    "matched_by": decision.get("matched_by"),
+                    "added_evidence": decision.get("added_evidence"),
+                },
+                notes=(
+                    f"Merged new evidence into {definition_type} proposal "
+                    f"'{result['id']}'"
+                ),
+            )
+        return result
+
     async def create_agent(
         self,
         name: str,
@@ -1044,15 +1389,51 @@ class DefinitionRepository:
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
             RETURNING *
         """
+        # A propose attempt is a proposed row carrying the proposer's rationale.
+        # Dedup lives here, the function that inserts the row, so every path
+        # that files a proposal (MCP tool, REST, daemon) is covered — not only
+        # the caller we happen to know about.
+        is_proposal = status == "proposed" and proposal_reason is not None
+        decision: dict | None = None
         async with scoped_acquire_on(
             self.pool, organization_id=org_id
         ) as conn:
-            row = await conn.fetchrow(
-                query, name, description, content, status, scope, created_by, org_id,
-                owner_user_id, owner_group_id, proposal_reason,
-                json.dumps(proposal_evidence or {}),
+            async with conn.transaction():
+                if is_proposal:
+                    decision = await self._decide_proposal_attempt(
+                        conn,
+                        table="agent_definitions",
+                        kind="agent",
+                        org_id=org_id,
+                        name=name,
+                        content=content,
+                        proposal_evidence=proposal_evidence,
+                        created_by=created_by,
+                        normalize=self._normalize_definition_row,
+                    )
+                    if decision["outcome"] != "created":
+                        row = None
+                    else:
+                        proposal_evidence = decision["evidence"]
+                if decision is None or decision["outcome"] == "created":
+                    row = await conn.fetchrow(
+                        query, name, description, content, status, scope, created_by, org_id,
+                        owner_user_id, owner_group_id, proposal_reason,
+                        json.dumps(proposal_evidence or {}),
+                    )
+        if is_proposal and decision["outcome"] != "created":
+            return await self._proposal_short_circuit(
+                decision,
+                definition_type="agent",
+                org_id=org_id,
+                created_by=created_by,
+                name=name,
+                proposal_reason=proposal_reason,
+                proposal_evidence=proposal_evidence,
             )
         result = self._normalize_definition_row(row)
+        if is_proposal:
+            result["proposal_outcome"] = "created"
         await self._audit(
             DEFINITION_CREATE, org_id, "agent", str(result["id"]),
             user_id=created_by, notes=f"Created agent '{name}'",
@@ -1121,24 +1502,105 @@ class DefinitionRepository:
             )
         return result
 
-    async def reject_agent(self, agent_id: str, org_id: str, approved_by: str) -> dict | None:
-        query = """
-            UPDATE agent_definitions
-            SET status = 'rejected', approved_by = $3, approved_at = NOW(), updated_at = NOW()
-            WHERE id = $1 AND organization_id = $2 AND status = 'proposed'
+    # ── Rejection ─────────────────────────────────────────────────────────
+
+    # Only these tables participate in the proposal queue and carry the
+    # rejection columns added by migration 179. The set is fixed here so a
+    # table name can never reach SQL from caller input.
+    _REJECTION_TABLES: Final = frozenset({
+        "agent_definitions",
+        "skill_definitions",
+        "hook_definitions",
+        "managed_tool_definitions",
+        "mcp_server_configs",
+    })
+
+    @staticmethod
+    def _require_rejection_reason(reason: str | None) -> str:
+        """Return a non-empty, stripped rejection reason or raise."""
+        cleaned = (reason or "").strip()
+        if not cleaned:
+            raise ValueError(
+                "A non-empty rejection reason is required to reject a proposal."
+            )
+        return cleaned
+
+    async def _reject(
+        self,
+        *,
+        table: str,
+        kind: str,
+        record_id: str,
+        org_id: str,
+        rejected_by: str,
+        reason: str | None,
+        rejectable_statuses: tuple[str, ...],
+        normalize: Any,
+    ) -> dict | None:
+        """Move a proposal to ``rejected`` while preserving the row.
+
+        The row, its content, evidence, and metadata are kept; only the status
+        and the rejection provenance columns change. The transition is
+        idempotent: a row that is already ``rejected`` is returned unchanged
+        (no UPDATE, no audit row, timestamps untouched). ``None`` means the
+        row does not exist or is in a status that cannot be rejected.
+        """
+        reason = self._require_rejection_reason(reason)
+        if table not in self._REJECTION_TABLES:
+            raise ValueError(f"Unsupported rejection table: {table}")
+        query = f"""
+            UPDATE {table}
+            SET status = 'rejected',
+                approved_by = $3, approved_at = NOW(),
+                rejected_by = $3, rejected_at = NOW(),
+                rejection_reason = $4,
+                updated_at = NOW()
+            WHERE id = $1 AND organization_id = $2
+              AND status = ANY($5::varchar[])
             RETURNING *
         """
         async with scoped_acquire_on(
             self.pool, organization_id=org_id
         ) as conn:
-            row = await conn.fetchrow(query, agent_id, org_id, approved_by)
-        result = self._normalize_definition_row(row)
+            row = await conn.fetchrow(
+                query,
+                record_id,
+                org_id,
+                rejected_by,
+                reason,
+                list(rejectable_statuses),
+            )
+            if row is None:
+                existing = await conn.fetchrow(
+                    f"SELECT * FROM {table} WHERE id = $1 AND organization_id = $2",
+                    record_id,
+                    org_id,
+                )
+                if existing is not None and existing["status"] == "rejected":
+                    return normalize(existing)
+                return None
+        result = normalize(row)
         if result:
             await self._audit(
-                DEFINITION_REJECT, org_id, "agent", agent_id,
-                user_id=approved_by, notes=f"Rejected agent '{agent_id}'",
+                DEFINITION_REJECT, org_id, kind, record_id,
+                user_id=rejected_by,
+                notes=f"Rejected {kind.replace('_', ' ')} '{record_id}'",
             )
         return result
+
+    async def reject_agent(
+        self, agent_id: str, org_id: str, approved_by: str, *, reason: str,
+    ) -> dict | None:
+        return await self._reject(
+            table="agent_definitions",
+            kind="agent",
+            record_id=agent_id,
+            org_id=org_id,
+            rejected_by=approved_by,
+            reason=reason,
+            rejectable_statuses=("proposed",),
+            normalize=self._normalize_definition_row,
+        )
 
     async def delete_agent(self, agent_id: str, org_id: str) -> bool:
         async with scoped_acquire_on(
@@ -1272,15 +1734,47 @@ class DefinitionRepository:
             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
             RETURNING *
         """
+        is_proposal = status == "proposed" and proposal_reason is not None
+        decision: dict | None = None
         async with scoped_acquire_on(
             self.pool, organization_id=org_id
         ) as conn:
-            row = await conn.fetchrow(
-                query, name, description, content, status, scope, created_by, org_id,
-                owner_user_id, owner_group_id, proposal_reason,
-                json.dumps(proposal_evidence or {}),
+            async with conn.transaction():
+                if is_proposal:
+                    decision = await self._decide_proposal_attempt(
+                        conn,
+                        table="skill_definitions",
+                        kind="skill",
+                        org_id=org_id,
+                        name=name,
+                        content=content,
+                        proposal_evidence=proposal_evidence,
+                        created_by=created_by,
+                        normalize=self._normalize_definition_row,
+                    )
+                    if decision["outcome"] != "created":
+                        row = None
+                    else:
+                        proposal_evidence = decision["evidence"]
+                if decision is None or decision["outcome"] == "created":
+                    row = await conn.fetchrow(
+                        query, name, description, content, status, scope, created_by, org_id,
+                        owner_user_id, owner_group_id, proposal_reason,
+                        json.dumps(proposal_evidence or {}),
+                    )
+        if is_proposal and decision["outcome"] != "created":
+            return await self._proposal_short_circuit(
+                decision,
+                definition_type="skill",
+                org_id=org_id,
+                created_by=created_by,
+                name=name,
+                proposal_reason=proposal_reason,
+                proposal_evidence=proposal_evidence,
             )
         result = self._normalize_definition_row(row)
+        if is_proposal:
+            result["proposal_outcome"] = "created"
         await self._audit(
             DEFINITION_CREATE, org_id, "skill", str(result["id"]),
             user_id=created_by, notes=f"Created skill '{name}'",
@@ -1306,24 +1800,19 @@ class DefinitionRepository:
             )
         return result
 
-    async def reject_skill(self, skill_id: str, org_id: str, approved_by: str) -> dict | None:
-        query = """
-            UPDATE skill_definitions
-            SET status = 'rejected', approved_by = $3, approved_at = NOW(), updated_at = NOW()
-            WHERE id = $1 AND organization_id = $2 AND status = 'proposed'
-            RETURNING *
-        """
-        async with scoped_acquire_on(
-            self.pool, organization_id=org_id
-        ) as conn:
-            row = await conn.fetchrow(query, skill_id, org_id, approved_by)
-        result = self._normalize_definition_row(row)
-        if result:
-            await self._audit(
-                DEFINITION_REJECT, org_id, "skill", skill_id,
-                user_id=approved_by, notes=f"Rejected skill '{skill_id}'",
-            )
-        return result
+    async def reject_skill(
+        self, skill_id: str, org_id: str, approved_by: str, *, reason: str,
+    ) -> dict | None:
+        return await self._reject(
+            table="skill_definitions",
+            kind="skill",
+            record_id=skill_id,
+            org_id=org_id,
+            rejected_by=approved_by,
+            reason=reason,
+            rejectable_statuses=("proposed",),
+            normalize=self._normalize_definition_row,
+        )
 
     async def delete_skill(self, skill_id: str, org_id: str) -> bool:
         async with scoped_acquire_on(
@@ -1527,27 +2016,59 @@ class DefinitionRepository:
                     $13, $14::jsonb)
             RETURNING *
         """
+        is_proposal = status == "proposed" and proposal_reason is not None
+        decision: dict | None = None
         async with scoped_acquire_on(
             self.pool, organization_id=org_id
         ) as conn:
-            row = await conn.fetchrow(
-                query,
-                name,
-                description,
-                trigger_event,
-                action_type,
-                content,
-                json.dumps(config or {}),
-                status,
-                scope,
-                created_by,
-                org_id,
-                owner_user_id,
-                owner_group_id,
-                proposal_reason,
-                json.dumps(proposal_evidence or {}),
+            async with conn.transaction():
+                if is_proposal:
+                    decision = await self._decide_proposal_attempt(
+                        conn,
+                        table="hook_definitions",
+                        kind="hook",
+                        org_id=org_id,
+                        name=name,
+                        content=content,
+                        proposal_evidence=proposal_evidence,
+                        created_by=created_by,
+                        normalize=self._normalize_hook_row,
+                    )
+                    if decision["outcome"] != "created":
+                        row = None
+                    else:
+                        proposal_evidence = decision["evidence"]
+                if decision is None or decision["outcome"] == "created":
+                    row = await conn.fetchrow(
+                        query,
+                        name,
+                        description,
+                        trigger_event,
+                        action_type,
+                        content,
+                        json.dumps(config or {}),
+                        status,
+                        scope,
+                        created_by,
+                        org_id,
+                        owner_user_id,
+                        owner_group_id,
+                        proposal_reason,
+                        json.dumps(proposal_evidence or {}),
+                    )
+        if is_proposal and decision["outcome"] != "created":
+            return await self._proposal_short_circuit(
+                decision,
+                definition_type="hook",
+                org_id=org_id,
+                created_by=created_by,
+                name=name,
+                proposal_reason=proposal_reason,
+                proposal_evidence=proposal_evidence,
             )
         result = self._normalize_hook_row(row)
+        if is_proposal:
+            result["proposal_outcome"] = "created"
         await self._audit(
             DEFINITION_CREATE, org_id, "hook", str(result["id"]),
             user_id=created_by, notes=f"Created hook '{name}'",
@@ -1646,24 +2167,19 @@ class DefinitionRepository:
             )
         return result
 
-    async def reject_hook(self, hook_id: str, org_id: str, approved_by: str) -> dict | None:
-        query = """
-            UPDATE hook_definitions
-            SET status = 'rejected', approved_by = $3, approved_at = NOW(), updated_at = NOW()
-            WHERE id = $1 AND organization_id = $2 AND status IN ('proposed', 'owner_approved')
-            RETURNING *
-        """
-        async with scoped_acquire_on(
-            self.pool, organization_id=org_id
-        ) as conn:
-            row = await conn.fetchrow(query, hook_id, org_id, approved_by)
-        result = self._normalize_hook_row(row)
-        if result:
-            await self._audit(
-                DEFINITION_REJECT, org_id, "hook", hook_id,
-                user_id=approved_by, notes=f"Rejected hook '{hook_id}'",
-            )
-        return result
+    async def reject_hook(
+        self, hook_id: str, org_id: str, approved_by: str, *, reason: str,
+    ) -> dict | None:
+        return await self._reject(
+            table="hook_definitions",
+            kind="hook",
+            record_id=hook_id,
+            org_id=org_id,
+            rejected_by=approved_by,
+            reason=reason,
+            rejectable_statuses=("proposed", "owner_approved"),
+            normalize=self._normalize_hook_row,
+        )
 
     async def delete_hook(self, hook_id: str, org_id: str) -> bool:
         async with scoped_acquire_on(
@@ -2245,25 +2761,18 @@ class DefinitionRepository:
         return result
 
     async def reject_managed_tool(
-        self, tool_id: str, org_id: str, approved_by: str,
+        self, tool_id: str, org_id: str, approved_by: str, *, reason: str,
     ) -> dict | None:
-        query = """
-            UPDATE managed_tool_definitions
-            SET status = 'rejected', approved_by = $3, approved_at = NOW(), updated_at = NOW()
-            WHERE id = $1 AND organization_id = $2 AND status IN ('proposed', 'owner_approved')
-            RETURNING *
-        """
-        async with scoped_acquire_on(
-            self.pool, organization_id=org_id
-        ) as conn:
-            row = await conn.fetchrow(query, tool_id, org_id, approved_by)
-        result = self._normalize_tool_row(row)
-        if result:
-            await self._audit(
-                DEFINITION_REJECT, org_id, "managed_tool", tool_id,
-                user_id=approved_by, notes=f"Rejected managed tool '{tool_id}'",
-            )
-        return result
+        return await self._reject(
+            table="managed_tool_definitions",
+            kind="managed_tool",
+            record_id=tool_id,
+            org_id=org_id,
+            rejected_by=approved_by,
+            reason=reason,
+            rejectable_statuses=("proposed", "owner_approved"),
+            normalize=self._normalize_tool_row,
+        )
 
     async def delete_managed_tool(self, tool_id: str, org_id: str) -> bool:
         async with scoped_acquire_on(
@@ -2491,24 +3000,56 @@ class DefinitionRepository:
             )
         return result
 
-    async def reject_mcp_server(self, server_id: str, org_id: str, approved_by: str) -> dict | None:
-        query = """
-            UPDATE mcp_server_configs
-            SET status = 'rejected', approved_by = $3, approved_at = NOW(), updated_at = NOW()
-            WHERE id = $1 AND organization_id = $2 AND status = 'proposed'
-            RETURNING *
+    async def reject_mcp_server(
+        self, server_id: str, org_id: str, approved_by: str, *, reason: str,
+    ) -> dict | None:
+        return await self._reject(
+            table="mcp_server_configs",
+            kind="mcp_server",
+            record_id=server_id,
+            org_id=org_id,
+            rejected_by=approved_by,
+            reason=reason,
+            rejectable_statuses=("proposed",),
+            normalize=self._normalize_mcp_row,
+        )
+
+    async def reject_proposal(
+        self,
+        *,
+        kind: str,
+        record_id: str,
+        org_id: str,
+        rejected_by: str,
+        reason: str | None,
+    ) -> dict | None:
+        """Reject a proposal of any supported kind through one write path.
+
+        This is the single dispatch point shared by the REST endpoint and the
+        MCP tool, so the two surfaces cannot diverge. It delegates to the
+        per-kind ``reject_*`` methods, which all funnel into ``_reject``; the
+        per-kind method is still the function that owns that kind's table,
+        status filter, and row normalizer.
+
+        Returns the preserved (never deleted) record, or ``None`` when the
+        row is absent, belongs to another organization, or is not in a
+        rejectable status. Raising ``ValueError`` for an unknown kind keeps
+        caller input out of SQL.
         """
-        async with scoped_acquire_on(
-            self.pool, organization_id=org_id
-        ) as conn:
-            row = await conn.fetchrow(query, server_id, org_id, approved_by)
-        result = self._normalize_mcp_row(row)
-        if result:
-            await self._audit(
-                DEFINITION_REJECT, org_id, "mcp_server", server_id,
-                user_id=approved_by, notes=f"Rejected MCP server '{server_id}'",
-            )
-        return result
+        methods = {
+            "agent": self.reject_agent,
+            "skill": self.reject_skill,
+            "hook": self.reject_hook,
+            "managed_tool": self.reject_managed_tool,
+            "mcp_server": self.reject_mcp_server,
+        }
+        try:
+            reject = methods[kind]
+        except KeyError:
+            raise ValueError(f"Unsupported proposal kind: {kind!r}") from None
+        return await reject(
+            record_id, org_id, rejected_by, reason=reason,
+        )
 
     # ── Access Grants ─────────────────────────────────────────────────────
 

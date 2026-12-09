@@ -114,8 +114,9 @@
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
         <button type="submit" class="inline-flex items-center rounded-lg bg-primary-600 px-3 py-1.5 text-sm font-medium text-white transition-colors hover:bg-primary-700">{{ item.approval_label or 'Approve' }}</button>
     </form>
-    <form method="POST" action="/definitions/{{ type }}/{{ item.id }}/reject">
+    <form method="POST" action="/definitions/{{ type }}/{{ item.id }}/reject" class="flex gap-2">
         <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+        <input type="text" name="reason" required maxlength="2000" placeholder="Reason for rejecting" aria-label="Reason for rejecting" class="w-40 rounded-lg border border-gray-300 px-2 py-1.5 text-sm">
         <button type="submit" class="inline-flex items-center rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm font-medium text-gray-700 transition-colors hover:bg-gray-50">Reject</button>
     </form>
 </div>

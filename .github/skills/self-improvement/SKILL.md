@@ -79,6 +79,35 @@ Corrections are one lens on what is wrong. The other is structural: work being d
 
 A finding missing any of the four is a guess. If none of the shapes above is evidenced, change nothing on this axis: a run may legitimately conclude that no repetition exists.
 
+## Before Proposing a Definition Change
+
+This skill produces the most duplicate proposals, so check first, every time.
+
+Before calling `propose_definition_improvement`, call `list_proposals` and look for
+the same subject: the same system, failure mode, or rule — not just the same broad
+area. If it is not available to you, rely on the proposal call itself: it runs the
+same check and returns `existing`, `updated`, or `suppressed` instead of creating a
+duplicate.
+
+- **Equivalent proposal pending** → add new evidence (the attempt merges into it)
+  or do nothing. Both are correct.
+- **Subject genuinely new** → propose it.
+- **Subject previously rejected** → do not repeat it. Re-propose only with evidence
+  the rejection did not consider, and cite the rejection and its reason.
+
+Then read the returned `outcome` and stop:
+
+| Outcome | Meaning | Next move |
+|---|---|---|
+| `created` | New proposal, awaiting review | Stop. |
+| `existing` | Same proposal already pending, nothing changed | Stop; do not retry. |
+| `updated` | New evidence merged into the pending proposal | Stop; do not file another. |
+| `suppressed` | An equivalent proposal was rejected earlier; reason returned | Resubmit only with materially new evidence. |
+
+Proposing the same thing twice is a failure, not diligence. Rejected proposals are
+preserved with their reasons and deliberately left out of `list_proposals`; their
+absence is not proof the subject was never considered.
+
 ## Step 5: Make the Change
 
 **Always read the target file before modifying it.** Understand what's there and why before changing anything.

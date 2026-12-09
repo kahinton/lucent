@@ -125,6 +125,22 @@ async def _resolve_owner_scope(
     return str(user.id), None, False
 
 
+async def _required_rejection_reason(request: Request) -> str:
+    """Return the reviewer's rejection reason from the submitted form.
+
+    Rejection is a decision, so an empty reason is refused rather than
+    recorded as a blank justification.
+    """
+    form = await request.form()
+    reason = str(form.get("reason") or "").strip()
+    if not reason:
+        raise HTTPException(
+            status_code=400,
+            detail="A non-empty rejection reason is required to reject a definition",
+        )
+    return reason
+
+
 def _require_admin_or_owner(user) -> None:
     """Raise 403 if user is not admin or owner."""
     role_value = user.role if isinstance(user.role, str) else user.role.value
@@ -1233,7 +1249,10 @@ async def reject_agent_web(request: Request, agent_id: str):
 
     repo = DefinitionRepository(pool, audit_repo=AuditRepository(pool))
     await _require_definition_approval_access(pool, user, "agent", agent_id)
-    await repo.reject_agent(agent_id, str(user.organization_id), str(user.id))
+    reason = await _required_rejection_reason(request)
+    await repo.reject_agent(
+        agent_id, str(user.organization_id), str(user.id), reason=reason,
+    )
     return RedirectResponse(url=f"/definitions/agents/{agent_id}", status_code=303)
 
 
@@ -1263,7 +1282,10 @@ async def reject_skill_web(request: Request, skill_id: str):
 
     repo = DefinitionRepository(pool, audit_repo=AuditRepository(pool))
     await _require_definition_approval_access(pool, user, "skill", skill_id)
-    await repo.reject_skill(skill_id, str(user.organization_id), str(user.id))
+    reason = await _required_rejection_reason(request)
+    await repo.reject_skill(
+        skill_id, str(user.organization_id), str(user.id), reason=reason,
+    )
     return RedirectResponse(url=f"/definitions/skills/{skill_id}", status_code=303)
 
 
@@ -1293,7 +1315,10 @@ async def reject_mcp_web(request: Request, server_id: str):
     from lucent.db.definitions import DefinitionRepository
 
     repo = DefinitionRepository(pool, audit_repo=AuditRepository(pool))
-    await repo.reject_mcp_server(server_id, str(user.organization_id), str(user.id))
+    reason = await _required_rejection_reason(request)
+    await repo.reject_mcp_server(
+        server_id, str(user.organization_id), str(user.id), reason=reason,
+    )
     return RedirectResponse(url=f"/definitions/mcp-servers/{server_id}", status_code=303)
 
 
@@ -1330,7 +1355,10 @@ async def reject_hook_web(request: Request, hook_id: str):
 
     repo = DefinitionRepository(pool, audit_repo=AuditRepository(pool))
     await _require_definition_approval_access(pool, user, "hook", hook_id)
-    await repo.reject_hook(hook_id, str(user.organization_id), str(user.id))
+    reason = await _required_rejection_reason(request)
+    await repo.reject_hook(
+        hook_id, str(user.organization_id), str(user.id), reason=reason,
+    )
     return RedirectResponse(url=f"/definitions/hooks/{hook_id}", status_code=303)
 
 
@@ -1367,7 +1395,10 @@ async def reject_managed_tool_web(request: Request, tool_id: str):
 
     repo = DefinitionRepository(pool, audit_repo=AuditRepository(pool))
     await _require_definition_approval_access(pool, user, "managed_tool", tool_id)
-    await repo.reject_managed_tool(tool_id, str(user.organization_id), str(user.id))
+    reason = await _required_rejection_reason(request)
+    await repo.reject_managed_tool(
+        tool_id, str(user.organization_id), str(user.id), reason=reason,
+    )
     return RedirectResponse(url=f"/definitions/tools/{tool_id}", status_code=303)
 
 

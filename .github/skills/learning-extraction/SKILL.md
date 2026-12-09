@@ -151,6 +151,36 @@ in the content. User corrections (tagged `correction`): note "Corrected by user
 feedback" with the date. Self-corrections (tagged `self-correction`): note
 "Self-corrected" with the date. One line, not a narrative.
 
+## Before Proposing a Definition Change
+
+A definition proposal is a checked decision, not the default action for a lesson.
+Check before you propose:
+
+1. Call `list_proposals()` and look for the same subject — the same system, failure
+   mode, or rule, not merely the same broad area. If it is not available to you,
+   rely on the proposal call: it runs the same check and returns `existing`,
+   `updated`, or `suppressed` instead of creating a duplicate.
+2. **An equivalent proposal is pending** — add materially new evidence by proposing
+   again (the attempt merges into it), or do nothing. Both are correct outcomes.
+3. **The subject is genuinely new** — propose it.
+4. **The subject was already rejected** — do not repeat it. Re-propose only with
+   evidence the rejection did not consider (a different mechanism or a reproduced
+   failure), and cite the rejection and its reason in `proposal_reason`.
+
+Proposing the same thing twice is a failure, not diligence. Read the returned
+`outcome` and stop accordingly:
+
+| Outcome | What it means | What to do |
+|---|---|---|
+| `created` | New proposal, awaiting human review | Stop. Do not propose it again this run. |
+| `existing` | The same proposal is already pending; nothing changed | Stop. Do not retry. |
+| `updated` | Your new evidence merged into the pending proposal | Stop. Do not file another. |
+| `suppressed` | An equivalent proposal was rejected before; the reason is in the response | Resubmit only with materially new evidence. |
+
+Rejected proposals are preserved with their reasons and deliberately excluded from
+`list_proposals`, so an empty pending list does not mean the subject was never
+considered.
+
 ## Step 3.5: What a Memory Should Contain
 
 A technical memory should contain the durable fact and what to do about it.

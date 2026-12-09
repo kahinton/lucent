@@ -8,7 +8,7 @@ import logging
 from typing import Any, Literal
 
 from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from lucent.access_control import AccessControlService
 from lucent.api.deps import AdminUser, AuthenticatedUser
@@ -21,6 +21,14 @@ from lucent.services.mcp_discovery import (
     MCPDiscoveryError,
     discover_mcp_tools,
     get_tools_cached,
+)
+from lucent.services.proposal_review import (
+    ProposalRejectionForbiddenError,
+    ProposalRejectionNotFoundError,
+    ProposalRejectionValidationError,
+)
+from lucent.services.proposal_review import (
+    reject_proposal as reject_definition_proposal,
 )
 from lucent.settings import (
     custom_tooling_enabled,
@@ -393,12 +401,62 @@ async def approve_agent(agent_id: str, user: AuthenticatedUser):
     return result
 
 
+class RejectDefinitionRequest(BaseModel):
+    """Rejection is a decision, so the reviewer's rationale is required."""
+
+    reason: str = Field(..., min_length=1, description="Why the proposal is rejected")
+
+    @field_validator("reason")
+    @classmethod
+    def _reason_not_blank(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("A non-empty rejection reason is required")
+        return cleaned
+
+
+@router.post("/proposals/{kind}/{proposal_id}/reject")
+async def reject_proposal(
+    kind: str, proposal_id: str, payload: RejectDefinitionRequest,
+    user: AuthenticatedUser,
+):
+    """Reject any proposal kind through the same service the MCP tool uses.
+
+    Authorization mirrors approval (admin/owner, or ``can_modify`` on the
+    definition; owner-approved hooks/tools and MCP servers additionally need an
+    administrator). An unknown or foreign id returns the same 404 as a
+    nonexistent one.
+    """
+    pool = await get_pool()
+    try:
+        return await reject_definition_proposal(
+            pool=pool,
+            kind=kind,
+            proposal_id=proposal_id,
+            reason=payload.reason,
+            user_id=user.id,
+            org_id=user.organization_id,
+            role=user.role,
+            memory_scope=user.memory_scope,
+        )
+    except ProposalRejectionValidationError as exc:
+        raise HTTPException(422, str(exc))
+    except ProposalRejectionForbiddenError as exc:
+        raise HTTPException(403, str(exc))
+    except ProposalRejectionNotFoundError as exc:
+        raise HTTPException(404, str(exc))
+
+
 @router.post("/agents/{agent_id}/reject")
-async def reject_agent(agent_id: str, user: AuthenticatedUser):
+async def reject_agent(
+    agent_id: str, payload: RejectDefinitionRequest, user: AuthenticatedUser,
+):
     pool = await get_pool()
     repo = DefinitionRepository(pool, audit_repo=AuditRepository(pool))
     await _require_definition_approval_access(pool, user, "agent", agent_id)
-    result = await repo.reject_agent(agent_id, str(user.organization_id), str(user.id))
+    result = await repo.reject_agent(
+        agent_id, str(user.organization_id), str(user.id), reason=payload.reason,
+    )
     if not result:
         raise HTTPException(404, "Agent not found or not in proposed status")
     return result
@@ -624,11 +682,15 @@ async def approve_skill(skill_id: str, user: AuthenticatedUser):
 
 
 @router.post("/skills/{skill_id}/reject")
-async def reject_skill(skill_id: str, user: AuthenticatedUser):
+async def reject_skill(
+    skill_id: str, payload: RejectDefinitionRequest, user: AuthenticatedUser,
+):
     pool = await get_pool()
     repo = DefinitionRepository(pool, audit_repo=AuditRepository(pool))
     await _require_definition_approval_access(pool, user, "skill", skill_id)
-    result = await repo.reject_skill(skill_id, str(user.organization_id), str(user.id))
+    result = await repo.reject_skill(
+        skill_id, str(user.organization_id), str(user.id), reason=payload.reason,
+    )
     if not result:
         raise HTTPException(404, "Skill not found or not in proposed status")
     return result
@@ -739,10 +801,14 @@ async def update_mcp_server(server_id: str, body: UpdateMCPServer, user: Authent
 
 
 @router.post("/mcp-servers/{server_id}/reject")
-async def reject_mcp_server(server_id: str, user: AdminUser):
+async def reject_mcp_server(
+    server_id: str, payload: RejectDefinitionRequest, user: AdminUser,
+):
     pool = await get_pool()
     repo = DefinitionRepository(pool, audit_repo=AuditRepository(pool))
-    result = await repo.reject_mcp_server(server_id, str(user.organization_id), str(user.id))
+    result = await repo.reject_mcp_server(
+        server_id, str(user.organization_id), str(user.id), reason=payload.reason,
+    )
     if not result:
         raise HTTPException(404, "MCP server not found or not in proposed status")
     return result
@@ -907,11 +973,15 @@ async def approve_hook(hook_id: str, user: AuthenticatedUser):
 
 
 @router.post("/hooks/{hook_id}/reject")
-async def reject_hook(hook_id: str, user: AuthenticatedUser):
+async def reject_hook(
+    hook_id: str, payload: RejectDefinitionRequest, user: AuthenticatedUser,
+):
     pool = await get_pool()
     repo = DefinitionRepository(pool, audit_repo=AuditRepository(pool))
     await _require_definition_approval_access(pool, user, "hook", hook_id)
-    result = await repo.reject_hook(hook_id, str(user.organization_id), str(user.id))
+    result = await repo.reject_hook(
+        hook_id, str(user.organization_id), str(user.id), reason=payload.reason,
+    )
     if not result:
         raise HTTPException(404, "Hook not found or not in proposed status")
     return result
@@ -1093,11 +1163,15 @@ async def approve_managed_tool(tool_id: str, user: AuthenticatedUser):
 
 
 @router.post("/tools/{tool_id}/reject")
-async def reject_managed_tool(tool_id: str, user: AuthenticatedUser):
+async def reject_managed_tool(
+    tool_id: str, payload: RejectDefinitionRequest, user: AuthenticatedUser,
+):
     pool = await get_pool()
     repo = DefinitionRepository(pool, audit_repo=AuditRepository(pool))
     await _require_definition_approval_access(pool, user, "managed_tool", tool_id)
-    result = await repo.reject_managed_tool(tool_id, str(user.organization_id), str(user.id))
+    result = await repo.reject_managed_tool(
+        tool_id, str(user.organization_id), str(user.id), reason=payload.reason,
+    )
     if not result:
         raise HTTPException(404, "Managed tool not found or not in proposed status")
     return result

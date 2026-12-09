@@ -44,6 +44,38 @@ def _owner_args_for_context(
     return {}
 
 
+def _proposal_outcome_note(
+    outcome: str,
+    *,
+    existing_id: str | None = None,
+    suppressed_by: dict | None = None,
+) -> str:
+    if outcome == "existing":
+        return (
+            f"Equivalent proposal {existing_id} is already pending review. Nothing "
+            "was created or changed; do not retry — it is awaiting a human decision."
+        )
+    if outcome == "updated":
+        return (
+            f"Merged the new evidence into pending proposal {existing_id}. It "
+            "remains pending; do not file another proposal for this subject."
+        )
+    if outcome == "suppressed":
+        prior = suppressed_by or {}
+        reason = prior.get("reason") or "no reason recorded"
+        return (
+            f"Suppressed: an equivalent proposal {prior.get('id')} was rejected "
+            f"earlier ({reason}). Do not retry unless you have materially new "
+            "evidence — a different mechanism, or a reproduced failure the "
+            "rejection did not consider."
+        )
+    return (
+        "Submitted for human review. Approval is required before this "
+        "definition changes agent behavior. If this is a skill proposal, "
+        "grant it to the recommended agent after approval."
+    )
+
+
 def register_tool_audit_tools(mcp: FastMCP) -> None:
     """Register tool audit analysis tools with the MCP server."""
 
@@ -92,6 +124,10 @@ proposal starts in status='proposed' and must be approved before it changes
 runtime behavior. Always include proposal_reason and proposal_evidence so the
 reviewer can see why the change is suggested.
 
+Check list_proposals for the same subject first. Proposing an idea that is
+already pending, or that was already rejected without new evidence, is a
+failure — not diligence.
+
 Recommended use:
 - Repeated failures by one agent/tool -> propose a focused skill and include
   recommended_agent_id/recommended_agent_type in evidence.
@@ -111,7 +147,14 @@ Args:
     action_type: Hook action type when definition_type='hook'
     config: Hook config JSON object when definition_type='hook'
 
-Returns: JSON with the proposed definition ID/status and review note."""
+Returns: JSON with a machine-readable ``outcome`` and, where applicable, the
+    matched proposal ID. Read ``outcome`` before doing anything else:
+    - ``created`` — new proposal awaiting human review; stop.
+    - ``existing`` — an equivalent proposal is already pending; nothing changed; do not retry.
+    - ``updated`` — your evidence merged into the pending proposal; do not file another.
+    - ``suppressed`` — an equivalent proposal was rejected earlier; the response carries
+      the reason. Resubmit only with materially new evidence the rejection did not consider.
+    Rejected proposals are preserved with their reasons and are not listed as pending."""
     )
     async def propose_definition_improvement(
         definition_type: str,
@@ -192,19 +235,28 @@ Returns: JSON with the proposed definition ID/status and review note."""
         except Exception as exc:
             return json.dumps({"error": f"Failed to create proposal: {exc}"})
 
-        return json.dumps(
-            {
-                "id": str(result["id"]),
-                "name": result["name"],
-                "definition_type": definition_type,
-                "status": result["status"],
-                "proposal_reason": result.get("proposal_reason"),
-                "proposal_evidence": result.get("proposal_evidence") or evidence,
-                "note": (
-                    "Submitted for human review. Approval is required before this "
-                    "definition changes agent behavior. If this is a skill proposal, "
-                    "grant it to the recommended agent after approval."
-                ),
-            },
-            default=_serialize,
+        outcome = result.get("proposal_outcome", "created")
+        existing_id = (
+            str(result["id"]) if result.get("id") else result.get("dedup", {}).get("matched_id")
         )
+        suppressed_by = result.get("suppressed_by")
+        effective_evidence = result.get("proposal_evidence") or evidence
+        payload = {
+            "id": str(result["id"]) if result.get("id") else None,
+            "name": result.get("name") or name,
+            "definition_type": definition_type,
+            "status": result.get("status"),
+            "outcome": outcome,
+            "proposal_reason": result.get("proposal_reason", proposal_reason),
+            "proposal_evidence": effective_evidence,
+            "note": _proposal_outcome_note(
+                outcome, existing_id=existing_id, suppressed_by=suppressed_by,
+            ),
+        }
+        if "dedup" in result:
+            payload["dedup"] = result["dedup"]
+        if suppressed_by:
+            payload["suppressed_by"] = suppressed_by
+        if isinstance(effective_evidence, dict) and effective_evidence.get("prior_rejection"):
+            payload["prior_rejection"] = effective_evidence["prior_rejection"]
+        return json.dumps(payload, default=_serialize)
