@@ -737,12 +737,40 @@ async def _trigger_schedule_execution(
                 }
 
         if trigger_type == "schedule":
-            has_work = await sched_repo.built_in_schedule_has_work(
-                str(sched["title"]),
-                org_id,
-                builtin_key=sched.get("builtin_key"),
-                schedule_id=schedule_id,
-            )
+            # Fail closed: if the predicate cannot be evaluated the run must
+            # not create a request/task (and therefore must not open a
+            # session). Record the refusal rather than leaving a half-open run.
+            try:
+                has_work = await sched_repo.built_in_schedule_has_work(
+                    str(sched["title"]),
+                    org_id,
+                    builtin_key=sched.get("builtin_key"),
+                    schedule_id=schedule_id,
+                    user_id=owner_user_id,
+                )
+            except Exception as exc:  # noqa: BLE001 — any failure means unknown
+                skip_event = {
+                    "event_type": "schedule.skipped",
+                    "schedule_id": schedule_id,
+                    "schedule_name": sched["title"],
+                    "reason": "gate_error",
+                    "candidate_count": None,
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+                logger.warning(json.dumps(skip_event, sort_keys=True))
+                await sched_repo.complete_run(
+                    str(run["id"]),
+                    result=json.dumps(skip_event),
+                    org_id=org_id,
+                    user_id=owner_user_id,
+                )
+                return {
+                    "schedule": sched,
+                    "workflow": sched,
+                    "run": run,
+                    "skipped": True,
+                    "event": skip_event,
+                }
             if has_work is False:
                 skip_event = {
                     "event_type": "schedule.skipped",

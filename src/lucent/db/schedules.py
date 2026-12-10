@@ -637,6 +637,12 @@ _BUILTIN_WORK_TITLE_FALLBACK: dict[str, str] = {
     "Learning Extraction": "learning_extraction",
 }
 
+#: Inverse of the transitional fallback, used to match legacy key-less rows
+#: by title when a caller only knows the durable key.
+_BUILTIN_KEY_TITLE: dict[str, str] = {
+    title: key for title, key in _BUILTIN_WORK_TITLE_FALLBACK.items()
+}
+
 
 class ScheduleRepository:
     """Manages scheduled tasks and their run history."""
@@ -1483,6 +1489,7 @@ class ScheduleRepository:
         *,
         builtin_key: str | None = None,
         schedule_id: str | None = None,
+        user_id: str | None = None,
     ) -> bool | None:
         """Return whether a built-in schedule has actionable work.
 
@@ -1490,25 +1497,131 @@ class ScheduleRepository:
         transitional fallback for legacy rows seeded before migration 177 gave
         them a key. ``None`` means the schedule is not a known model-backed
         built-in and should proceed through the normal generic trigger path.
+
+        The result is scoped to the **owning user of the schedule row**: one
+        user's qualifying memory or plan must not wake every other user's row
+        sharing the same organization. The owner is taken from ``user_id`` when
+        supplied, otherwise resolved from ``schedule_id``. When a schedule id
+        is given but its owner cannot be resolved the answer is ``False`` —
+        fail closed rather than fall back to an org-wide predicate.
         """
         key = builtin_key or _BUILTIN_WORK_TITLE_FALLBACK.get(title)
+        if key not in ("learning_extraction", "cognitive_planning"):
+            return None
+
+        owner = user_id
+        if owner is None and schedule_id:
+            try:
+                async with scoped_acquire(organization_id=org_id) as conn:
+                    owner_row = await conn.fetchval(
+                        "SELECT user_id FROM schedules "
+                        "WHERE id = $1::uuid AND organization_id = $2::uuid",
+                        schedule_id,
+                        org_id,
+                    )
+            except Exception:  # noqa: BLE001 — unreadable state means no session
+                return False
+            owner = str(owner_row) if owner_row else None
+            if owner is None:
+                return False
+
         if key == "learning_extraction":
             return await self.learning_extraction_has_work(
-                org_id, schedule_id=schedule_id
+                org_id, schedule_id=schedule_id, user_id=owner
             )
-        if key == "cognitive_planning":
-            return await self.cognitive_planning_has_work(
-                org_id, schedule_id=schedule_id
+        return await self.cognitive_planning_has_work(
+            org_id, schedule_id=schedule_id, user_id=owner
+        )
+
+    async def find_built_in_schedule_for_owner(
+        self,
+        org_id: str,
+        *,
+        user_id: str,
+        builtin_key: str,
+    ) -> dict | None:
+        """Resolve one owner's seeded built-in row by its durable key.
+
+        Model-boundary callers (the daemon dispatcher and its direct loops)
+        only know a task's organization/owner/title after the request was
+        materialized. They need the row's id so the work predicate can be
+        evaluated with ``schedule_id`` — omitting it widens the window to a
+        flat 7 days and makes the gate answer ``True`` almost always.
+
+        ``None`` means this owner has no seeded row for the key, so the caller
+        must fail closed rather than guess.
+        """
+        title = _BUILTIN_KEY_TITLE.get(builtin_key, builtin_key)
+        async with scoped_acquire(organization_id=org_id) as conn:
+            row = await conn.fetchrow(
+                """
+                SELECT id, title, builtin_key, agent_type, user_id
+                FROM schedules
+                WHERE organization_id = $1::uuid
+                  AND user_id = $2::uuid
+                  AND is_system = true
+                  AND (
+                      builtin_key = $3
+                      OR (builtin_key IS NULL AND title = $4)
+                  )
+                ORDER BY updated_at DESC
+                LIMIT 1
+                """,
+                org_id,
+                user_id,
+                builtin_key,
+                title,
             )
-        return None
+        return dict(row) if row else None
+
+    async def find_built_in_schedules_for_org(
+        self,
+        org_id: str,
+        *,
+        builtin_key: str,
+    ) -> list[dict]:
+        """All enabled per-user seeded rows for ``builtin_key`` in one org.
+
+        The direct cognitive/autonomic loops are org-wide (no owning user), so
+        they evaluate every owner's row with its own ``schedule_id`` window.
+        An empty list is a fail-closed answer: there is no row whose last run
+        can scope the check.
+        """
+        title = _BUILTIN_KEY_TITLE.get(builtin_key, builtin_key)
+        async with scoped_acquire(organization_id=org_id) as conn:
+            rows = await conn.fetch(
+                """
+                SELECT id, title, builtin_key, agent_type, user_id
+                FROM schedules
+                WHERE organization_id = $1::uuid
+                  AND is_system = true
+                  AND enabled = true
+                  AND (
+                      builtin_key = $2
+                      OR (builtin_key IS NULL AND title = $3)
+                  )
+                ORDER BY updated_at DESC
+                """,
+                org_id,
+                builtin_key,
+                title,
+            )
+        return [dict(row) for row in rows]
 
     async def learning_extraction_has_work(
         self,
         org_id: str,
         *,
         schedule_id: str | None = None,
+        user_id: str | None = None,
     ) -> bool:
-        """True when recent results/feedback/rejection lessons need extraction."""
+        """True when recent results/feedback/rejection lessons need extraction.
+
+        ``schedule_id`` narrows the window to the row's own last completed run.
+        ``user_id`` scopes both legs to the owning user of that row: an
+        org-wide predicate let one user's tagged memory satisfy every other
+        user's row in the same organization.
+        """
         async with scoped_acquire(organization_id=org_id) as conn:
             memory_count = await conn.fetchval(
                 """
@@ -1531,6 +1644,7 @@ class ScheduleRepository:
                 SELECT COUNT(*)
                 FROM memories, last_run
                 WHERE organization_id = $1::uuid
+                  AND ($3::uuid IS NULL OR user_id = $3::uuid)
                   AND deleted_at IS NULL
                   AND COALESCE(lifecycle_stage, 'active') = 'active'
                   AND updated_at >= last_run.since
@@ -1549,6 +1663,7 @@ class ScheduleRepository:
                 """,
                 org_id,
                 schedule_id,
+                user_id,
             )
             audit_pattern_count = await conn.fetchval(
                 """
@@ -1574,6 +1689,7 @@ class ScheduleRepository:
                            COUNT(*) AS failure_count
                     FROM tool_call_audit_log, last_run
                     WHERE organization_id = $1::uuid
+                      AND ($3::uuid IS NULL OR user_id = $3::uuid)
                       AND status IN ('failed', 'blocked')
                       AND created_at >= last_run.since
                     GROUP BY tool_name, COALESCE(failure_class, status),
@@ -1584,6 +1700,7 @@ class ScheduleRepository:
                 """,
                 org_id,
                 schedule_id,
+                user_id,
             )
         return int(memory_count or 0) > 0 or int(audit_pattern_count or 0) > 0
 
@@ -1612,15 +1729,16 @@ class ScheduleRepository:
         org_id: str,
         *,
         schedule_id: str | None = None,
+        user_id: str | None = None,
     ) -> bool:
-        """True when cognitive planning has actionable work in this org.
+        """True when this owner has actionable cognitive-planning work.
 
-        A request in ``rejection_processing`` or any plannable goal milestone
-        counts. Per-user built-in rows each run under their own owner's scope;
-        this predicate is org-wide, so a true result may wake a row whose owner
-        has no personal work — that pass discovers ``targets=0`` and returns
-        cleanly without creating anything. Dispatcher-visible requests, reviews,
-        proposed definitions, and generic feedback are handled by other loops.
+        A request in ``rejection_processing`` created by the owner, or any of
+        the owner's plannable goal milestones, counts. ``user_id`` is the
+        owning user of the schedule row; it scopes both legs so an org-wide
+        signal cannot wake a row whose owner has nothing to plan. When it is
+        omitted the check is org-wide (legacy callers only — every production
+        path supplies the owning user).
         """
         async with scoped_acquire(organization_id=org_id) as conn:
             signal_count = await conn.fetchval(
@@ -1629,8 +1747,10 @@ class ScheduleRepository:
                 FROM requests
                 WHERE organization_id = $1::uuid
                   AND status = 'rejection_processing'
+                  AND ($2::uuid IS NULL OR created_by = $2::uuid)
                 """,
                 org_id,
+                user_id,
             )
         if int(signal_count or 0) > 0:
             return True
@@ -1639,6 +1759,7 @@ class ScheduleRepository:
 
         targets = await RequestRepository(self.pool).list_planning_targets(
             org_id,
+            user_id=user_id,
             role="daemon",
             limit=1,
         )

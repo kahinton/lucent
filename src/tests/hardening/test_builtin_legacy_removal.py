@@ -39,7 +39,7 @@ def test_has_work_keys_on_builtin_key_not_title():
     repo = ScheduleRepository(pool=None)
     seen: list[str] = []
 
-    async def fake_cognitive(org_id, *, schedule_id=None):
+    async def fake_cognitive(org_id, *, schedule_id=None, user_id=None):
         seen.append(org_id)
         return True
 

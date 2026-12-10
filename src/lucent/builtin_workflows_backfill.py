@@ -30,6 +30,17 @@ Modes
     enabled and runnable, and a spot-check user owning the same canonical set a
     newly created user is seeded with.
 
+``--refresh-actions``
+    Report, per user and per built-in, a seeded row's current action count
+    beside the catalog's target count. Read-only by default; combine with
+    ``--apply`` to rewrite only ``actions``, ``request_template`` and
+    ``prompt`` in place. Identity, ownership, cadence and run counters are
+    never touched.
+
+``--verify-actions``
+    Read-only: report every seeded row whose ``actions`` differ from the
+    catalog. Exit 0 when every row already matches.
+
 Quarantine, not deletion
 ------------------------
 The legacy org-global built-ins (``is_system = true AND user_id IS NULL``) are
@@ -62,6 +73,9 @@ Usage::
     python -m lucent.builtin_workflows_backfill              # read-only dry run
     python -m lucent.builtin_workflows_backfill --apply      # seed + quarantine
     python -m lucent.builtin_workflows_backfill --verify-only
+    python -m lucent.builtin_workflows_backfill --refresh-actions  # dry run
+    python -m lucent.builtin_workflows_backfill --refresh-actions --apply
+    python -m lucent.builtin_workflows_backfill --verify-actions
     python -m lucent.builtin_workflows_backfill --org <uuid> # one organization
 """
 
@@ -80,6 +94,7 @@ import asyncpg
 
 from lucent.builtin_workflows import (
     BUILTIN_WORKFLOW_KEYS,
+    catalog_sync_values,
     ensure_builtin_workflows_for_org,
 )
 from lucent.db.pool import close_db, init_db, scoped_acquire
@@ -192,6 +207,20 @@ WHERE id = $1::uuid
   AND is_system = true
   AND user_id IS NULL
 RETURNING id
+"""
+
+# Every per-user built-in copy's current actions, for the catalog refresh and
+# its verification. Rows are identified by the canonical ``builtin_key`` only;
+# quarantine markers (``legacy_test_copy:`` etc.) are not identities and are
+# deliberately out of scope.
+_SQL_USER_BUILTIN_ACTIONS = """
+SELECT id, user_id, builtin_key, title, actions
+FROM schedules
+WHERE organization_id = $1::uuid
+  AND is_system = true
+  AND user_id IS NOT NULL
+  AND builtin_key = ANY($2::text[])
+ORDER BY user_id, builtin_key, id
 """
 
 # Full definition snapshot of one user's built-in rows, for the "Kyle is
@@ -395,6 +424,217 @@ async def build_dry_run(org_ids: list[str]) -> dict[str, Any]:
 
 
 # ── Apply ───────────────────────────────────────────────────────────────
+
+# ── Catalog action refresh / verification ───────────────────────────────
+
+def _action_count(actions: Any) -> int | None:
+    """Return the number of actions in a stored or planned ``actions`` value.
+
+    asyncpg decodes JSONB to Python objects under the pool's codec; a raw
+    string is accepted too so this also reads the catalog's JSON text.
+    """
+    if isinstance(actions, str):
+        try:
+            actions = json.loads(actions)
+        except (TypeError, ValueError):
+            return None
+    if isinstance(actions, list):
+        return len(actions)
+    return None
+
+
+async def _read_actions_context(
+    org_id: str,
+) -> tuple[list[Any], list[Any]]:
+    """Return the org's active human users and every per-user built-in row."""
+    async with scoped_acquire(organization_id=org_id, role="system") as conn:
+        users = list(await conn.fetch(_SQL_ACTIVE_HUMAN_USERS, org_id))
+        rows = list(
+            await conn.fetch(
+                _SQL_USER_BUILTIN_ACTIONS, org_id, list(BUILTIN_WORKFLOW_KEYS)
+            )
+        )
+    return users, rows
+
+
+def _row_report(
+    row: Any,
+    *,
+    email: str | None,
+    after_actions: int | None,
+    catalog_actions: int | None,
+) -> dict[str, Any]:
+    before_count = _action_count(row["actions"])
+    return {
+        "user_id": str(row["user_id"]),
+        "email": email,
+        "builtin_key": row["builtin_key"],
+        "row_id": str(row["id"]),
+        "before_actions": before_count,
+        "after_actions": after_actions,
+        "catalog_actions": catalog_actions,
+        "changed": before_count != after_actions,
+    }
+
+
+async def run_refresh_actions(
+    org_ids: list[str], *, apply: bool = False
+) -> dict[str, Any]:
+    """Report (and optionally apply) the catalog action upgrade.
+
+    Dry run by default: per user, per built-in, print the row's current action
+    count beside the catalog's target count. With ``apply`` the upgrade runs
+    through :func:`ensure_builtin_workflows_for_org` (``refresh_actions=True``)
+    — the same service the seeder uses — and the after count is re-read from
+    the database rather than assumed.
+    """
+    report: dict[str, Any] = {
+        "mode": "refresh-actions-apply" if apply else "refresh-actions-dry-run",
+        "expected_per_user": EXPECTED_PER_USER,
+        "organizations": [],
+        "totals": {
+            "organizations": 0,
+            "users": 0,
+            "rows": 0,
+            "rows_needing_refresh": 0,
+            "rows_refreshed": 0,
+            "rows_still_mismatched": 0,
+            "rows_unchanged": 0,
+        },
+        "errors": [],
+    }
+
+    for org_id in org_ids:
+        targets = catalog_sync_values(org_id)
+        catalog_counts = {
+            key: _action_count(values["actions"])
+            for key, values in targets.items()
+        }
+        users, before_rows = await _read_actions_context(org_id)
+        emails = {str(user["id"]): user["email"] for user in users}
+
+        org_result: dict[str, Any] = {
+            "organization_id": org_id,
+            "users": len(users),
+            "rows": [],
+        }
+
+        if apply:
+            try:
+                org_result["service"] = await ensure_builtin_workflows_for_org(
+                    org_id, refresh_actions=True
+                )
+            except Exception as exc:  # noqa: BLE001 — report per-org, keep going
+                logger.exception("Action refresh failed for org %s", org_id)
+                report["errors"].append(
+                    {"organization_id": org_id, "stage": "refresh_actions", "error": str(exc)}
+                )
+                org_result["error"] = str(exc)
+
+        after_rows = (
+            (await _read_actions_context(org_id))[1] if apply else before_rows
+        )
+        after_by_id = {str(row["id"]): row for row in after_rows}
+
+        for row in before_rows:
+            key = row["builtin_key"]
+            expected = catalog_counts.get(key)
+            after_row = after_by_id.get(str(row["id"]))
+            after_count = (
+                _action_count(after_row["actions"])
+                if apply and after_row is not None
+                else expected
+            )
+            entry = _row_report(
+                row,
+                email=emails.get(str(row["user_id"])),
+                after_actions=after_count,
+                catalog_actions=expected,
+            )
+            needs_refresh = entry["before_actions"] != expected
+            entry["needs_refresh"] = needs_refresh
+            org_result["rows"].append(entry)
+            report["totals"]["rows"] += 1
+            if needs_refresh:
+                report["totals"]["rows_needing_refresh"] += 1
+            else:
+                report["totals"]["rows_unchanged"] += 1
+            if apply and needs_refresh:
+                if after_count == expected:
+                    report["totals"]["rows_refreshed"] += 1
+                else:
+                    report["totals"]["rows_still_mismatched"] += 1
+
+        report["totals"]["organizations"] += 1
+        report["totals"]["users"] += len(users)
+        report["organizations"].append(org_result)
+
+    return report
+
+
+async def run_verify_actions(org_ids: list[str]) -> dict[str, Any]:
+    """Report every seeded row whose actions do not match the catalog.
+
+    Read-only. Comparison is on the decoded JSON, so key order is irrelevant
+    but action order and content are not.
+    """
+    report: dict[str, Any] = {
+        "mode": "verify-actions",
+        "organizations": [],
+        "mismatches": [],
+        "totals": {
+            "organizations": 0,
+            "rows_checked": 0,
+            "rows_mismatched": 0,
+            "users_with_mismatches": 0,
+        },
+        "ok": True,
+    }
+    users_with_mismatches: set[str] = set()
+
+    for org_id in org_ids:
+        targets = catalog_sync_values(org_id)
+        users, rows = await _read_actions_context(org_id)
+        emails = {str(user["id"]): user["email"] for user in users}
+        org_mismatches: list[dict[str, Any]] = []
+
+        for row in rows:
+            key = row["builtin_key"]
+            if key not in targets:
+                continue
+            expected = _action_count(targets[key]["actions"])
+            actual = _action_count(row["actions"])
+            report["totals"]["rows_checked"] += 1
+            if actual == expected:
+                continue
+            mismatch = {
+                "organization_id": org_id,
+                "user_id": str(row["user_id"]),
+                "email": emails.get(str(row["user_id"])),
+                "builtin_key": key,
+                "row_id": str(row["id"]),
+                "actual_actions": actual,
+                "expected_actions": expected,
+            }
+            org_mismatches.append(mismatch)
+            report["mismatches"].append(mismatch)
+            users_with_mismatches.add(str(row["user_id"]))
+
+        report["organizations"].append(
+            {
+                "organization_id": org_id,
+                "rows_checked": len(rows),
+                "rows_mismatched": len(org_mismatches),
+                "mismatches": org_mismatches,
+            }
+        )
+        report["totals"]["organizations"] += 1
+        report["totals"]["rows_mismatched"] += len(org_mismatches)
+
+    report["totals"]["users_with_mismatches"] = len(users_with_mismatches)
+    report["ok"] = report["totals"]["rows_mismatched"] == 0
+    return report
+
 
 async def _kyle_snapshot(org_id: str, kyle_id: str) -> list[dict[str, Any]]:
     async with scoped_acquire(organization_id=org_id, role="system") as conn:
@@ -639,6 +879,22 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Run post-apply verification only; writes nothing.",
     )
     parser.add_argument(
+        "--refresh-actions",
+        action="store_true",
+        help=(
+            "Report per-user, per-built-in action counts against the catalog. "
+            "Read-only unless combined with --apply."
+        ),
+    )
+    parser.add_argument(
+        "--verify-actions",
+        action="store_true",
+        help=(
+            "Report every seeded row whose actions differ from the catalog; "
+            "writes nothing."
+        ),
+    )
+    parser.add_argument(
         "--org",
         action="append",
         default=None,
@@ -664,14 +920,31 @@ async def _run(args: argparse.Namespace, database_url: str) -> tuple[int, dict[s
 
         await init_db(database_url, run_migrations=False)
         try:
+            mode = (
+                "verify-actions" if args.verify_actions else
+                "refresh-actions" if args.refresh_actions else
+                "verify-only" if args.verify_only else
+                "apply" if args.apply else
+                "dry-run"
+            )
             org_ids = await _org_ids(args.org)
             if not org_ids:
                 return EXIT_OK, {
-                    "mode": "verify-only" if args.verify_only else (
-                        "apply" if args.apply else "dry-run"
-                    ),
+                    "mode": mode,
                     "note": "no active human users in any organization",
                 }
+
+            if args.verify_actions:
+                return EXIT_OK, await run_verify_actions(org_ids)
+
+            if args.refresh_actions:
+                result = await run_refresh_actions(org_ids, apply=args.apply)
+                if args.apply and (
+                    result["errors"]
+                    or result["totals"]["rows_still_mismatched"]
+                ):
+                    return EXIT_FAILED, result
+                return EXIT_OK, result
 
             if args.verify_only:
                 result = await run_verify(org_ids)
@@ -707,6 +980,19 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.apply and args.verify_only:
         logger.error("--apply and --verify-only are mutually exclusive")
+        return EXIT_CONFIG
+
+    if args.verify_actions and (
+        args.apply or args.verify_only or args.refresh_actions
+    ):
+        logger.error(
+            "--verify-actions is read-only and cannot be combined with "
+            "--apply, --verify-only or --refresh-actions"
+        )
+        return EXIT_CONFIG
+
+    if args.refresh_actions and args.verify_only:
+        logger.error("--refresh-actions and --verify-only are mutually exclusive")
         return EXIT_CONFIG
 
     database_url = args.database_url or os.environ.get("DATABASE_URL")

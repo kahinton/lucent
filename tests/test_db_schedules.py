@@ -1492,6 +1492,83 @@ class TestCrossOrgScheduleIsolation:
 
 
 class TestBuiltInScheduleEligibility:
+    async def test_learning_extraction_gate_is_scoped_to_row_owner(
+        self,
+        repo,
+        db_pool,
+        test_user,
+    ):
+        """One owner's qualifying memory must not wake another owner's row.
+
+        The predicate used to be org-wide, so a single tagged memory satisfied
+        every per-user row sharing the organization — the cross-user
+        amplification behind learning_extraction's dispatch rate.
+        """
+        org_id = str(test_user["organization_id"])
+        owner_id = str(test_user["id"])
+        other_id = "00000000-0000-0000-0000-0000000000ab"
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                """INSERT INTO users (
+                       id, organization_id, external_id, provider, email,
+                       display_name, role
+                   ) VALUES (
+                       $1::uuid, $2::uuid, 'test_other_member', 'local',
+                       'other@test.local', 'Other Member', 'member'
+                   )
+                   ON CONFLICT (id) DO NOTHING""",
+                other_id,
+                org_id,
+            )
+
+        # Work belongs to owner_id only.
+        await _insert_positive_candidate(
+            db_pool, "Learning Extraction", org_id, owner_id
+        )
+
+        own_sched = await repo.create_schedule(
+            title="Learning Extraction",
+            org_id=org_id,
+            schedule_type="interval",
+            interval_seconds=3600,
+            description="owner row",
+            agent_type="code",
+            created_by=owner_id,
+        )
+        other_sched = await repo.create_schedule(
+            title="Learning Extraction",
+            org_id=org_id,
+            schedule_type="interval",
+            interval_seconds=3600,
+            description="other row",
+            agent_type="code",
+            created_by=other_id,
+        )
+
+        assert (
+            await repo.learning_extraction_has_work(
+                org_id, schedule_id=str(own_sched["id"]), user_id=owner_id
+            )
+            is True
+        )
+        assert (
+            await repo.learning_extraction_has_work(
+                org_id, schedule_id=str(other_sched["id"]), user_id=other_id
+            )
+            is False
+        )
+        # The owner is also resolved from the schedule row itself, so a caller
+        # that only knows ``schedule_id`` cannot fall back to org-wide.
+        assert (
+            await repo.built_in_schedule_has_work(
+                "Learning Extraction",
+                org_id,
+                builtin_key="learning_extraction",
+                schedule_id=str(other_sched["id"]),
+            )
+            is False
+        )
+
     async def test_empty_built_in_checks_report_no_work(self, repo, db_pool, test_organization):
         org_id = str(test_organization["id"])
         # The autouse owner fixture creates a user (and their individual

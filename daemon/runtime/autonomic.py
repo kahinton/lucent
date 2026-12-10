@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 
 class AutonomicMixin:
     """Runs the daemon's legacy/manual autonomic maintenance operations."""
@@ -17,7 +19,20 @@ class AutonomicMixin:
 
     async def run_learning_extraction(self):
         """Process recent results and feedback into reusable lessons."""
+        from daemon.runtime.has_work_gate import evaluate_org_gate
         from daemon.runtime.module_proxy import runtime
+
+        gate = await evaluate_org_gate(
+            org_id=await self._get_daemon_org_id(),
+            builtin_key="learning_extraction",
+        )
+        if not gate.allows_session:
+            runtime.log(
+                json.dumps(
+                    gate.skip_payload(session="autonomic-learning"), sort_keys=True
+                )
+            )
+            return
 
         runtime.log("Running autonomic: learning extraction")
         try:

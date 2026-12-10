@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import json
 
 
 class CognitiveCycleMixin:
@@ -10,7 +11,18 @@ class CognitiveCycleMixin:
 
     async def run_cognitive_cycle(self):
         """Run one executive planning cycle without dispatching tasks."""
+        from daemon.runtime.has_work_gate import evaluate_org_gate
         from daemon.runtime.module_proxy import runtime
+
+        gate = await evaluate_org_gate(
+            org_id=await self._get_daemon_org_id(),
+            builtin_key="cognitive_planning",
+        )
+        if not gate.allows_session:
+            runtime.log(
+                json.dumps(gate.skip_payload(session="cognitive"), sort_keys=True)
+            )
+            return
 
         await self._reload_runtime_settings()
         self.cycle_count += 1

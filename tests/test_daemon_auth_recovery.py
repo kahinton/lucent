@@ -533,6 +533,19 @@ async def test_cognitive_cycle_keeps_preloop_verification(monkeypatch):
     daemon.instance_id = "instance-preloop"
     daemon.cycle_count = 0
 
+    async def _get_org() -> str:
+        return ORG
+
+    async def _allow_gate(**_kwargs):
+        from daemon.runtime.has_work_gate import GateDecision
+
+        return GateDecision(gated=True, has_work=True, reason="has_work")
+
+    monkeypatch.setattr(daemon, "_get_daemon_org_id", _get_org)
+    monkeypatch.setattr(
+        "daemon.runtime.has_work_gate.evaluate_org_gate", _allow_gate
+    )
+
     verify_calls = {"n": 0}
     run_calls = {"n": 0}
 

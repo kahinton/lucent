@@ -3732,6 +3732,8 @@ class LucentDaemon(
 
     async def _dispatch_tracked_tasks(self, max_tasks: int = 2):
         """Dispatch tasks from the new request tracking queue."""
+        from daemon.runtime.has_work_gate import evaluate_task_gate
+
         async def _start_owned(task_id: str):
             try:
                 return await RequestAPI.start_task(task_id, instance_id=self.instance_id)
@@ -4857,6 +4859,42 @@ class LucentDaemon(
             # request and its tasks are owned by the workflow's ``user_id`` and
             # the dispatcher scopes the session to that owner below. There is no
             # per-user fan-out branch any more.
+
+            # Fail-closed has-work gate at the model boundary. The trigger
+            # already evaluated this predicate before creating the request, but
+            # a task can reach the dispatcher from another path or outlive the
+            # gate (queued before it existed), and this loop used to open a
+            # session unconditionally. Evaluate it here with the owner's
+            # ``schedule_id``; any unresolvable state skips the session instead
+            # of burning one to discover there is nothing to do.
+            gate = await evaluate_task_gate(
+                org_id=org_id,
+                user_id=requesting_user_id,
+                title=title,
+            )
+            if not gate.allows_session:
+                gate_event = gate.skip_payload(
+                    task_id=task_id,
+                    organization_id=org_id,
+                    user_id=requesting_user_id,
+                )
+                gate_detail = json.dumps(gate_event, sort_keys=True)
+                log(gate_detail, "INFO")
+                await RequestAPI.add_event(
+                    task_id,
+                    "builtin_gate_skipped",
+                    gate_detail,
+                    gate_event,
+                )
+                await _complete_owned(
+                    task_id,
+                    gate_detail,
+                    result_summary=(
+                        f"Built-in {gate.builtin_key} skipped: {gate.reason}"
+                    ),
+                )
+                dispatched += 1
+                continue
 
             # Fusion: N candidate chat sessions + decision-model arbiter,
             # executed inside this one dispatch (flag-gated, default off).
