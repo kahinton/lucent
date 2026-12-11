@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from datetime import datetime, timezone
@@ -34,6 +35,89 @@ _VALID_SESSION_KINDS = {
 _VALID_SESSION_STATUSES = {"active", "idle", "archived", "deleted", "error"}
 _VALID_MESSAGE_ROLES = {"system", "user", "assistant", "tool"}
 _VALID_REQUEST_RELATIONS = {"created", "discussed", "reviewed", "handoff"}
+
+# Event types that carry conversation content worth replaying to a model. Tool
+# I/O is the point: without it a replayed turn reads as narration with no
+# results. ``text_delta``/``usage`` are deliberately absent — they restate text
+# the ``message`` rows already carry and would swamp the row count.
+_REPLAY_EVENT_TYPES = (
+    "message",
+    "tool_call",
+    "tool_result",
+    "hook_context",
+    "user_question",
+    "user_question_result",
+)
+# Per-result cap for replayed tool output. Results are provider/tool payloads,
+# and an unbounded one (a large search or file read) would consume the whole
+# window; truncation is marked so the model knows the value was cut.
+_REPLAY_TOOL_OUTPUT_MAX_CHARS = 4000
+# Tool inputs are often whole file bodies. Past ~1k the replay value collapses:
+# the model needs to know *which* call ran and on what, not its full payload.
+_REPLAY_TOOL_INPUT_MAX_CHARS = 1000
+
+# Upper bound on rows pulled before the budget walk, so one query never scans an
+# unbounded transcript. Far above what a real budget admits (a 128k-token window
+# holds well under 1000 rows at typical message sizes).
+_REPLAY_ROW_FETCH_LIMIT = 2000
+# Characters per token for prompt sizing. Matches ``llm.token_quota``'s
+# conservative divisor so replay and quota refusal agree on what a prompt costs.
+_CHARS_PER_TOKEN = 4
+# Never spend the whole window on history: the current turn's message, the
+# system prompt, tool schemas and the model's answer all need room. Leaves a
+# quarter of the window unused by replay.
+_REPLAY_WINDOW_HEADROOM = 0.75
+# Used when the model's context window is unknown (0): a widely-served floor,
+# enough for a real conversation without assuming a 1M-token budget.
+_DEFAULT_REPLAY_CONTEXT_TOKENS = 32_000
+
+
+def replay_char_budget(context_window: int | None) -> int:
+    """Characters of history a model with this window can afford to replay.
+
+    A fixed message count is arbitrary: 200 short messages underfill a large
+    window, and 200 long ones overflow a small one. The window itself is the
+    only honest limit.
+    """
+    tokens = int(context_window or 0) or _DEFAULT_REPLAY_CONTEXT_TOKENS
+    return int(tokens * _REPLAY_WINDOW_HEADROOM) * _CHARS_PER_TOKEN
+
+
+def _fit_char_budget(messages: list[dict], max_chars: int | None) -> list[dict]:
+    """Keep the newest messages that fit ``max_chars``, in chronological order.
+
+    ``messages`` arrives **oldest-first** (``list_messages`` always returns
+    chronological order, whatever ``newest_first`` selected). The budget
+    therefore walks from the tail, dropping old rows until the newest fit.
+
+    Always keeps at least the newest row so one oversized message cannot yield
+    an empty replay.
+    """
+    if not max_chars or max_chars <= 0:
+        return messages
+    kept: list[dict] = []
+    used = 0
+    for message in reversed(messages):
+        size = len(str(message.get("content") or ""))
+        if kept and used + size > max_chars:
+            break
+        kept.append(message)
+        used += size
+    return list(reversed(kept))
+
+
+def _trim_to_user_turn(messages: list[dict]) -> list[dict]:
+    """Drop leading (oldest) assistant rows so replay starts at a user turn.
+
+    ``messages`` is oldest-first, so the window's oldest row is first. A window
+    that begins mid-exchange opens the model's context on its own words with no
+    question attached, which reads as "the conversation starts with me" and
+    hides what those words answered. The newest rows are never touched.
+    """
+    trimmed = list(messages)
+    while trimmed and trimmed[0].get("role") != "user":
+        trimmed.pop(0)
+    return trimmed if trimmed else messages
 _SESSION_EXPERIENCE_TAGS = [
     "session-experience",
     "chat-session",
@@ -627,7 +711,16 @@ class LLMSessionRepository:
         roles: set[str] | None = None,
         limit: int = 200,
         before_sequence: int | None = None,
+        newest_first: bool = False,
     ) -> list[dict]:
+        """Messages in chronological (oldest-first) order.
+
+        ``limit`` alone selects the *oldest* N rows. Pass ``newest_first=True``
+        to window from the end of the session instead — the newest N rows, still
+        returned oldest-first. Model context must be built from the tail: an
+        oldest-N window silently freezes a long conversation at its opening
+        messages and drops everything since.
+        """
         params: list[Any] = [_uuid(session_id), _uuid(org_id)]
         clauses = ["m.session_id = $1", "s.organization_id = $2"]
         if user_id is not None:
@@ -643,11 +736,12 @@ class LLMSessionRepository:
             params.append(before_sequence)
             clauses.append(f"m.sequence < ${len(params)}")
         params.append(limit)
+        order = "DESC" if newest_first else "ASC"
         query = (
             "SELECT m.* FROM llm_messages m "
             "JOIN llm_sessions s ON s.id = m.session_id "
             f"WHERE {' AND '.join(clauses)} "
-            "ORDER BY m.sequence "
+            f"ORDER BY m.sequence {order} "
             f"LIMIT ${len(params)}"
         )
         async with scoped_acquire(
@@ -656,7 +750,169 @@ class LLMSessionRepository:
             role=requester_role,
         ) as conn:
             rows = await conn.fetch(query, *params)
-        return [dict(r) for r in rows]
+        messages = [dict(r) for r in rows]
+        return list(reversed(messages)) if newest_first else messages
+
+    async def replay_messages(
+        self,
+        session_id: str | UUID,
+        org_id: str | UUID,
+        *,
+        user_id: str | UUID | None = None,
+        requester_role: str | None = None,
+        limit: int | None = None,
+        max_chars: int | None = None,
+        max_tool_output_chars: int = _REPLAY_TOOL_OUTPUT_MAX_CHARS,
+    ) -> list[dict]:
+        """The conversation as the model must see it: tail messages plus tool I/O.
+
+        ``llm_messages`` holds only user and assistant prose. Tool calls and
+        their results live in ``llm_session_events``, and nothing rebuilt them
+        for a replayed turn — so a model resuming a long conversation saw its own
+        narration ("let me check…") with no results in between, which is exactly
+        the shape that invites fabricated IDs and numbers.
+
+        Every turn in the window is reassembled from its events, in order, with
+        each tool result inlined as an already-executed step:
+
+            Tool call (already executed; result is final): list_remotes({...})
+            Tool result: {...}
+
+        Sizing. ``max_chars`` is the real budget: replay walks backwards from the
+        newest message and stops when the budget is spent, so a long conversation
+        fills the model's window instead of being cut at an arbitrary row count.
+        ``limit`` is an optional hard row cap for callers that want one. Without
+        it the only bound is the budget.
+
+        The walk back stops at a user turn: replay must never begin mid-exchange
+        with an assistant row, or the model opens on its own words with no
+        question attached — which reads as "the conversation starts with me".
+        Turns with no events (older than event capture) keep their persisted
+        text, so no history is lost by replaying.
+        """
+        # No row cap unless the caller sets one; the budget decides. Asking for
+        # a generous window keeps a single round-trip for ordinary sessions
+        # while still bounding the query for very long ones.
+        fetch_limit = limit if limit is not None else _REPLAY_ROW_FETCH_LIMIT
+        messages = await self.list_messages(
+            session_id,
+            org_id,
+            user_id=user_id,
+            requester_role=requester_role,
+            roles={"user", "assistant"},
+            limit=fetch_limit,
+            newest_first=True,
+        )
+        if limit is None:
+            messages = _trim_to_user_turn(_fit_char_budget(messages, max_chars))
+        turn_ids = [str(m["turn_id"]) for m in messages if m.get("turn_id")]
+        if not turn_ids:
+            return [
+                {"role": m["role"], "content": str(m.get("content") or "")}
+                for m in messages
+            ]
+
+        events_by_turn = await self.list_events_for_turns(
+            turn_ids,
+            org_id,
+            user_id=user_id,
+            requester_role=requester_role,
+        )
+
+        replay: list[dict] = []
+        # A user row and its assistant reply share one ``turn_id``, so a turn's
+        # events are expanded exactly once — when its final row is reached.
+        # Expanding per row would replay every tool round twice; expanding only
+        # on an assistant row would silently drop a turn whose reply was never
+        # written (an interrupted turn), which is when tool context matters most.
+        last_row_for_turn: dict[str, int] = {}
+        for index, message in enumerate(messages):
+            turn_id = str(message["turn_id"]) if message.get("turn_id") else ""
+            if turn_id:
+                last_row_for_turn[turn_id] = index
+
+        for index, message in enumerate(messages):
+            turn_id = str(message["turn_id"]) if message.get("turn_id") else ""
+            rows = events_by_turn.get(turn_id) or []
+            if not rows:
+                # No event stream for this turn (pre-capture history): the
+                # persisted row is the only record, so keep it verbatim.
+                replay.append(
+                    {"role": message["role"], "content": str(message.get("content") or "")}
+                )
+                continue
+            if message["role"] != "assistant":
+                # The user's own text is the persisted row. The assistant side
+                # of the exchange (prose, tool calls, results) is appended after
+                # it, once, when this turn's final row is reached.
+                replay.append(
+                    {"role": message["role"], "content": str(message.get("content") or "")}
+                )
+            if last_row_for_turn.get(turn_id) != index:
+                continue
+            replay.extend(
+                _turn_events_to_history(
+                    rows, max_tool_output_chars=max_tool_output_chars
+                )
+            )
+        return replay
+
+    async def list_events_for_turns(
+        self,
+        turn_ids: list[str],
+        org_id: str | UUID,
+        *,
+        user_id: str | UUID | None = None,
+        requester_role: str | None = None,
+        limit: int = 20000,
+    ) -> dict[str, list[dict]]:
+        """Event rows for a set of turns, grouped by turn id in turn order.
+
+        Used to reassemble replayed model context. Only the event types that
+        carry conversation content are fetched; token-usage and delta rows add
+        nothing to a replay and dominate the row count.
+        """
+        if not turn_ids:
+            return {}
+        params: list[Any] = [
+            [_uuid(turn) for turn in turn_ids],
+            _uuid(org_id),
+            list(_REPLAY_EVENT_TYPES),
+        ]
+        clauses = [
+            "e.turn_id = ANY($1::uuid[])",
+            "s.organization_id = $2",
+            "e.event_type = ANY($3::varchar[])",
+        ]
+        if user_id is not None:
+            params.append(_uuid(user_id))
+            clauses.append(f"s.user_id = ${len(params)}")
+        params.append(limit)
+        # Order by the turn's own event order. ``turn_seq`` is the replay
+        # cursor for the turn; ``sequence`` is the durable total order and is
+        # the fallback for rows written before the cursor column existed.
+        # (No boolean/expression sort key: those collapse to a text sort and
+        # silently scramble the interleaving of text and tool steps.)
+        query = (
+            "SELECT e.turn_id, COALESCE(e.turn_seq, e.sequence) AS replay_order, "
+            "       e.event_type, e.tool_name, e.tool_input, e.tool_output, "
+            "       e.detail, e.raw, e.created_at "
+            "FROM llm_session_events e "
+            "JOIN llm_sessions s ON s.id = e.session_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY e.turn_id, replay_order "
+            f"LIMIT ${len(params)}"
+        )
+        async with scoped_acquire(
+            organization_id=org_id,
+            user_id=user_id,
+            role=requester_role,
+        ) as conn:
+            rows = await conn.fetch(query, *params)
+        grouped: dict[str, list[dict]] = {}
+        for row in rows:
+            grouped.setdefault(str(row["turn_id"]), []).append(dict(row))
+        return grouped
 
     async def add_event(
         self,
@@ -1460,3 +1716,102 @@ def _json_value(value: Any) -> Any:
     if hasattr(value, "model_dump"):
         return value.model_dump(mode="json")
     return str(value)
+
+
+def _event_text(row: dict[str, Any]) -> str:
+    """Text content of a ``message`` event.
+
+    ``raw.content`` is what the engine emitted; ``detail`` is the persisted
+    fallback for rows written by an older path.
+    """
+    raw = row.get("raw") or {}
+    if isinstance(raw, dict) and raw.get("content"):
+        return str(raw["content"])
+    return str(row.get("detail") or "")
+
+
+def _event_json_text(value: Any) -> str:
+    """Render a tool input/output value as text, unwrapping JSONB strings.
+
+    ``tool_output`` is stored as a JSONB *string* holding the tool's payload, so
+    ``#>> '{}'`` semantics are needed: returning the quoted form would hand the
+    model escaped JSON instead of the result.
+    """
+    if value is None:
+        return ""
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value, default=str)
+    except Exception:  # pragma: no cover - defensive
+        return str(value)
+
+
+def _turn_events_to_history(
+    rows: list[dict[str, Any]],
+    *,
+    max_tool_output_chars: int,
+    max_tool_input_chars: int = _REPLAY_TOOL_INPUT_MAX_CHARS,
+) -> list[dict[str, str]]:
+    """Reassemble one turn's events into the assistant turns a model replays.
+
+    Text that preceded a tool call stays with that call, so the model sees the
+    causality it actually produced: "let me check X" immediately followed by X's
+    result, rather than narration with a silent gap.
+
+    Tool results are framed as already executed and final. A replayed result
+    must never read like a fresh instruction, and a model must not conclude it
+    should run the call again.
+    """
+    history: list[dict[str, str]] = []
+    pending_text: list[str] = []
+
+    def flush_text() -> None:
+        text = "".join(pending_text).strip()
+        pending_text.clear()
+        if text:
+            history.append({"role": "assistant", "content": text})
+
+    for row in rows:
+        event_type = str(row.get("event_type") or "")
+        if event_type == "message":
+            # ``message`` is the durable complete form of the prose that
+            # preceded it. Replaying both would duplicate every reply, so the
+            # durable message *replaces* whatever prose is pending. This is the
+            # only place a reply is emitted; dropping it instead would replay
+            # tool traffic with none of the conversation it belongs to.
+            pending_text.clear()
+            text = _event_text(row).strip()
+            if text:
+                history.append({"role": "assistant", "content": text})
+        elif event_type == "tool_call":
+            tool = str(row.get("tool_name") or "unknown")
+            args = _event_json_text(row.get("tool_input")) or "{}"
+            # Tool *inputs* can be enormous (a whole file passed to an edit
+            # tool). The call's identity is what the model needs when replaying;
+            # the full payload re-consumes the window every turn.
+            if len(args) > max_tool_input_chars:
+                args = (
+                    args[:max_tool_input_chars]
+                    + f"… [truncated at {max_tool_input_chars} characters]"
+                )
+            flush_text()
+            history.append(
+                {
+                    "role": "assistant",
+                    "content": f"Tool call (already executed; result is final): {tool}({args})",
+                }
+            )
+        elif event_type == "tool_result":
+            tool = str(row.get("tool_name") or "unknown")
+            output = _event_json_text(row.get("tool_output"))
+            if len(output) > max_tool_output_chars:
+                output = (
+                    output[:max_tool_output_chars]
+                    + f"\n… [truncated at {max_tool_output_chars} characters]"
+                )
+            history.append({"role": "assistant", "content": f"Tool result ({tool}): {output}"})
+    # Prose produced before a turn ended without a durable message (an
+    # interrupted step) is still real context.
+    flush_text()
+    return history

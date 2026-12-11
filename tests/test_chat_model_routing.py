@@ -1041,3 +1041,72 @@ def test_chat_shell_empty_mode_is_derived_not_assumed():
     assert "syncEmptyMode(cfg.messagesEl, true)" in send, (
         "the live turn appends rows directly, so it must set the mode too"
     )
+
+
+class _HistoryCapturingEngine:
+    """Engine without provider-native resume (replays ``message_history``)."""
+
+    name = "langchain"
+
+    def __init__(self, seen: dict):
+        self.seen = seen
+
+    async def run_session_streaming(self, **kwargs):
+        self.seen.update(kwargs)
+        return "done"
+
+
+async def _skip_experience(*_args, **_kwargs):
+    return None
+
+
+@pytest.mark.asyncio
+async def test_replayed_history_is_not_also_flattened_into_the_prompt(monkeypatch):
+    """History must be sent exactly once.
+
+    Engines without native resume receive the transcript as
+    ``message_history`` (a turn-by-turn list). Flattening the same transcript
+    into ``prompt`` as well would send every prior turn twice — doubling the
+    provider-billed context and the context bar's reading — so the prompt for
+    those engines must carry only this turn's text.
+    """
+    seen: dict = {}
+
+    async def fake_prepare(**_kwargs):
+        return chat.PersistentChatSession(
+            session_id="session-id",
+            provider_session_id=None,
+            provider_initialized=False,
+            turn_id="turn-id",
+            user_message_id="message-id",
+            previous_messages=[
+                {"role": "user", "content": "earlier question"},
+                {"role": "assistant", "content": "earlier answer"},
+            ],
+            repo=None,
+        )
+
+    monkeypatch.setattr(chat, "_get_session_user", _fake_session_user)
+    monkeypatch.setattr(chat, "_can_user_access_model", _allow_model)
+    monkeypatch.setattr(chat, "_prepare_persistent_chat_session", fake_prepare)
+    monkeypatch.setattr(chat, "_maybe_capture_session_experience", _skip_experience)
+    monkeypatch.setattr("lucent.model_registry.validate_model", lambda _model: None)
+    monkeypatch.setattr(
+        "lucent.llm.get_engine_for_model", lambda _model: _HistoryCapturingEngine(seen)
+    )
+
+    response = await chat.chat_stream_v2(
+        _FakeRequest(),
+        chat.ChatStreamRequest(
+            messages=[chat.ChatMessage(role="user", content="new question")],
+            model="model-a",
+        ),
+    )
+    async for _chunk in response.body_iterator:
+        pass
+
+    assert seen["prompt"] == "new question"
+    assert [m["content"] for m in seen["message_history"]] == [
+        "earlier question",
+        "earlier answer",
+    ]

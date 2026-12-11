@@ -856,7 +856,7 @@ function toggleSessionDrawer(forceOpen = null) {
 // Context-window usage indicator
 // ═══════════════════════════════════════════════════════════════════
 
-function updateContextUsage(sessionTokens) {
+function updateContextUsage(sessionTokens, serverContextWindow) {
     state.contextTokens = sessionTokens || 0;
     const wrapper = document.getElementById('context-usage');
     const bar = document.getElementById('context-usage-bar');
@@ -864,7 +864,11 @@ function updateContextUsage(sessionTokens) {
     if (!wrapper || !bar || !track) return;
 
     const model = conversation.state.modelsById[document.getElementById('model-select').value];
-    const contextWindow = model && model.context_window ? model.context_window : 0;
+    // Prefer the window of the model that actually served the turn (the usage
+    // endpoint resolves it from the ledger). Falling back to the picker's model
+    // is only right while they agree.
+    const contextWindow = serverContextWindow
+        || (model && model.context_window ? model.context_window : 0);
     if (!contextWindow) {
         // Context window unknown — bar stays empty/primary; hover shows raw token count only.
         bar.style.width = '0%';
@@ -901,7 +905,7 @@ async function refreshContextUsage() {
         }
         if (!resp.ok) throw new Error('Unable to load session usage');
         const usage = await resp.json();
-        updateContextUsage(usage.input_tokens);
+        updateContextUsage(usage.context_tokens, usage.context_window);
     } catch(e) {
         console.error('Failed to load session usage:', e);
     }

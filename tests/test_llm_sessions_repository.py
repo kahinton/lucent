@@ -137,6 +137,46 @@ async def test_llm_session_messages_events_and_request_origin(db_pool, test_user
 
 
 @pytest.mark.asyncio
+async def test_list_messages_newest_first_windows_from_the_end_of_the_session(
+    db_pool, test_user
+):
+    """Model context must be built from the tail of a conversation.
+
+    ``limit`` alone returns the oldest N rows, which caps a long chat at its
+    opening messages and silently drops everything said since. The oldest-first
+    default must stay intact for the callers that rely on it, while
+    ``newest_first`` selects the newest N *and still returns them oldest-first*
+    so the replay order the model sees is chronological.
+    """
+    session_repo = LLMSessionRepository(db_pool)
+    session = await session_repo.create_session(
+        org_id=test_user["organization_id"],
+        user_id=test_user["id"],
+        kind="chat",
+        title="Long conversation",
+    )
+    for index in range(6):
+        await session_repo.add_message(
+            session["id"],
+            org_id=test_user["organization_id"],
+            user_id=test_user["id"],
+            role="user" if index % 2 == 0 else "assistant",
+            content=f"message-{index}",
+        )
+
+    oldest = await session_repo.list_messages(
+        session["id"], test_user["organization_id"], limit=2
+    )
+    newest = await session_repo.list_messages(
+        session["id"], test_user["organization_id"], limit=2, newest_first=True
+    )
+
+    assert [m["content"] for m in oldest] == ["message-0", "message-1"]
+    # Newest two rows, chronological within the window.
+    assert [m["content"] for m in newest] == ["message-4", "message-5"]
+
+
+@pytest.mark.asyncio
 async def test_llm_session_events_append_across_turns(db_pool, test_user):
     session_repo = LLMSessionRepository(db_pool)
     session = await session_repo.create_session(
@@ -532,3 +572,187 @@ async def test_session_experience_capture_uses_model_content_override(db_pool, t
     assert memory["content"] == summary
     assert memory["metadata"]["summary_mode"] == "model"
     assert memory["metadata"]["summary_model"] == "summary-model"
+
+
+@pytest.mark.asyncio
+async def test_replay_messages_includes_tool_results_exactly_once(db_pool, test_user):
+    """Model context must carry the tool results the turn actually used.
+
+    ``llm_messages`` holds only user/assistant prose; tool I/O lives in
+    ``llm_session_events``. Before replay existed, a resumed conversation handed
+    the model its own narration ("let me check…") with no results in between —
+    the exact shape that invites fabricated IDs and numbers.
+
+    A user row and its reply share one ``turn_id``, so expanding a turn's events
+    per row replayed every tool round twice. Each round must appear once, in
+    order, and framed as already executed.
+    """
+    repo = LLMSessionRepository(db_pool)
+    session = await repo.create_session(
+        org_id=test_user["organization_id"],
+        user_id=test_user["id"],
+        kind="chat",
+        title="Tool replay",
+    )
+    turn_id = "11111111-1111-1111-1111-111111111111"
+    await repo.add_message(
+        session["id"], org_id=test_user["organization_id"], user_id=test_user["id"],
+        role="user", content="what remotes exist?", turn_id=turn_id,
+    )
+    await repo.add_event(
+        session["id"], org_id=test_user["organization_id"], user_id=test_user["id"],
+        turn_id=turn_id, turn_seq=1, event_type="tool_call",
+        tool_name="list_remotes", tool_input={"limit": 3},
+    )
+    await repo.add_event(
+        session["id"], org_id=test_user["organization_id"], user_id=test_user["id"],
+        turn_id=turn_id, turn_seq=2, event_type="tool_result",
+        tool_name="list_remotes", tool_output='{"remotes": []}',
+    )
+    await repo.add_event(
+        session["id"], org_id=test_user["organization_id"], user_id=test_user["id"],
+        turn_id=turn_id, turn_seq=3, event_type="message",
+        raw={"content": "No remotes are registered."},
+    )
+    await repo.add_message(
+        session["id"], org_id=test_user["organization_id"], user_id=test_user["id"],
+        role="assistant", content="No remotes are registered.", turn_id=turn_id,
+    )
+
+    replay = await repo.replay_messages(
+        session["id"], test_user["organization_id"], user_id=test_user["id"]
+    )
+    contents = [m["content"] for m in replay]
+
+    assert sum("Tool call (already executed" in c for c in contents) == 1
+    assert sum("Tool result (list_remotes)" in c for c in contents) == 1
+    # The reply is replayed from its durable message exactly once.
+    assert contents.count("No remotes are registered.") == 1
+    assert contents[0] == "what remotes exist?"
+    # Tool I/O precedes the reply it informed.
+    assert any("Tool result" in c for c in contents[:-1])
+
+    async with db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM llm_sessions WHERE id = $1", session["id"])
+
+
+@pytest.mark.asyncio
+async def test_replay_messages_keeps_turns_without_events_verbatim(db_pool, test_user):
+    """Pre-capture turns have no event rows; their persisted text must survive."""
+    repo = LLMSessionRepository(db_pool)
+    session = await repo.create_session(
+        org_id=test_user["organization_id"],
+        user_id=test_user["id"],
+        kind="chat",
+        title="Legacy turn",
+    )
+    await repo.add_message(
+        session["id"], org_id=test_user["organization_id"], user_id=test_user["id"],
+        role="user", content="old question",
+    )
+    await repo.add_message(
+        session["id"], org_id=test_user["organization_id"], user_id=test_user["id"],
+        role="assistant", content="old answer",
+    )
+
+    replay = await repo.replay_messages(
+        session["id"], test_user["organization_id"], user_id=test_user["id"]
+    )
+
+    assert [m["content"] for m in replay] == ["old question", "old answer"]
+    async with db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM llm_sessions WHERE id = $1", session["id"])
+
+
+@pytest.mark.asyncio
+async def test_replay_messages_caps_tool_payloads(db_pool, test_user):
+    """A huge tool payload must not consume the whole context window."""
+    repo = LLMSessionRepository(db_pool)
+    session = await repo.create_session(
+        org_id=test_user["organization_id"],
+        user_id=test_user["id"],
+        kind="chat",
+        title="Big payload",
+    )
+    turn_id = "22222222-2222-2222-2222-222222222222"
+    await repo.add_message(
+        session["id"], org_id=test_user["organization_id"], user_id=test_user["id"],
+        role="user", content="write a big file", turn_id=turn_id,
+    )
+    await repo.add_event(
+        session["id"], org_id=test_user["organization_id"], user_id=test_user["id"],
+        turn_id=turn_id, turn_seq=1, event_type="tool_call", tool_name="edit",
+        tool_input={"content": "x" * 50000},
+    )
+    await repo.add_event(
+        session["id"], org_id=test_user["organization_id"], user_id=test_user["id"],
+        turn_id=turn_id, turn_seq=2, event_type="tool_result", tool_name="edit",
+        tool_output="y" * 50000,
+    )
+
+    replay = await repo.replay_messages(
+        session["id"], test_user["organization_id"], user_id=test_user["id"]
+    )
+    for entry in replay:
+        assert len(entry["content"]) < 6000, entry["content"][:80]
+    assert any("truncated at" in m["content"] for m in replay)
+
+    async with db_pool.acquire() as conn:
+        await conn.execute("DELETE FROM llm_sessions WHERE id = $1", session["id"])
+
+
+def test_replay_char_budget_scales_with_the_model_window():
+    """A fixed row count is arbitrary; the model's own window is the limit.
+
+    200 short messages underfill a 1M-token model and 200 long ones overflow a
+    32k one, so the budget must derive from the window — with headroom for the
+    system prompt, tool schemas, the current turn, and the answer.
+    """
+    from lucent.db.llm_sessions import (
+        _DEFAULT_REPLAY_CONTEXT_TOKENS,
+        replay_char_budget,
+    )
+
+    small = replay_char_budget(128_000)
+    large = replay_char_budget(1_048_576)
+    unknown = replay_char_budget(0)
+
+    assert small < large
+    assert unknown == replay_char_budget(_DEFAULT_REPLAY_CONTEXT_TOKENS)
+    # Three quarters of the window, at 4 chars/token.
+    assert small == int(128_000 * 0.75) * 4
+
+
+def test_fit_char_budget_keeps_the_newest_messages():
+    """Budgeting must drop old rows, never recent ones.
+
+    ``list_messages`` always returns chronological order, so walking it forward
+    would spend the budget on the oldest part of the conversation and truncate
+    the very turn being answered.
+    """
+    from lucent.db.llm_sessions import _fit_char_budget
+
+    messages = [{"content": "OLD" * 10}, {"content": "MID" * 10}, {"content": "NEW" * 10}]
+    kept = _fit_char_budget(messages, 60)
+
+    assert [m["content"] for m in kept] == ["MID" * 10, "NEW" * 10]
+
+
+def test_trim_to_user_turn_removes_old_orphan_assistant_rows():
+    """Replay must not open on the model's own words with no question.
+
+    An orphaned assistant row at the window's old edge is what makes a model
+    report "the first message I see is from me".
+    """
+    from lucent.db.llm_sessions import _trim_to_user_turn
+
+    messages = [
+        {"role": "assistant", "content": "orphan"},
+        {"role": "assistant", "content": "orphan2"},
+        {"role": "user", "content": "the real start"},
+        {"role": "assistant", "content": "reply"},
+    ]
+    trimmed = _trim_to_user_turn(messages)
+
+    assert trimmed[0]["role"] == "user"
+    assert [m["content"] for m in trimmed] == ["the real start", "reply"]

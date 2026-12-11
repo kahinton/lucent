@@ -977,7 +977,7 @@ async def _prepare_persistent_chat_session(
     """
     turn_id = str(uuid4())
     try:
-        from lucent.db.llm_sessions import LLMSessionRepository
+        from lucent.db.llm_sessions import LLMSessionRepository, replay_char_budget
 
         repo = LLMSessionRepository(pool)
         org_id = str(user["organization_id"])
@@ -1032,12 +1032,17 @@ async def _prepare_persistent_chat_session(
                 provider_session_id=provider_session_id,
             ) or session
 
-        previous_messages = await repo.list_messages(
+        # Replay the conversation the way the model produced it: each turn's
+        # prose plus its tool calls and results (from the event stream), sized by
+        # the model's actual context window rather than a fixed row count — a
+        # fixed count underfills a large window and overflows a small one.
+        # ``previous_messages`` is model input only; the transcript UI keeps
+        # reading the full event history separately.
+        previous_messages = await repo.replay_messages(
             session_id,
             org_id,
             user_id=user_id,
-            roles={"user", "assistant"},
-            limit=200,
+            max_chars=replay_char_budget(await _context_window_for_model(pool, model)),
         )
 
         user_message_id = None
@@ -1092,6 +1097,26 @@ async def _prepare_persistent_chat_session(
             session_metadata={},
             repo=None,
         )
+
+
+async def _context_window_for_model(pool, model_id: str | None) -> int:
+    """Context window the given model was registered with (0 when unknown).
+
+    One lookup serves both consumers that must agree: the replay budget (how
+    much history to send) and the context indicator (what fraction of the window
+    is in use). Resolving them from separate sources let the bar divide by a
+    different number than replay filled.
+    """
+    if not model_id:
+        return 0
+    try:
+        from lucent.db.models import ModelRepository
+
+        model = await ModelRepository(pool).get_model(str(model_id))
+        return int((model or {}).get("context_window") or 0)
+    except Exception:
+        logger.debug("Could not resolve model context window", exc_info=True)
+        return 0
 
 
 async def _chat_session_defaults(
@@ -2024,11 +2049,14 @@ async def get_chat_session_activity(request: Request, session_id: str):
 
 @router.get("/sessions/{session_id}/usage")
 async def get_chat_session_usage(request: Request, session_id: str):
-    """Per-session token usage for the context-window usage indicator.
+    """Context-window usage for one chat session.
 
-    Returns the most recent LLM call's record: its input_tokens is the
-    context size sent on the latest turn (each turn re-sends the full
-    conversation), not a cumulative session total.
+    ``context_tokens`` measures the conversation the next turn will re-send:
+    the latest turn's opening input (system prompt + replayed transcript + that
+    turn's message) plus that turn's final output. It is a single conversation
+    footprint, not a sum across turns and not one in-flight provider call — a
+    tool round mid-turn would overstate it, and the next turn's first call would
+    understate it.
     """
     user, pool = await _get_session_user(request)
     from lucent.db.token_usage import TokenUsageRepository
@@ -2040,6 +2068,13 @@ async def get_chat_session_usage(request: Request, session_id: str):
     )
     if not usage:
         raise HTTPException(status_code=404, detail="Chat session not found")
+
+    # The window the bar divides by must belong to the model that actually
+    # served the turn, not whatever the picker currently shows: switching model
+    # (or a session reopened on a different default) would otherwise scale the
+    # same token count against the wrong ceiling. Resolved through the same
+    # helper replay sizes itself with, so the bar and the budget cannot disagree.
+    usage["context_window"] = await _context_window_for_model(pool, usage.get("model"))
     return usage
 
 
@@ -2492,12 +2527,25 @@ async def chat_stream_v2(
             has_report_reply = False
         if has_report_reply:
             resume_provider = False
-    prompt = last_message if resume_provider else _history_prompt(persisted_history, last_message)
-    message_history = (
-        _message_history_for_engine(chat_session.previous_messages)
-        if not capabilities_for(engine).resume and chat_session.previous_messages
-        else None
+    # Engines without provider-native resume replay the conversation as
+    # ``message_history`` — a turn-by-turn message list. Flattening the same
+    # history into ``prompt`` as well would send every prior turn twice,
+    # doubling the context the provider bills and the context bar reports, so
+    # the prompt for those engines is only this turn's text.
+    replay_history = not capabilities_for(engine).resume and bool(
+        chat_session.previous_messages
     )
+    if replay_history:
+        prompt = last_message
+        message_history = _message_history_for_engine(chat_session.previous_messages)
+    else:
+        # A resumed provider session already holds the conversation; anything
+        # else (an engine with no history to replay, e.g. an ephemeral session)
+        # still needs the transcript in the prompt itself.
+        prompt = last_message if resume_provider else _history_prompt(
+            persisted_history, last_message
+        )
+        message_history = None
 
     session_token = request.cookies.get(SESSION_COOKIE_NAME)
     allowed_tools = chat_allowed_tools_for_agent(agent_name, agent_skill_names)
@@ -2687,10 +2735,10 @@ async def chat_stream_v2(
         return {"type": "error", "error": str(exc)}
 
     # Thread the raw latest user text for the message-memory-lookup hook
-    # (living-memory M3): the prompt may be the flattened transcript
-    # (_history_prompt), so the hook must not re-derive the turn's topic
-    # from it. The hook falls back to prompt-derived extraction when the
-    # key is absent.
+    # (living-memory M3): the prompt can still be the flattened transcript
+    # (_history_prompt) for engines that have no history to replay, so the
+    # hook must not re-derive the turn's topic from it. The hook falls back to
+    # prompt-derived extraction when the key is absent.
     session_state_for_engine = (
         _chat_session_state(chat_session.session_id)
         if capabilities_for(engine).hooks

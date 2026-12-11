@@ -1,6 +1,7 @@
 """Integration tests for provider-reported LLM token usage reporting."""
 
 from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -243,3 +244,104 @@ async def test_chat_stream_usage_event_is_persisted(
     assert report["summary"]["input_tokens"] == 75
     assert report["summary"]["output_tokens"] == 15
     assert report["by_model"][0]["model"] == "model-a"
+
+
+@pytest.mark.asyncio
+async def test_session_context_measures_the_conversation_not_one_call(
+    db_pool, test_user, test_organization
+):
+    """The context indicator is one conversation footprint, turn-aware.
+
+    Real turns make several provider calls (one per tool round). Measuring the
+    newest single call makes the bar move for reasons unrelated to context: a
+    tool round inflates it, and the next turn's first call deflates it because
+    tool-round text is never replayed. The measurement must instead be the
+    latest turn's *opening* input plus that turn's final output, so it advances
+    monotonically as the conversation really grows.
+
+    The auto-selection arbiter is ledgered into the same session with
+    ``engine='decision'`` and a few hundred tokens; it is not conversation
+    context and must never be the row that answers this question.
+    """
+    repo = TokenUsageRepository(db_pool)
+    session = await LLMSessionRepository(db_pool).create_session(
+        org_id=test_organization["id"], user_id=test_user["id"], model="model-a"
+    )
+    turn_one, turn_two = str(uuid4()), str(uuid4())
+
+    async def record(turn_id, engine, input_tokens, output_tokens, offset=0):
+        usage = {
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "provider_call_id": f"{turn_id}-{offset}",
+        }
+        row = await repo.record(
+            organization_id=test_organization["id"],
+            user_id=test_user["id"],
+            session_id=session["id"],
+            turn_id=turn_id,
+            message_id=None,
+            model="model-a",
+            engine=engine,
+            usage=usage,
+        )
+        # Order rows deterministically: created_at alone can tie within a test.
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE llm_token_usage SET created_at = NOW() + ($2 * INTERVAL '1 second') "
+                "WHERE id = $1",
+                row["id"],
+                offset,
+            )
+
+    try:
+        # Turn 1: opens at 1000, a tool round pushes a call to 5000, ends at 300.
+        await record(turn_one, "langchain", 1000, 300, offset=1)
+        await record(turn_one, "langchain", 5000, 700, offset=2)
+        # Turn 2 opens at 1800 — the real growth, since tool text is not replayed.
+        await record(turn_two, "langchain", 1800, 250, offset=3)
+        # Arbiter row lands last in wall-clock time with a tiny prompt.
+        await record(turn_two, "decision", 600, 0, offset=4)
+
+        usage = await repo.get_session_usage(
+            session["id"],
+            organization_id=test_organization["id"],
+            user_id=test_user["id"],
+        )
+    finally:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM llm_token_usage WHERE organization_id = $1",
+                test_organization["id"],
+            )
+
+    # 1800 opening + 250 final output — not the 5000 mid-turn peak, not the
+    # 600-token arbiter row, and not just the final call's input.
+    assert usage["context_tokens"] == 2050
+    assert usage["turn_opening_input_tokens"] == 1800
+    assert usage["turn_final_output_tokens"] == 250
+    assert usage["model"] == "model-a"
+
+
+@pytest.mark.asyncio
+async def test_session_context_returns_empty_without_llm_calls(
+    db_pool, test_user, test_organization
+):
+    """A session with no conversational calls has no context to report (404)."""
+    session = await LLMSessionRepository(db_pool).create_session(
+        org_id=test_organization["id"], user_id=test_user["id"], model="model-a"
+    )
+    repo = TokenUsageRepository(db_pool)
+    try:
+        usage = await repo.get_session_usage(
+            session["id"],
+            organization_id=test_organization["id"],
+            user_id=test_user["id"],
+        )
+    finally:
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "DELETE FROM llm_sessions WHERE organization_id = $1",
+                test_organization["id"],
+            )
+    assert usage == {}

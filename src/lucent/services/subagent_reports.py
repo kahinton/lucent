@@ -34,7 +34,7 @@ from lucent.constants import (
     SUBAGENT_REPORT_LOCK_NAMESPACE,
     TERMINAL_TASK_STATUSES,
 )
-from lucent.db.llm_sessions import LLMSessionRepository
+from lucent.db.llm_sessions import LLMSessionRepository, replay_char_budget
 from lucent.db.pool import scoped_acquire
 from lucent.db.requests import RequestRepository
 from lucent.logging import get_logger
@@ -71,7 +71,6 @@ REPLY_MAX_AGE_HOURS = float(os.environ.get("LUCENT_SUBAGENT_REPORT_MAX_AGE_HOURS
 REPLY_TURN_WAIT_SECONDS = float(
     os.environ.get("LUCENT_SUBAGENT_REPORT_TURN_WAIT_SECONDS", "20")
 )
-REPLY_HISTORY_LIMIT = 20
 # Fallback only. The live value comes from the organization's
 # ``chat.timeout_seconds`` so a report turn is bounded the same way a normal
 # chat turn is — an unattended turn must not outlive the interactive setting.
@@ -855,6 +854,17 @@ class SubagentReportService:
             )
             return
 
+    async def _context_window_for(self, model: str, org_id: str) -> int:
+        """Context window of the model that will write the report (0 unknown)."""
+        try:
+            from lucent.db.models import ModelRepository
+
+            row = await ModelRepository(await _get_pool()).get_model(str(model))
+            return int((row or {}).get("context_window") or 0)
+        except Exception:
+            logger.debug("Could not resolve report model context window", exc_info=True)
+            return 0
+
     async def _load_context(self, signal: dict[str, Any]) -> dict[str, Any] | None:
         """Re-read the real state. The notification payload is never trusted.
 
@@ -1353,18 +1363,16 @@ class SubagentReportService:
 
         repo = LLMSessionRepository(pool)
         try:
-            # list_messages returns the oldest N, so take a generous window and
-            # keep the tail — the report turn needs recent conversational
-            # context, not the start of the thread.
-            history = (
-                await repo.list_messages(
-                    session_id,
-                    org_id,
-                    user_id=user_id,
-                    roles={"user", "assistant"},
-                    limit=200,
-                )
-            )[-REPLY_HISTORY_LIMIT:]
+            # Same replay the chat path uses: recent context plus the tool
+            # results that produced it. A report generated from narration alone
+            # is how confidently wrong summaries happen. Sized by the report
+            # model's own window rather than a fixed row count.
+            history = await repo.replay_messages(
+                session_id,
+                org_id,
+                user_id=user_id,
+                max_chars=replay_char_budget(await self._context_window_for(model, org_id)),
+            )
         except Exception:
             # Without history the reply loses conversational continuity but can
             # still report the result, which is the point. Log it so a persistent

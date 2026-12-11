@@ -90,3 +90,39 @@ def normalize_token_usage(usage: Any) -> dict[str, Any] | None:
         {"provider_model": str(provider_model)} if provider_model else {}
     )
     return normalized
+
+
+# Ollama reports prompt-cache reuse as ``prompt_eval_cached_count`` on the same
+# payload that carries ``prompt_eval_count``/``eval_count``. ``langchain_ollama``
+# turns that payload into ``usage_metadata`` with only input/output totals — the
+# cached split is dropped before Lucent ever sees it, so every Ollama call used
+# to be ledgered as fully uncached. Re-attach it from the message's
+# ``response_metadata`` (which preserves the raw server metrics).
+_OLLAMA_CACHED_FIELDS = (
+    "prompt_eval_cached_count",
+    "prompt_eval_cached_tokens",
+    "cached_tokens",
+)
+
+
+def with_prompt_cache_read(
+    usage: dict[str, Any] | None, response_metadata: Any
+) -> dict[str, Any] | None:
+    """Attach a server-reported prompt-cache read to normalized usage.
+
+    ``usage`` is :func:`normalize_token_usage`'s result, already carrying the
+    provider's input/output totals. Only fills ``cache_read_tokens`` when the
+    provider did not report a value itself, and never exceeds ``input_tokens``
+    (Ollama counts cached tokens *within* the prompt, and a provider reporting a
+    larger cache read than its input total would otherwise corrupt the
+    ``input - cache_read`` uncached-input derivation used by quotas and reports).
+    """
+    if not usage or not isinstance(response_metadata, Mapping):
+        return usage
+    cached = _token_count(_value(response_metadata, *_OLLAMA_CACHED_FIELDS))
+    if cached is None:
+        return usage
+    input_tokens = _token_count(usage.get("input_tokens")) or 0
+    if not usage.get("cache_read_tokens"):
+        usage["cache_read_tokens"] = min(cached, input_tokens)
+    return usage

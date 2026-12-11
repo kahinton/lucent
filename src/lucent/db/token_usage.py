@@ -78,33 +78,78 @@ class TokenUsageRepository:
         organization_id: str | UUID,
         user_id: str | UUID | None = None,
     ) -> dict[str, Any]:
-        """Most recent usage record for one chat session (org- and user-scoped).
+        """Context currently occupied by one chat session, plus its latest call.
 
-        Context usage consumers read ``input_tokens`` from the latest call:
-        each turn re-sends the full conversation, so the latest call's
-        input_tokens approximates the model context currently in use.
+        ``context_tokens`` is the conversation's real footprint: the input its
+        most recent turn opened with (system prompt + replayed transcript +
+        that turn's message) plus the output that turn finished with. That is
+        what the next turn will re-send, so the context indicator measures the
+        conversation rather than one in-flight provider call.
+
+        Measuring the single newest call instead makes the number move for
+        reasons that have nothing to do with the conversation: a mid-turn tool
+        round inflates it, and the first call of the next turn deflates it
+        because tool-round text is not part of the replayed transcript. The bar
+        then appears to run backwards with no compression involved.
+
+        Non-conversational rows are excluded. The auto-model-selection arbiter
+        is ledgered into the same session with ``engine='decision'`` and a few
+        hundred prompt tokens; treated as context, it would collapse the
+        indicator to ~0.5k as though the conversation had been reset.
         """
-        clauses = ["session_id = $1", "organization_id = $2"]
+        clauses = ["session_id = $1", "organization_id = $2", "engine <> 'decision'"]
         params: list[Any] = [_uuid(session_id), _uuid(organization_id)]
         if user_id is not None:
             params.append(_uuid(user_id))
             clauses.append(f"user_id = ${len(params)}")
         sql = f"""
-            SELECT input_tokens,
-                   output_tokens,
-                   cache_read_tokens,
-                   cache_write_tokens,
-                   reasoning_tokens,
-                   input_tokens + output_tokens AS total_tokens,
-                   model,
-                   created_at
-            FROM llm_token_usage WHERE {" AND ".join(clauses)}
-            ORDER BY created_at DESC
-            LIMIT 1
+            WITH conversation AS (
+                SELECT turn_id, created_at, input_tokens, output_tokens,
+                       cache_read_tokens, cache_write_tokens, reasoning_tokens, model
+                FROM llm_token_usage
+                WHERE {" AND ".join(clauses)}
+            ),
+            latest_turn AS (
+                SELECT turn_id, max(created_at) AS last_at
+                FROM conversation
+                GROUP BY turn_id
+                ORDER BY last_at DESC
+                LIMIT 1
+            ),
+            turn_rows AS (
+                SELECT c.* FROM conversation c
+                WHERE c.turn_id IS NOT DISTINCT FROM (
+                    SELECT turn_id FROM latest_turn
+                )
+            )
+            SELECT (array_agg(input_tokens ORDER BY created_at ASC))[1]
+                       AS turn_opening_input_tokens,
+                   (array_agg(output_tokens ORDER BY created_at DESC))[1]
+                       AS turn_final_output_tokens,
+                   count(*) AS call_count,
+                   (array_agg(input_tokens ORDER BY created_at DESC))[1]
+                       AS input_tokens,
+                   (array_agg(output_tokens ORDER BY created_at DESC))[1]
+                       AS output_tokens,
+                   (array_agg(cache_read_tokens ORDER BY created_at DESC))[1]
+                       AS cache_read_tokens,
+                   (array_agg(cache_write_tokens ORDER BY created_at DESC))[1]
+                       AS cache_write_tokens,
+                   (array_agg(reasoning_tokens ORDER BY created_at DESC))[1]
+                       AS reasoning_tokens,
+                   (array_agg(model ORDER BY created_at DESC))[1] AS model,
+                   max(created_at) AS created_at
+            FROM turn_rows
         """
         async with scoped_acquire(organization_id=organization_id, user_id=user_id) as conn:
             row = await conn.fetchrow(sql, *params)
-        return dict(row) if row else {}
+        if not row or not row["call_count"]:
+            return {}
+        usage = dict(row)
+        usage["context_tokens"] = int(usage.get("turn_opening_input_tokens") or 0) + int(
+            usage.get("turn_final_output_tokens") or 0
+        )
+        return usage
 
     async def get_report(
         self,

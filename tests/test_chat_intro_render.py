@@ -236,8 +236,12 @@ def test_messages_are_ordered_by_sequence_before_any_user_turn() -> None:
 
     # The renderer walks the API's rows in order.
     assert "for (const msg of visible) {" in ui
-    # The API returns them oldest-first by sequence.
-    assert '"ORDER BY m.sequence "' in repo
+    # The API returns them oldest-first by sequence: the query orders by
+    # m.sequence, ascending by default (newest_first flips the window to the
+    # tail and the rows are re-reversed before returning).
+    assert 'f"ORDER BY m.sequence {order} "' in repo
+    assert 'order = "DESC" if newest_first else "ASC"' in repo
+    assert "return list(reversed(messages)) if newest_first else messages" in repo
 
 
 def test_greeting_is_read_from_its_first_line_on_load_and_refresh() -> None:

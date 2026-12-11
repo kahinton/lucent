@@ -907,6 +907,18 @@ cached-read, cached-write, output, and reasoning token categories plus
 provider-call counts; no prompt, response, or raw provider event content is
 returned.
 
+Prompt-cache reads are recorded per provider:
+
+| Provider | Source field | Notes |
+|----------|--------------|-------|
+| Ollama | `prompt_eval_cached_count` | Lucent reopens the Ollama client's response models so this metric survives into `response_metadata`; without it every local-model call is ledgered as fully uncached |
+| Anthropic | `cache_read_input_tokens` / `cache_creation_input_tokens` | Provider-reported directly |
+| OpenAI | `prompt_tokens_details.cached_tokens` | Provider-reported directly |
+| Copilot | `cachedInput` | Provider-reported directly |
+
+`cache_read_tokens` is always counted *within* `input_tokens`; uncached input is
+derived as `input_tokens - cache_read_tokens` (clamped at zero).
+
 ### Task Memory Links
 
 ```
@@ -1843,3 +1855,80 @@ The chat API provides streaming LLM responses with MCP tool access.
 | `POST` | `/stream-v2` | Stream a chat response via Server-Sent Events (agent-scoped events, page context) |
 | `GET` | `/models` | List available chat models |
 | `GET` | `/status` | Check chat availability and configured model |
+| `GET` | `/sessions/{session_id}/usage` | Context-window usage for one conversation |
+
+### Context usage
+
+```
+GET /api/chat/sessions/{session_id}/usage
+```
+
+Backs the composer's context bar. `context_tokens` is the conversation's
+footprint — what the next turn will re-send — computed as the latest turn's
+opening input (system prompt + replayed transcript + that turn's message) plus
+that turn's final output. It is not a sum across turns and not the newest
+provider call: a mid-turn tool round would overstate the latter, and the next
+turn's first call would understate it, so the bar would appear to move backwards
+without any compression taking place.
+
+`context_window` is resolved from the model that actually served that turn, so
+changing the model picker cannot rescale the same token count against the wrong
+ceiling. Auto-model-selection arbiter calls are excluded: they are ledgered into
+the session with `engine='decision'` and a few hundred prompt tokens, and are not
+conversation context.
+
+Returns `404` when the session has no conversational LLM calls yet.
+
+### Chat replay context
+
+Every chat turn is replayed to the model from two stores:
+
+- `llm_messages` — the durable user and assistant prose rows.
+- `llm_session_events` — each turn's tool calls, tool results, hook context and
+  the assistant text produced around them.
+
+`LLMSessionRepository.replay_messages()` reassembles both into the
+`message_history` a model receives, with each turn's tool round inlined as an
+already-executed step:
+
+```
+Tool call (already executed; result is final): list_remotes({"limit": 3})
+Tool result (list_remotes): {"remotes": [...]}
+```
+
+Rationale: replaying prose alone showed a model its own narration ("let me
+check…") with no results in between, which is the shape that produces fabricated
+IDs and numbers. Tool payloads are per-turn cached by providers, so replaying
+them costs little; omitting them costs correctness.
+
+**Sizing is derived from the model's context window, not a row count.** A fixed
+count is arbitrary in both directions: 200 short messages underfill a 1M-token
+window, and 200 long ones overflow a 32k one. Replay walks back from the newest
+message and keeps as much as fits 75% of the window, leaving room for the system
+prompt, tool schemas, the current turn, and the answer. Models with no declared
+window fall back to 32k. A misreported window is not silent: a provider that
+rejects the request for exceeding its real limit surfaces as a clear error
+naming the server's own numbers.
+
+Two boundaries keep the replayed context honest:
+
+- The window never *starts* on an assistant row. An orphaned assistant message at
+  the old edge opens the model's context on its own words with no question
+  attached — which a model reports as "the first message I see is from me".
+- Budgeting drops the oldest rows, never the newest. Truncating the recent turn
+  being answered is the one failure that makes context actively misleading.
+
+Per-payload caps stay, so a single pathological payload cannot consume the whole
+budget:
+
+| Limit | Default | Purpose |
+|-------|---------|---------|
+| Tool output | 4,000 chars | Search results and file reads |
+| Tool input | 1,000 chars | A tool input may be a whole file body |
+
+Truncation is marked inline so the model knows the value was cut. Turns with no
+captured events (history older than event capture) replay their persisted text
+verbatim, so nothing is lost by enabling replay.
+
+The transcript UI is unaffected: it continues to render from the raw event
+history, so the person sees the complete record even where replay truncates.

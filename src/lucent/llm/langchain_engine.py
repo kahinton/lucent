@@ -28,7 +28,7 @@ from lucent.llm.project_context import (
     emit_project_context_event,
     render_project_context_block,
 )
-from lucent.llm.token_usage import normalize_token_usage
+from lucent.llm.token_usage import normalize_token_usage, with_prompt_cache_read
 from lucent.logging import get_logger
 
 logger = get_logger("llm.langchain")
@@ -180,6 +180,50 @@ def _resolve_model(model_id: str) -> tuple[str, str]:
 
     # Provider comes from the DB row (see register_model); nothing to infer.
     return "", model_id
+
+
+_ollama_extra_fields_installed = False
+
+
+def _retain_ollama_server_metrics() -> None:
+    """Keep Ollama metrics its Python client does not declare.
+
+    ``ollama``'s Pydantic response models drop unknown fields, and the upstream
+    client does not declare ``prompt_eval_cached_count`` — the count of prompt
+    tokens served from prefix cache. Without it the value never reaches
+    ``response_metadata``, so prompt-cache reuse is invisible to Lucent and every
+    Ollama call is ledgered as fully uncached.
+
+    The models declare ``model_config`` on themselves, so the base class alone is
+    not enough; each response model is reopened to allow extras. Idempotent, and
+    a no-op when the client is absent or its shape changes.
+    """
+    global _ollama_extra_fields_installed
+    if _ollama_extra_fields_installed:
+        return
+    _ollama_extra_fields_installed = True
+    try:
+        from ollama import _types as ollama_types
+    except Exception:  # pragma: no cover - client not installed
+        logger.debug("Ollama client unavailable; prompt-cache metrics unavailable")
+        return
+    patched = 0
+    for name in dir(ollama_types):
+        if not name.endswith("Response"):
+            continue
+        model = getattr(ollama_types, name)
+        if not isinstance(model, type) or not hasattr(model, "model_config"):
+            continue
+        # Merge rather than replace: the configs are empty today, but a future
+        # client version that declares its own settings must keep them.
+        model.model_config = {**dict(model.model_config), "extra": "allow"}
+        try:
+            model.model_rebuild(force=True)
+        except Exception:  # pragma: no cover - shape drift in a future release
+            logger.debug("Could not reopen %s for extra fields", name, exc_info=True)
+            continue
+        patched += 1
+    logger.debug("Ollama response models opened to extras: %d", patched)
 
 
 def _schema_tool_name(schema: dict[str, Any]) -> str | None:
@@ -501,6 +545,11 @@ async def _get_chat_model(
             # they ignore it. Sending none makes the openai client raise before
             # the request leaves the process, so supply a documented placeholder.
             kwargs["api_key"] = "not-required"
+
+    # Prompt-cache counts exist only on Ollama's raw server payload; reopen the
+    # client's response models so they survive into ``response_metadata``. Safe
+    # and idempotent for every provider (a no-op when the client is absent).
+    _retain_ollama_server_metrics()
 
     return init_chat_model(provider_model, **kwargs)
 
@@ -994,6 +1043,15 @@ class LangChainEngine(LLMEngine):
                     )
 
                 usage = normalize_token_usage(getattr(ai_msg, "usage_metadata", None))
+                if usage:
+                    # Providers that split prompt-cache reuse out of their
+                    # usage_metadata (Ollama: langchain_ollama keeps only
+                    # input/output totals) report it in response_metadata. The
+                    # merge is a no-op when those fields are absent, so it is
+                    # safe for every provider and needs no provider detection.
+                    usage = with_prompt_cache_read(
+                        usage, getattr(ai_msg, "response_metadata", None)
+                    )
                 if usage and on_event:
                     on_event(SessionEvent(type=SessionEventType.USAGE, usage=usage))
 

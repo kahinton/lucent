@@ -1,5 +1,6 @@
 """Tests for the LLM engine abstraction layer."""
 
+import asyncio
 import os
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -1671,3 +1672,118 @@ class TestClaudeCodeTurnCap:
         except RuntimeError:
             pytest.skip("claude-agent-sdk not installed")
         assert options.max_turns == 9
+
+
+class TestOllamaPromptCacheTelemetry:
+    """Ollama prompt-cache reuse must reach the usage ledger.
+
+    Ollama reports ``prompt_eval_cached_count`` alongside ``prompt_eval_count``,
+    but its Python client models only the latter and drops the rest, and
+    ``langchain_ollama`` builds ``usage_metadata`` from totals alone. Before this
+    was wired up every Ollama call was ledgered as fully uncached — the Usage
+    report's cache columns stayed at zero and uncached input was overstated by
+    the whole cached prefix.
+    """
+
+    def test_attaches_ollama_cached_count_to_normalized_usage(self):
+        from lucent.llm.token_usage import normalize_token_usage, with_prompt_cache_read
+
+        usage = normalize_token_usage({"input_tokens": 741, "output_tokens": 4})
+        assert usage["cache_read_tokens"] == 0
+
+        merged = with_prompt_cache_read(
+            usage, {"prompt_eval_count": 741, "prompt_eval_cached_count": 736}
+        )
+        assert merged["cache_read_tokens"] == 736
+
+    def test_never_overrides_a_provider_reported_cache_read(self):
+        from lucent.llm.token_usage import normalize_token_usage, with_prompt_cache_read
+
+        usage = normalize_token_usage(
+            {"input_tokens": 100, "output_tokens": 5, "input_token_details": {"cache_read": 40}}
+        )
+        merged = with_prompt_cache_read(usage, {"prompt_eval_cached_count": 90})
+        assert merged["cache_read_tokens"] == 40
+
+    def test_clamps_cache_read_to_the_prompt_size(self):
+        """``input - cache_read`` derives uncached input for quotas and reports."""
+        from lucent.llm.token_usage import normalize_token_usage, with_prompt_cache_read
+
+        usage = normalize_token_usage({"input_tokens": 10, "output_tokens": 1})
+        merged = with_prompt_cache_read(usage, {"prompt_eval_cached_count": 99})
+        assert merged["cache_read_tokens"] == 10
+
+    def test_leaves_usage_untouched_without_ollama_metrics(self):
+        from lucent.llm.token_usage import normalize_token_usage, with_prompt_cache_read
+
+        usage = normalize_token_usage({"input_tokens": 10, "output_tokens": 1})
+        assert with_prompt_cache_read(usage, None)["cache_read_tokens"] == 0
+        assert with_prompt_cache_read(usage, {"model": "x"})["cache_read_tokens"] == 0
+
+    def test_reopened_response_models_retain_undeclared_metrics(self):
+        from lucent.llm.langchain_engine import _retain_ollama_server_metrics
+
+        pytest.importorskip("ollama")
+        _retain_ollama_server_metrics()
+        from ollama._types import ChatResponse
+
+        raw = {
+            "model": "m",
+            "created_at": "2026-12-11T00:57:51Z",
+            "done": True,
+            "prompt_eval_count": 16,
+            "prompt_eval_cached_count": 12,
+            "eval_count": 8,
+            "message": {"role": "assistant", "content": "hi"},
+        }
+        response = ChatResponse.model_validate(raw)
+        assert response.get("prompt_eval_cached_count") == 12
+
+    def test_engine_reports_ollama_cache_read_in_its_usage_event(self, monkeypatch):
+        from langchain_core.messages import AIMessage
+
+        from lucent.llm import langchain_engine
+        from lucent.llm.langchain_engine import LangChainEngine
+
+        class FakeChatModel:
+            def bind_tools(self, _schemas):
+                return self
+
+            async def astream(self, _messages):
+                yield AIMessage(
+                    content="the answer",
+                    usage_metadata={
+                        "input_tokens": 741,
+                        "output_tokens": 4,
+                        "total_tokens": 745,
+                    },
+                    response_metadata={
+                        "prompt_eval_count": 741,
+                        "prompt_eval_cached_count": 736,
+                    },
+                )
+
+        async def fake_get_chat_model(*_args, **_kwargs):
+            return FakeChatModel()
+
+        monkeypatch.setattr(langchain_engine, "_get_chat_model", fake_get_chat_model)
+        events: list = []
+        engine = LangChainEngine()
+
+        asyncio.run(
+            engine.run_session_streaming(
+                model="local-model",
+                system_message="system",
+                prompt="question",
+                approve_permissions=False,
+                on_event=events.append,
+            )
+        )
+
+        usage = next(
+            e.usage
+            for e in events
+            if e.type == SessionEventType.USAGE and e.usage is not None
+        )
+        assert usage["input_tokens"] == 741
+        assert usage["cache_read_tokens"] == 736
