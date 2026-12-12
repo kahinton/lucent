@@ -1353,17 +1353,29 @@ status — the answer arrives on its own.
     dependency_policy: 'strict' (default) blocks later tasks when a predecessor fails;
         'permissive' allows continuation past failed/cancelled predecessors.
     goal_id: Memory ID of the goal this request advances (structured field).
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     goal_milestone_index: 1-based index into the goal's metadata.milestones array.
         Required when the goal has milestones. The named milestone must be
         currently 'active' or the request is refused.
     memory_ids: Optional list of {"id": "<memory-uuid>", "relation": "context"}
         for additional context memories (NOT for goals — use goal_id).
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
     target_repo: Optional repository this request targets (owner/repo format).
     target_paths: Optional list of specific directories or files this request targets.
     backend_id: Optional coding-engine backend pin (from list_engines). The
         daemon inherits it for every task it creates for this request unless a
         task overrides it. Required to run a local Ollama model on Claude
         Code/Codex/Copilot — a model name alone resolves to LangChain.
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
     requested_model: Optional model the daemon should run for this request
         (usually one of the backend's models). Inherited by tasks that do not
         name a model.
@@ -1687,7 +1699,11 @@ remote can run::
     ```
 
 Args:
-    request_id: ID of the parent request
+    request_id: ID of the parent request.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     title: Short descriptive title for the task
     description: Full task instructions for the agent
     agent_type: Name of an approved agent definition to handle this task
@@ -1699,9 +1715,17 @@ Args:
     reasoning_effort: Optional reasoning/thinking level for models that expose
         selectable levels. Must be one of the chosen model's allowed values.
     sequence_order: Execution order (0-based, lower runs first)
-    parent_task_id: Optional \u2014 ID of parent task for sub-tasks
+    parent_task_id: Optional \u2014 ID of parent task for sub-tasks.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     sandbox_template_id: UUID of an approved sandbox template (required for
         tasks that need a sandbox; use list_sandbox_templates to discover IDs).
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
     sandbox_overrides: Optional dict of fields to override on top of the
         template (currently supports: ``repo_url``, ``branch``,
         ``timeout_seconds``, ``output_mode``, ``commit_approved``,
@@ -1745,12 +1769,20 @@ Args:
         inherit the request's ``backend_id`` (if any) or use the default
         routing. For a local-provider backend, set ``model`` to one of that
         backend's models unless it declares a default.
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
     remote_target_id: Optional id of a registered remote instance (from
         list_remotes) that should execute this task. A remote runs the work in
         its own environment; the task is invisible to local dispatch until that
         remote claims it. Cannot be combined with ``sandbox_template_id`` or
         ``sandbox_overrides``. Agent tasks only — decision/fusion tasks execute
         in-process.
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
     execution_config: For an ``agent`` task, only ``{"executor": "engine"}``
         (plus an optional ``timeout_seconds``) is accepted, and it is meaningful
         only together with ``remote_target_id``. It makes the remote run a real
@@ -2791,7 +2823,11 @@ Args:
     event_type: Type of event \u2014 'progress', 'info', 'warning',
         'agent_dispatched', 'agent_completed', etc.
     task_id: Optional ID of the task; defaults to the task this session is
-        executing when it was dispatched for one
+        executing when it was dispatched for one.
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
     detail: Human-readable description of what happened
 
 Returns: JSON confirmation."""
@@ -2854,7 +2890,11 @@ Lucent resolves the current task's latest sandbox_created event.
 
 Args:
     command: Shell command to execute in the sandbox
-    sandbox_id: Optional sandbox ID; defaults to the current task sandbox
+    sandbox_id: Optional sandbox ID; defaults to the current task sandbox.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     cwd: Optional working directory inside the sandbox
     timeout: Command timeout in seconds
 
@@ -3054,6 +3094,10 @@ GitHub issue/PR or mailto/document URL, Lucent will infer a more specific type.
 Args:
     task_id: ID of the task that produced the output. Optional — when omitted,
         the task this session is bound to is used.
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
     title: Short human-readable label
     url: Openable URL, if available
     output_type: Output classification for icon/display
@@ -3155,8 +3199,16 @@ Args:
     content: UTF-8 text content to store
     display_name: Optional user-facing title
     mime_type: Optional MIME type; inferred from filename by default
-    task_id: Optional producing task; defaults to the current task
-    request_id: Optional owning request when there is no task
+    task_id: Optional producing task; defaults to the current task.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+    request_id: Optional owning request when there is no task.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     metadata: Optional structured provenance
     is_primary: Mark the generated request output as primary
 
@@ -3229,6 +3281,10 @@ Args:
     file_id: File ID returned by store_user_file or list_user_files. An exact
         filename is also accepted when it identifies one owned active file;
         use the ID when filenames are duplicated.
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
     content: Complete replacement UTF-8 content
     change_summary: Short explanation of what changed
 
@@ -3294,6 +3350,10 @@ Args:
     file_id: File ID returned by store_user_file or list_user_files. An exact
         filename is also accepted when it identifies one owned active file;
         use the ID when filenames are duplicated.
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
 
 Returns file metadata and UTF-8 content. Binary files remain available through
 their authenticated content URL but are not injected into agent context. Store
@@ -3366,6 +3426,10 @@ file_count), total_count, limit, offset, and has_more."""
 
 Args:
     project_id: Project ID returned by list_projects.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with the project (id, name, instructions, created_at,
 updated_at, session_count, file_count). Returns an error when the project is
@@ -3435,6 +3499,10 @@ Only the fields you pass are changed; omitted fields keep their current value.
 
 Args:
     project_id: Project ID returned by list_projects.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     name: New project name (1-256 characters after trimming).
     instructions: New standing instructions. Pass an empty string to clear
         them.
@@ -3500,8 +3568,16 @@ Args:
     file_id: File ID returned by store_user_file or list_user_files. An exact
         filename is also accepted when it identifies one owned active file;
         use the ID when filenames are duplicated.
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
     project_id: Project ID returned by list_projects. Pass an empty string to
         clear the file's project assignment.
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
 
 Returns: Updated file metadata on success. Returns an error when the file or
 project is not found for the current user; ownership is never widened."""
@@ -3548,6 +3624,10 @@ are returned — an individual memory stays private to its owner.
 
 Args:
     project_id: Project ID returned by list_projects.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     limit: Maximum memories to return (default 100, clamped to 200)
     offset: Pagination offset (default 0)
 
@@ -3588,8 +3668,16 @@ Args:
     memory_id: The UUID of the memory to file. It must be owned by the current
         user; memories you can only read through a shared clearance are not
         moved.
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
     project_id: Project ID returned by list_projects. Pass an empty string to
         clear the memory's project assignment (back to unfiled).
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
 
 Returns: JSON with memory_id, the resulting project_id (null when cleared),
 and moved (1 on success). Returns an error when the memory or project is not
@@ -3669,6 +3757,11 @@ Args:
     interaction_type: Usually 'handoff', or 'clarification'/'decision' when asking.
     references: Optional related links/artifacts, e.g. workflow, request, URL.
     dedupe_key: Stable key for recurring updates so duplicates collapse.
+    user_id: Optional UUID of the user the handoff is addressed to.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON including id, status, and url."""
     )
@@ -3735,7 +3828,15 @@ resolved/dismissed history unless include_resolved=true."""
         description="""Get one user handoff with full thread and references.
 
 Use this after list_handoffs shows a responded item. The returned
-messages and references are the durable context needed to resume work."""
+messages and references are the durable context needed to resume work.
+
+Args:
+    interaction_id: ID of the handoff interaction to retrieve.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+"""
     )
     async def get_handoff(interaction_id: str) -> str:
         user_id, org_id, _, _, _ = await _get_current_user_context()
@@ -3762,7 +3863,15 @@ messages and references are the durable context needed to resume work."""
 
 Use this when the daemon has consumed the user's reply and resumed or closed
 the dependent work. It removes the item from active Handoffs while preserving
-the thread and references for audit/context."""
+the thread and references for audit/context.
+
+Args:
+    interaction_id: ID of the handoff interaction to resolve.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+"""
     )
     async def resolve_handoff(interaction_id: str, note: str = "") -> str:
         user_id, org_id, _, _, _ = await _get_current_user_context()
@@ -3792,8 +3901,16 @@ This creates the lineage between tasks and the memories they interact with,
 visible in the request detail UI.
 
 Args:
-    task_id: ID of the task
-    memory_id: ID of the memory that was touched
+    task_id: ID of the task.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+    memory_id: ID of the memory that was touched.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     relation: How the memory was used — 'created', 'read', or 'updated'
 
 Returns: JSON confirmation."""
@@ -3840,8 +3957,16 @@ relevant memory. Linked memories are shown in the request detail UI and are incl
 in the post-completion review task for update.
 
 Args:
-    request_id: ID of the request
-    memory_id: ID of the memory to link
+    request_id: ID of the request.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+    memory_id: ID of the memory to link.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     relation: How the memory relates — 'goal' (default), 'context', or 'reference'
 
 Returns: JSON confirmation."""
@@ -3959,7 +4084,11 @@ Returns: JSON confirmation."""
 including its task tree, events, memory links, and review history.
 
 Args:
-    request_id: ID of the request
+    request_id: ID of the request.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with request details, task breakdown, events timeline, memory links, and reviews."""
     )
@@ -4017,7 +4146,15 @@ Returns: JSON with request details, task breakdown, events timeline, memory link
 
 Use `cancelled` to stop stale or unwanted work while retaining its activity
 history. You may update only requests you own; admins, owners, and unscoped
-daemon execution may also update visible system work."""
+daemon execution may also update visible system work.
+
+Args:
+    request_id: ID of the request whose status is updated.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+"""
     )
     async def update_request_status(request_id: str, status: str) -> str:
         user_id, org_id, role, memory_scope, _ = await _get_current_user_context()
@@ -4059,6 +4196,10 @@ would add a second, conflicting plan on top of the existing one.
 
 Args:
     request_id: ID of the request.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     decomposition_mode: 'planner' or 'author'.
 
 Returns: JSON with the request's id, decomposition_mode, and task count."""
@@ -4129,9 +4270,17 @@ only tasks belonging to requests you are allowed to update.
 
 Args:
     task_id: ID of the task to edit.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     title: New title (optional).
     description: New description (optional).
     backend_id: Pin a coding-engine backend (see list_engines) to run this task.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     clear_backend: Set true to remove a pinned backend and use default routing.
 """
     )
@@ -4187,7 +4336,15 @@ Args:
 
     @mcp.tool(
         annotations=MUTATING,
-        description="""Retry a failed task owned by an accessible request."""
+        description="""Retry a failed task owned by an accessible request.
+
+Args:
+    task_id: ID of the task to retry.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+"""
     )
     async def retry_task(task_id: str) -> str:
         user_id, org_id, role, memory_scope, _ = await _get_current_user_context()
@@ -4225,6 +4382,13 @@ to 'cancelled' moments later. Report that as "stopping" rather than "stopped".
 Cancelling a task never touches sibling tasks or other requests. To stop all
 work in a request, cancel the request instead (update_request_status with
 'cancelled'), which interrupts every running task in it.
+
+Args:
+    task_id: ID of the task to cancel.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 """
     )
     async def cancel_task(task_id: str) -> str:
@@ -4345,6 +4509,10 @@ Args:
     user_id: Explicit UUID to scope to one user's goals (the per-user
         cognitive fan-out passes this). Omit to scope to YOUR OWN goals.
         Org-wide planning targets are a daemon path, not exposed here.
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
     limit: Maximum goals to return (default 50).
 
 Returns: JSON list of {goal_id, goal_title, next_milestone_index,
@@ -4649,6 +4817,10 @@ requests remain unprocessed forever.
 
 Args:
     request_id: UUID of the request currently in `rejection_processing` state.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     note: Optional short note describing what was done with the feedback.
 
 Returns: JSON with the updated request, or an error if the request is not in
@@ -4714,9 +4886,17 @@ Final approval decisions must go through the authenticated REST API, which
 applies transactional status transitions and follow-up side effects.
 
 Args:
-    request_id: UUID of the request being reviewed
+    request_id: UUID of the request being reviewed.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     status: Reserved for compatibility. MCP rejects approval/rejection decisions.
-    task_id: Optional UUID of the specific task being reviewed
+    task_id: Optional UUID of the specific task being reviewed.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     comments: Optional review comments/feedback (max 10,000 chars)
     source: Origin of the review — 'human', 'daemon', or 'agent' (default: 'agent')
 
@@ -4792,8 +4972,16 @@ Returns: JSON error for approval/rejection attempts from MCP."""
 Query reviews by request, task, status, or source. Returns paginated results.
 
 Args:
-    request_id: Optional — filter to reviews for a specific request
-    task_id: Optional — filter to reviews for a specific task
+    request_id: Optional — filter to reviews for a specific request.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+    task_id: Optional — filter to reviews for a specific task.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     status: Optional — 'approved' or 'rejected'
     source: Optional — 'human', 'daemon', or 'agent'
     limit: Max results (default 25, max 100)

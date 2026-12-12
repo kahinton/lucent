@@ -275,6 +275,10 @@ Args:
     tags: Optional list of tags for categorization.
     importance: Importance rating from 1 (routine) to 10 (essential). Default is 5.
     related_memory_ids: Optional list of UUIDs of related memories to link.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     metadata: Optional type-specific metadata. Structure depends on memory type:
         - experience: {context, outcome, lessons_learned[], related_entities[]}
         - technical: {category, language, code_snippet, references[], version_info, repo, directory, filename}
@@ -530,6 +534,10 @@ Returns:
 
         Args:
             memory_id: The UUID of the memory to retrieve.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
 
         Returns:
             JSON string with the full memory details, or an error that
@@ -633,6 +641,10 @@ Returns:
 
         Args:
             memory_ids: List of UUIDs of memories to retrieve.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
 
         Returns:
             JSON string with:
@@ -798,6 +810,10 @@ Returns:
             created_before: Optional ISO datetime string to filter
                 memories created before this date.
             memory_ids: Optional list of specific memory UUIDs to retrieve.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
             offset: Pagination offset (default 0).
             limit: Maximum number of results to return (default 5, max 50).
             include_archived: When False (default), memories with
@@ -1005,6 +1021,10 @@ Returns:
 
     Args:
         memory_id: The UUID of the memory to update.
+            IDs are 36-character UUIDs and are always returned in full. Pass the value
+            verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+            and never rebuild it from memory of a previous turn. If you only have a short
+            form, re-read the record that owns the id.
         content: Optional new content. Replaces the stored content
             wholesale; see the note above before using it.
         tags: Optional new list of tags (replaces existing tags).
@@ -1014,6 +1034,10 @@ Returns:
             soft-deleted; one invalid entry aborts the whole update, and
             the error names that entry so you can remove or replace it
             and retry.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
         metadata: Optional new metadata for non-goal memories. Must match
             the memory's type schema (see create_memory). Technical
             memories must keep at least one non-empty anchor field in
@@ -1287,6 +1311,13 @@ Returns:
         Use this bounded operation for deliberate milestone transitions. It
         preserves all other milestones and goal fields, records a completion
         timestamp for `completed`, and derives terminal goal status safely.
+
+        Args:
+            memory_id: The UUID of the goal memory whose milestone is updated.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
         """
         try:
             uuid_id = UUID(memory_id)
@@ -1458,6 +1489,10 @@ Returns:
 
         Args:
             memory_id: The UUID of the memory to pin.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
 
         Returns:
             JSON string with the updated memory, or an error if not found / not
@@ -1475,6 +1510,10 @@ Returns:
 
         Args:
             memory_id: The UUID of the memory to unpin.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
 
         Returns:
             JSON string with the updated memory, or an error if not found / not
@@ -1491,6 +1530,10 @@ Returns:
 
         Args:
             memory_id: The UUID of the memory to delete.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
 
         Returns:
             JSON string indicating success or failure.
@@ -1685,6 +1728,10 @@ Returns:
 
         Args:
             memory_id: The UUID of the memory to get versions for.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
             limit: Maximum number of versions to return (default 20, max 50).
             offset: Pagination offset (default 0).
 
@@ -1767,6 +1814,10 @@ Returns:
 
         Args:
             memory_id: The UUID of the memory to restore.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
             version: The version number to restore to.
 
         Returns:
@@ -1873,6 +1924,10 @@ Returns:
 
         Args:
             memory_id: The UUID of the memory to share.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
 
         Returns:
             JSON string with the updated memory showing shared=true, or an error.
@@ -1958,6 +2013,10 @@ Returns:
 
         Args:
             memory_id: The UUID of the memory to unshare.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
 
         Returns:
             JSON string with the updated memory showing shared=false, or an error.
@@ -2106,6 +2165,10 @@ Returns:
 
         Args:
             memory_id: The UUID of the task memory to claim.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
             instance_id: The unique identifier of the claiming daemon instance.
 
         Returns:
@@ -2178,6 +2241,10 @@ Returns:
 
         Args:
             memory_id: The UUID of the task memory to release.
+                IDs are 36-character UUIDs and are always returned in full. Pass the value
+                verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+                and never rebuild it from memory of a previous turn. If you only have a short
+                form, re-read the record that owns the id.
             instance_id: Optional — only release if claimed by this instance.
 
         Returns:

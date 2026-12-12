@@ -75,7 +75,11 @@ Args:
     cron_expression: Cron expression (required if schedule_type is 'cron')
     interval_seconds: Seconds between runs (required if schedule_type is 'interval', min 60)
     max_runs: Optional limit on total number of runs (null = unlimited)
-    sandbox_template_id: Optional UUID of a sandbox template to use when executing tasks
+    sandbox_template_id: Optional UUID of a sandbox template to use when executing tasks.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with the created schedule including its ID and next_run_at."""
     )
@@ -276,7 +280,11 @@ Returns: JSON array of schedules."""
         description="""Toggle a schedule on or off.
 
 Args:
-    schedule_id: The schedule UUID to toggle
+    schedule_id: The schedule UUID to toggle.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     enabled: true to enable, false to disable
 
 Returns: JSON with the updated schedule."""
@@ -319,7 +327,11 @@ Returns: JSON with the updated schedule."""
         description="""Get the run history for a specific schedule.
 
 Args:
-    schedule_id: The schedule UUID
+    schedule_id: The schedule UUID.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with the schedule details and its run history."""
     )
@@ -745,7 +757,15 @@ Generate one with: python -c "import secrets; print(secrets.token_urlsafe(24))\"
         )
 
     @mcp.tool(
-        description="""Get workflow details and run history by workflow UUID."""
+        description="""Get workflow details and run history by workflow UUID.
+
+Args:
+    workflow_id: ID of the workflow to retrieve.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+"""
     )
     async def get_workflow_details(workflow_id: str) -> str:
         return await get_schedule_details(workflow_id)
@@ -765,6 +785,13 @@ task-kind requirements and sandbox-template clearance are re-validated.
 
 Changing schedule_type, cron_expression, or interval_seconds recomputes
 next_run_at through the same scheduling helper the create path uses.
+
+Args:
+    workflow_id: ID of the workflow to update.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with the updated workflow object."""
     )
@@ -1030,7 +1057,15 @@ created by its runs are not deleted — they keep their lineage, but the link to
 this workflow is gone. Deletion cannot be undone.
 
 Refuses with an error if the workflow does not exist or is outside the
-caller's scope. Returns JSON identifying what was deleted."""
+caller's scope. Returns JSON identifying what was deleted.
+
+Args:
+    workflow_id: ID of the workflow to delete.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+"""
     )
     async def delete_workflow(workflow_id: str) -> str:
         user_id, org_id, user_role, _, _ = await _get_current_user_context()

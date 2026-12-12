@@ -264,11 +264,13 @@ def _memory_state(memory: dict[str, Any]) -> str:
         str(tag) for tag in (memory.get("tags") or [])[:8] if str(tag).strip()
     )
     parts = []
-    # The id prefix lets the decision model match an explicit user reference
-    # ("the memory ending in 4f4bd136") to the right candidate. Question names
-    # stay memory_<n>, so odd id strings can never leak into the 128-char
+    # The full id lets the decision model match an explicit user reference
+    # ("the memory ending in 4f4bd136") to the right candidate and, for the
+    # injection gate's own contract, keeps the value it may pass back in the
+    # 36-character form rather than teaching an 8-character prefix. Question
+    # names stay memory_<n>, so odd id strings can never leak into the 128-char
     # question-name limit; the id is only ever body text.
-    memory_id = str(memory.get("id") or "")[:8]
+    memory_id = str(memory.get("id") or "")
     if memory_id:
         parts.append(f"Id: {memory_id}")
     if tags:

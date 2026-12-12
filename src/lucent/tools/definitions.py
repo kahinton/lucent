@@ -439,7 +439,11 @@ Returns: JSON with items array, total_count, and pagination info."""
 Returns the agent with its content, granted skill names, and MCP server names.
 
 Args:
-    agent_id: UUID of the agent definition
+    agent_id: UUID of the agent definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with the agent details, or an error if not found."""
     )
@@ -503,7 +507,11 @@ Returns: JSON with items array, total_count, and pagination info."""
 Returns the skill with its full content.
 
 Args:
-    skill_id: UUID of the skill definition
+    skill_id: UUID of the skill definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with the skill details, or an error if not found."""
     )
@@ -619,7 +627,11 @@ recorded. The rejected row leaves the pending-proposal queue.
 
 Args:
     kind: one of agent, skill, hook, managed_tool, mcp_server
-    proposal_id: UUID of the proposal
+    proposal_id: UUID of the proposal.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     reason: non-empty explanation for the rejection (required)
 
 Returns: JSON with the preserved record — its id, status 'rejected',
@@ -986,8 +998,16 @@ Both the agent and skill must exist in the organization. Once granted,
 the agent will have access to the skill when dispatched.
 
 Args:
-    agent_id: UUID of the agent definition
-    skill_id: UUID of the skill definition to grant
+    agent_id: UUID of the agent definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+    skill_id: UUID of the skill definition to grant.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with status 'granted', or an error if either is not found."""
     )
@@ -1019,7 +1039,11 @@ Returns: JSON with status 'granted', or an error if either is not found."""
         description="""Update an agent definition's name, description, or content.
 
 Args:
-    agent_id: UUID of the agent definition
+    agent_id: UUID of the agent definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     name: New name (optional, max 64 chars)
     description: New description (optional)
     content: New content (optional, markdown prompt)
@@ -1073,7 +1097,11 @@ an existing instance skill. Built-in skills are protected: the tool returns a
 edit the on-disk source file.
 
 Args:
-    skill_id: UUID of the skill definition
+    skill_id: UUID of the skill definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     name: New name (optional, max 64 chars)
     description: New description (optional)
     content: New content (optional, markdown prompt)
@@ -1122,7 +1150,11 @@ Returns: JSON with the updated skill, or an error if not found/protected."""
         description="""Delete an agent definition.
 
 Args:
-    agent_id: UUID of the agent definition
+    agent_id: UUID of the agent definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with status 'deleted', or an error if not found."""
     )
@@ -1154,8 +1186,16 @@ Returns: JSON with status 'deleted', or an error if not found."""
         description="""Revoke a skill from an agent definition.
 
 Args:
-    agent_id: UUID of the agent definition
-    skill_id: UUID of the skill to revoke
+    agent_id: UUID of the agent definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+    skill_id: UUID of the skill to revoke.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with status 'revoked', or an error if not found."""
     )
@@ -1191,8 +1231,16 @@ Returns: JSON with status 'revoked', or an error if not found."""
         description="""Grant an MCP server to an agent definition.
 
 Args:
-    agent_id: UUID of the agent definition
-    definition_id: UUID of the MCP server definition to grant
+    agent_id: UUID of the agent definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+    definition_id: UUID of the MCP server definition to grant.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with status 'granted', or an error if not found."""
     )
@@ -1228,8 +1276,16 @@ active. Once granted, the hook participates in that agent's runtime composition
 alongside skills and MCP tools.
 
 Args:
-    agent_id: UUID of the agent definition
-    hook_id: UUID of the active hook definition to grant
+    agent_id: UUID of the agent definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+    hook_id: UUID of the active hook definition to grant.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with status 'granted', or an error if either is not found."""
     )
@@ -1262,8 +1318,16 @@ must be active. Once granted, the agent can invoke it through run_managed_tool;
 the executor still enforces caller access and sandbox policy.
 
 Args:
-    agent_id: UUID of the agent definition
-    tool_id: UUID of the active managed tool definition to grant
+    agent_id: UUID of the agent definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+    tool_id: UUID of the active managed tool definition to grant.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with status 'granted', or an error if either is not found."""
     )
@@ -1299,8 +1363,16 @@ Returns: JSON with status 'granted', or an error if either is not found."""
         description="""Revoke an MCP server from an agent definition.
 
 Args:
-    agent_id: UUID of the agent definition
-    server_id: UUID of the MCP server to revoke
+    agent_id: UUID of the agent definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+    server_id: UUID of the MCP server to revoke.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with status 'revoked', or an error if not found."""
     )
@@ -1336,8 +1408,16 @@ Returns: JSON with status 'revoked', or an error if not found."""
         description="""Revoke a hook from an agent definition.
 
 Args:
-    agent_id: UUID of the agent definition
-    hook_id: UUID of the hook to revoke
+    agent_id: UUID of the agent definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+    hook_id: UUID of the hook to revoke.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with status 'revoked', or an error if not found."""
     )
@@ -1373,8 +1453,16 @@ Returns: JSON with status 'revoked', or an error if not found."""
         description="""Revoke a managed tool from an agent definition.
 
 Args:
-    agent_id: UUID of the agent definition
-    tool_id: UUID of the managed tool to revoke
+    agent_id: UUID of the agent definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
+    tool_id: UUID of the managed tool to revoke.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with status 'revoked', or an error if not found."""
     )
@@ -1412,7 +1500,11 @@ Returns: JSON with status 'revoked', or an error if not found."""
         description="""Delete a skill definition.
 
 Args:
-    skill_id: UUID of the skill definition
+    skill_id: UUID of the skill definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with status 'deleted', or an error if not found."""
     )
@@ -1444,7 +1536,11 @@ Returns: JSON with status 'deleted', or an error if not found."""
         description="""Delete a hook definition.
 
 Args:
-    hook_id: UUID of the hook definition
+    hook_id: UUID of the hook definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with status 'deleted', or an error if not found."""
     )
@@ -1476,7 +1572,11 @@ Returns: JSON with status 'deleted', or an error if not found."""
         description="""Delete a managed tool definition.
 
 Args:
-    tool_id: UUID of the managed tool definition
+    tool_id: UUID of the managed tool definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with status 'deleted', or an error if not found."""
     )
@@ -1578,7 +1678,11 @@ Returns: JSON with items array, total_count, and pagination info."""
         description="""Get full details of a hook definition by ID.
 
 Args:
-    hook_id: UUID of the hook definition
+    hook_id: UUID of the hook definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
 
 Returns: JSON with the hook details, or an error if not found."""
     )
@@ -1653,7 +1757,8 @@ Returns: JSON with items array, total_count, and pagination info."""
         description="""Get full details of a managed tool definition by ID or name.
 
 Args:
-    tool: UUID or name of the managed tool definition
+    tool: UUID or name of the managed tool definition. Pass the UUID
+        verbatim, or the exact name.
 
 Returns: JSON with the managed tool details, or an error if not found."""
     )
@@ -1730,7 +1835,8 @@ Lucent-native handler in-process. Input and output are validated against the
 tool's declared schemas either way.
 
 Args:
-    tool: UUID or name of the active managed tool definition
+    tool: UUID or name of the active managed tool definition. Pass the UUID
+        verbatim, or the exact name.
     arguments: JSON object or JSON string matching the tool's input_schema
 
 Returns: JSON with ok/result/stdout/stderr/run_id metadata, or an error."""
@@ -1910,7 +2016,11 @@ Returns: JSON with the created server including its ID and status."""
         description="""Update an MCP server definition.
 
 Args:
-    server_id: UUID of the MCP server definition
+    server_id: UUID of the MCP server definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     name: New name (optional, max 64 chars)
     description: New description (optional)
     url: New URL (optional)
@@ -2032,9 +2142,17 @@ keeps it unavailable to you; the decision is sticky and never re-prompts, but
 you can approve it later. Neither affects any other user.
 
 Args:
-    agent_id: UUID of the agent definition
+    agent_id: UUID of the agent definition.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     capability_type: 'skill', 'managed_tool', 'hook', or 'mcp_server'
-    capability_id: UUID of the capability
+    capability_id: UUID of the capability.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     decision: 'approved' or 'declined'
 
 Returns: JSON with the recorded decision, or an error."""

@@ -141,7 +141,11 @@ Args:
     content: Full definition content (SKILL.md, AGENT.md, or hook content)
     proposal_reason: Human-readable reason for the suggestion
     proposal_evidence: JSON object from analyze_tool_failure_patterns or similar evidence
-    recommended_agent_id: Optional agent ID this proposed skill should later be granted to
+    recommended_agent_id: Optional agent ID this proposed skill should later be granted to.
+        IDs are 36-character UUIDs and are always returned in full. Pass the value
+        verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
+        and never rebuild it from memory of a previous turn. If you only have a short
+        form, re-read the record that owns the id.
     recommended_agent_type: Optional agent type/name this proposal targets
     trigger_event: Hook trigger event when definition_type='hook'
     action_type: Hook action type when definition_type='hook'
