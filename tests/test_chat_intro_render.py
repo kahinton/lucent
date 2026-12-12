@@ -202,8 +202,11 @@ def test_assistant_row_markup_is_the_shared_one() -> None:
 
     # Assistant rows are left-aligned content blocks, not centred chrome. The
     # user bubble is the only right-aligned bubble.
-    assert "div.className = 'msg-enter px-6 py-4';" in ui
+    assert "'msg-enter px-6 py-4'" in ui
     assert "chat-user-bubble max-w-[75%]" in ui
+    # A background event is stored as a user-role row but is not the person
+    # speaking, so it must not render in their bubble.
+    assert "metadata.kind === 'system_event'" in ui
 
 
 def test_intro_is_only_adopted_while_it_is_still_the_whole_conversation() -> None:

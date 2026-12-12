@@ -73,9 +73,10 @@
                 <option value="">Reasoning: default</option>
             </select>
             {% if show_tool_approval %}
-            <select id="tool-approval-select" class="config-select" title="Whether the agent may run tools on its own" {% if read_only %}disabled{% endif %}>
+            <select id="tool-approval-select" class="config-select" title="Whether the agent may run tools on its own, and whether background work continues the conversation" {% if read_only %}disabled{% endif %}>
                 <option value="auto">Tools: auto-run</option>
                 <option value="ask">Tools: ask first</option>
+                <option value="autopilot">Autopilot</option>
             </select>
             {% endif %}
             {% if show_history_controls %}

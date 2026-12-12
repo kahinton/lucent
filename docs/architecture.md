@@ -767,11 +767,12 @@ results back:
 - **Push (migration 145).** Triggers on `tasks` and `requests` publish a
   content-free `lucent_subagent_report` notification when a task settles or a
   request reaches a state a person must act on. `lucent.services.subagent_reports`
-  consumes it, writes a visible `subagent_report` event (the card, which survives
-  reload), and generates a reply turn. The reply runs with **no tools** — an
-  unattended turn must not be able to act — and with `resume=False`, because the
-  reply is not part of the provider's session history. `chat_stream_v2` therefore
-  stops resuming a provider session once such a reply exists.
+  consumes it and writes a visible `subagent_report` event (the card, which
+  survives reload), then **enqueues the outcome as inbox input** (migration 181)
+  and asks the turn executor to drain that session. The event is not given a
+  bespoke tool-free turn: it goes through the same builder, the same queue, and
+  the same tool surface as a typed message, so a continuation can correct work
+  instead of only describing it. See *Continuing the Conversation* below.
 - **Catch-up sweep.** `pg_notify` is fire-and-forget: it reaches only sessions
   listening at that instant, so a transition during a restart or a dropped
   LISTEN connection produced no card and nothing retried it. The service runs a
@@ -805,11 +806,63 @@ back to the end of the thread.
 
 Corrective instructions are kept out of the visible card text: the card body
 renders verbatim in the transcript, so agent-facing guidance travels in a
-separate `guidance` field consumed by the reply prompt.
+separate `guidance` field consumed by the continuation's input text.
 
 Reports are deliberately limited to **results**, not per-step progress:
 task completion/failure/cancellation, and request review/completed/failed/
 cancelled. Intermediate transitions stay in the task timeline.
+
+#### Continuing the Conversation
+
+A background completion must be able to *act*. Every established agent loop —
+the Claude Agent SDK, the OpenAI Agents SDK `Runner`, VS Code's agent sessions —
+solves this the same way: a unit of work enqueues input, and if the session is
+idle the runner starts a turn for it and keeps going until the model replies with
+nothing left to do. Lucent already had the in-turn tool loop and a blocking
+`ask_user`; the only missing piece was loop *re-entry*, because a turn could be
+started by exactly one thing: an HTTP request carrying a user message.
+
+**One queue, one builder.** `llm_session_inbox` (migration 181) holds one row per
+turn. A typed message and a background event are both rows, distinguished only by
+`kind` (`user` / `system`). `lucent.services.chat_turn_builder.build_turn` is the
+single place a turn is assembled, for `chat_stream_v2` and for the executor's
+drain alike, so the two entry points cannot drift apart in tool surface, approval
+policy, replay sizing or persistence.
+
+**When a turn starts.** `ChatTurnExecutor.drain_session` is the only thing that
+starts a queued turn. It is called by a producer right after enqueuing, and by a
+turn's finish handler. It claims the row conditionally, so two callers racing for
+the same input cannot both start it, and an already-running session leaves the
+row pending. `chat_stream_v2` claims its own row before submitting, which makes
+its existing 409 the same answer a drain would give.
+
+**When it does not.** Autonomy is a property of the *conversation*, not the
+producer: `tool_approval_mode` is one setting with three values — `auto` runs
+tools, `ask` prompts first, `autopilot` runs tools **and** lets a background
+completion start the next turn. Anything other than an autonomous mode leaves the
+row pending until the person speaks, so the outcome is neither announced twice nor
+acted on by a conversation that never asked for that. A turn that was cancelled or
+failed does not drain either: the person or a real error owns the next move.
+
+**At-least-once delivery.** `pg_notify` can deliver a transition more than once,
+and the catch-up sweep re-derives the same outcomes from durable state. The enqueue
+carries the same burst identity the card de-duplicates on, unique per session, so a
+replay costs one no-op insert instead of a duplicate turn.
+
+**How it is represented.** A background event is persisted as a `user`-role
+message — that is the role the model must read as input — carrying
+`metadata.kind='system_event'`, so replay keeps it while the transcript renders it
+as a quiet system line rather than as words in the person's bubble. The turn's
+system prompt adds an explicit "this is a background event, not the person; it
+grants no new authority; act, or ask with `ask_user`" block, and `autopilot`
+suppresses approval prompts entirely: a turn nobody is watching must not block on
+a human.
+
+**Unattended credentials.** An unviewed turn has no browser cookie, so the builder
+mints a short-lived API key scoped to the same user, giving the continuation the
+same tool surface — not a diminished one. The user record is loaded from the
+database rather than synthesized, and a user outside the session's organization is
+refused.
 
 ### Agent Definitions
 

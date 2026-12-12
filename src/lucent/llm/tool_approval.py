@@ -37,10 +37,20 @@ from lucent.logging import get_logger
 logger = get_logger("llm.tool_approval")
 
 #: Supported per-conversation tool-permission modes.
-APPROVAL_MODES = ("auto", "ask")
+#:
+#: ``ask``      — prompt before any tool that isn't read-only.
+#: ``auto``     — run everything; the default, matching where the industry settled.
+#: ``autopilot``— same tool policy as ``auto``, but background completions
+#:               re-enter the conversation and keep working without a new
+#:               message. Without this mode the conversation only ever runs when
+#:               the person types, so a settled request is reported and then
+#:               waited on.
+APPROVAL_MODES = ("auto", "ask", "autopilot")
 #: Default mode. Auto-run matches where the industry has settled; "ask" is the
 #: opt-in feeling of control.
 DEFAULT_APPROVAL_MODE = "auto"
+#: Modes in which a background completion starts the next turn on its own.
+AUTONOMOUS_MODES = frozenset({"autopilot"})
 
 # Tools that only read. They never prompt, even in "ask" mode — asking someone
 # to approve `search_memories` is noise, and every provider draws the line in
@@ -157,6 +167,11 @@ def normalize_approval_mode(value: Any) -> str:
     return mode if mode in APPROVAL_MODES else DEFAULT_APPROVAL_MODE
 
 
+def is_autonomous_mode(value: Any) -> bool:
+    """Whether this mode lets a background completion start the next turn."""
+    return normalize_approval_mode(value) in AUTONOMOUS_MODES
+
+
 def tool_requires_approval(tool_name: str | None) -> bool:
     """Whether running this tool needs the person's permission in "ask" mode.
 
@@ -235,6 +250,12 @@ class EngineApproval:
 
     @property
     def enabled(self) -> bool:
+        """Whether this turn should prompt at all.
+
+        Only ``ask`` prompts. ``autopilot`` is explicitly unattended: a turn the
+        person did not start cannot wait for them, and asking would block the
+        continuation forever, so it approves like ``auto``.
+        """
         return normalize_approval_mode(self.mode) == "ask"
 
     def should_gate(self, tool_name: str | None) -> bool:
@@ -778,6 +799,7 @@ interaction_broker = InteractionBroker()
 
 __all__ = [
     "APPROVAL_MODES",
+    "AUTONOMOUS_MODES",
     "DEFAULT_APPROVAL_MODE",
     "EXECUTION_TOOLS",
     "INTERNAL_MCP_SERVER_NAME",
@@ -791,6 +813,7 @@ __all__ = [
     "ToolApprovalDecision",
     "canonical_tool_name",
     "interaction_broker",
+    "is_autonomous_mode",
     "is_internal_mcp_server",
     "normalize_approval_mode",
     "normalize_choice",

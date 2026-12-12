@@ -1932,3 +1932,46 @@ verbatim, so nothing is lost by enabling replay.
 
 The transcript UI is unaffected: it continues to render from the raw event
 history, so the person sees the complete record even where replay truncates.
+
+### Tool permission and autonomy
+
+```
+POST /api/chat/stream-v2         { "tool_approval_mode": "auto" | "ask" | "autopilot" }
+POST /api/chat/sessions          { "tool_approval_mode": ... }
+PATCH /api/chat/sessions/{id}    { "tool_approval_mode": ... }
+```
+
+One setting, persisted on the session (`llm_sessions.metadata.tool_approval_mode`)
+and applied to every later turn in the same conversation:
+
+| Mode | Tools | Background completions |
+|------|-------|------------------------|
+| `auto` (default) | run without asking | reported, then wait for the person |
+| `ask` | state-changing tools need approval; read-only run | reported, then wait |
+| `autopilot` | run without asking | **start the next turn immediately** |
+
+Autonomy is a property of the conversation rather than of the caller, so a
+settled request can only continue a chat whose owner chose that. `autopilot`
+never prompts for approval: a turn nobody is watching cannot block on a human,
+which is also why it is not a separate switch from the tool mode — two controls
+governing what the agent may do unprompted would eventually disagree.
+
+### Background events in a conversation
+
+A background completion (a request settling, a task finishing) is queued as input
+on `llm_session_inbox` and drained by the same turn builder that serves a typed
+message. There is no separate "reporting" turn: the continuation has the same
+tool surface, approval policy and replay context as any other turn, so it can fix
+what it just learned about instead of only describing it.
+
+An event is stored as a `user`-role message — the role the model must read as
+input — carrying `metadata.kind="system_event"`, so it replays but the transcript
+renders it as a system line rather than as something the person said. Its input
+text opens with `[background event]` and states plainly that it grants no new
+authority; the turn's system prompt reinforces that and tells the model to act,
+or to ask with `ask_user` when a decision is genuinely the person's.
+
+Enqueue is idempotent. `pg_notify` is at-least-once and the catch-up sweep
+re-derives the same outcomes from durable state, so each row carries the burst
+identity its card uses, unique per session: a replay costs a no-op insert rather
+than a duplicate turn.

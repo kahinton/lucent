@@ -6,7 +6,6 @@ real transcript message, the reply turn has no tools, and a resumed provider
 session is abandoned once an unseen report reply exists.
 """
 
-import asyncio
 import inspect
 import uuid
 
@@ -72,49 +71,46 @@ def test_report_trigger_covers_only_milestones():
     assert "Post-completion review" in sql
 
 
-def test_report_turn_runs_without_tools_and_without_resume():
-    """An unattended turn must not be able to act or fork provider history."""
+def test_report_outcome_is_queued_not_generated():
+    """A settled outcome becomes queue input, not a second turn path.
+
+    The service used to generate its own reply with tools disabled and provider
+    resume off. That meant the agent could describe a failure but never correct
+    it, and the answer could not be acted on until the person typed. The outcome
+    is now an ordinary inbox row that the chat executor turns into a normal turn,
+    so the report path cannot drift from the user-message path.
+    """
     from lucent.services import subagent_reports
 
     source = inspect.getsource(
-        subagent_reports.SubagentReportService._maybe_generate_reply
+        subagent_reports.SubagentReportService._enqueue_report_turn
     )
-    assert "mcp_config={}" in source
-    assert "resume=False" in source
-    assert "provider_session_id=None" in source
+    assert "SessionInboxRepository" in source
+    assert "drain_session" in source
+    # No bespoke turn construction survives in the report path.
+    for gone in ("run_session", "mcp_config", "resume=", "provider_session_id"):
+        assert gone not in source, f"{gone} must not appear in the report path"
 
 
-@pytest.mark.asyncio
-async def test_deferred_reply_fires_after_the_interval(monkeypatch):
-    """The scheduled retry must actually deliver the answer."""
-    from lucent.services import subagent_reports
+def test_report_input_reads_as_an_observation_not_an_instruction():
+    """A background event must never read like the person granting authority."""
+    from lucent.services.subagent_reports import _report_input_text
 
-    # Collapse the wait so the test does not sleep a real interval.
-    monkeypatch.setattr(subagent_reports, "REPLY_MIN_INTERVAL_SECONDS", 0.01)
-    service = subagent_reports.SubagentReportService()
-    service._awaiting_user_turn = lambda sid: False  # type: ignore[method-assign]
-
-    delivered: list[dict] = []
-
-    async def _fake_reply(signal, card, context, event_row):
-        delivered.append(signal)
-
-    service._maybe_generate_reply = _fake_reply  # type: ignore[method-assign]
-
-    signal = {"kind": "request.completed", "session_id": "s1", "organization_id": "o"}
-    service._reply_pending["s1"] = {
-        "signal": signal,
-        "card": {"headline": "done"},
-        "context": {"session": {"id": "s1"}},
-        "event_row": {"id": "e1"},
-    }
-    service._schedule_deferred_reply_retry("s1")
-    # The retry has a hard 1s floor (never fire immediately, or a burst of
-    # suppressions would immediately re-enter the gate).
-    await asyncio.sleep(1.4)
-
-    assert delivered == [signal], "the deferred reply must be delivered"
-    assert "s1" not in service._reply_pending
+    text = _report_input_text(
+        {"kind": "request.failed", "request_id": "r1"},
+        {
+            "headline": "The request failed.",
+            "body": "Cause — \"Run tests\": exit 1.",
+            "guidance": "Diagnose it before you describe it.",
+        },
+    )
+    assert text.startswith("[background event]")
+    assert "moved to 'failed'" in text
+    assert "Cause — " in text, "the concrete result must reach the continuation"
+    assert "not a message from the person" in text
+    assert "`ask_user`" in text, (
+        "a continuation must be told how to escalate a decision it cannot make"
+    )
 
 
 def test_review_status_is_not_treated_as_a_final_outcome():
@@ -154,19 +150,21 @@ def test_review_headline_does_not_claim_a_human_decision():
     assert "review" not in request_status_label("review").lower()
 
 
-def test_reply_prompt_forbids_calling_a_populated_report_empty():
-    """The reply turn must be told to quote output, not deny it exists.
+def test_the_continuation_is_told_a_background_event_is_not_an_instruction():
+    """The continuation must not read the event as the person granting authority.
 
-    Live replies claimed the report was "empty" while the card body carried the
-    task output, because the status sentence preceded the excerpts and the model
-    read the headline alone.
+    A background event is stored in the ``user`` role because that is the role
+    the model reads as input, which is exactly why the system prompt has to say
+    plainly that this speaker is the world and not the person. Without that, a
+    ``request.completed`` report reads like permission to do whatever it implies.
     """
-    from lucent.services.subagent_reports import REPORT_SYSTEM_PREAMBLE
+    from lucent.api.routers.chat import _CHAT_BACKGROUND_EVENT_INSTRUCTIONS
 
-    assert "NEVER describe the result as missing, thin, empty" in REPORT_SYSTEM_PREAMBLE
-    # Both milestones must be reported; the person asked to be told when work
-    # finishes AND when it is approved.
-    assert "different milestones" in REPORT_SYSTEM_PREAMBLE
+    assert "not from the person" in _CHAT_BACKGROUND_EVENT_INSTRUCTIONS
+    assert "no new authority" in _CHAT_BACKGROUND_EVENT_INSTRUCTIONS
+    # And it must say what to do instead of narrating: act, or ask.
+    assert "act on it" in _CHAT_BACKGROUND_EVENT_INSTRUCTIONS
+    assert "ask_user" in _CHAT_BACKGROUND_EVENT_INSTRUCTIONS
 
 
 @pytest.mark.asyncio
@@ -208,10 +206,10 @@ async def test_completed_request_retracts_the_review_state(db_pool, test_user):
 
     service = SubagentReportService()
 
-    async def no_reply(*args, **kwargs):
+    async def no_continue(*args, **kwargs):
         return None
 
-    service._maybe_generate_reply = no_reply  # type: ignore[method-assign]
+    service._enqueue_report_turn = no_continue  # type: ignore[method-assign]
 
     def signal(kind: str) -> dict:
         return {
@@ -247,35 +245,23 @@ async def test_completed_request_retracts_the_review_state(db_pool, test_user):
 
 
 @pytest.mark.asyncio
-async def test_review_and_completion_each_earn_a_direct_message():
+async def test_review_and_completion_each_earn_their_own_queue_row():
     """The person asked to be told when work finishes AND when it is approved.
 
-    These are distinct milestones, so neither may be suppressed by the reply
-    interval; intermediate bookkeeping still defers. Asserted on the gating
-    decision in the source so the test cannot depend on a live engine.
+    Two distinct milestones, so neither may be collapsed into the other: each
+    settled outcome enqueues its own row and writes its own card. Asserted on
+    the durable row count so the test cannot depend on a live engine.
     """
     from lucent.services import subagent_reports
 
     source = inspect.getsource(
-        subagent_reports.SubagentReportService._maybe_generate_reply
+        subagent_reports.SubagentReportService._enqueue_report_turn
     )
-
-    milestone_block = source.split("milestone_outcome =", 1)
-    assert len(milestone_block) == 2, (
-        "the interval gate must distinguish milestone outcomes"
-    )
-    declared = milestone_block[1].split("if self._reply_too_soon", 1)[0]
-    # Both milestones the person asked for must be explicit members.
-    for kind in ("review", "completed", "failed", "cancelled"):
-        assert f'"{kind}"' in declared, (
-            f"{kind} must bypass the reply interval, or its direct message is "
-            "silently deferred"
-        )
-    # And the gate must actually be skipped for them.
-    assert "and not milestone_outcome" in source
+    assert 'kind="system"' in source
+    assert "chat.subagent_report" in source
 
     # `review` is the "work finished" milestone but is NOT terminal — the two
-    # concepts must stay distinct or review messages get starved again.
+    # concepts must stay distinct, or one of the two messages gets swallowed.
     assert not subagent_reports._is_terminal_request_status("review")
 
 
@@ -462,21 +448,20 @@ def test_chat_reloads_transcript_only_for_new_report_cards():
     assert "delegated.resyncPending = true;" in resync
 
 
-def test_background_report_reply_lands_on_the_same_turn_as_its_card():
-    """The card and its reply share one turn id, so replay pairs them.
+def test_a_report_card_is_never_paired_with_a_foreign_turn():
+    """The card stands alone; the continuation is its own turn.
 
-    A reload renders whatever the transcript says. If the reply turn were
-    written without the card's turn id, the card and the answer would land in
-    different rows (or the card would be treated as turnless), and the thread
-    would read differently after a refresh than it did live.
+    The card used to be stamped with the reply turn's id so a reload would pair
+    the status box with the answer written to explain it. There is no reply turn
+    any more — the card precedes an ordinary queued turn — so inventing a shared
+    turn id would attach the card to whatever turn happened to run next, and the
+    thread would read differently after a refresh than it did live.
     """
     from pathlib import Path
 
     src = Path("src/lucent/services/subagent_reports.py").read_text()
-
-    assert "report_turn_id = str(uuid4())" in src
-    assert "turn_id=report_turn_id," in src
-    assert "SET message_id = $2, turn_id = $3" in src
+    assert "report_turn_id" not in src
+    assert "turn_id=report_turn_id" not in src
 
 
 def test_progress_card_is_collapsible_and_matches_the_report_card_family():
@@ -540,48 +525,30 @@ def test_progress_card_is_collapsible_and_matches_the_report_card_family():
 
 
 def test_reported_result_is_the_prompt_not_a_system_appendix():
-    """The result must ride in the user prompt, not behind the agent definition.
+    """The result must ride in the turn's input, not behind the agent definition.
 
     Sending only the headline meant the actual output sat at the tail of a long
-    system prompt (agent definition + preamble). Replies then reliably said "the
-    report came back empty" while the card body carried the full result.
+    system prompt (agent definition + preamble). Continuations then reliably said
+    "the report came back empty" while the card body carried the full result.
     """
-    from lucent.services import subagent_reports
+    from lucent.services.subagent_reports import _report_input_text
 
-    source = inspect.getsource(
-        subagent_reports.SubagentReportService._maybe_generate_reply
+    text = _report_input_text(
+        {"kind": "task.completed", "request_id": "r1", "task_id": "t1"},
+        {"headline": "Finished: build the thing.", "body": "The actual output."},
     )
-    assert "card.get('body')" in source or 'card.get("body")' in source
-    run_session_prompt = source.split("prompt=(", 1)
-    assert len(run_session_prompt) == 2, "run_session must pass an explicit prompt"
-    assert "card['headline']" in run_session_prompt[1]
-
-    # The system message must NOT re-embed the body.
-    builder = inspect.getsource(
-        subagent_reports.SubagentReportService._build_system_message
-    )
-    assert 'REPORT_SYSTEM_PREAMBLE + card' not in builder
+    assert "The actual output." in text, "the body must reach the model"
+    assert "Finished: build the thing." in text
 
 
 # ---------------------------------------------------------------------------
-# Silent-suppression audit (2026-10-29)
+# One queue row per outcome (2026-10-29)
 #
-# Every path that cannot answer immediately must either say why in the log or
-# park the reply for retry. A bare ``return`` here is permanent silence about
-# work the person is waiting on, because the card is already durable and nothing
-# re-generates it.
+# The report path used to answer with its own reply turn, and every failure to
+# answer had to be parked and retried. There is no reply turn any more: the
+# outcome is a durable inbox row, so the only thing this service can get wrong is
+# queueing the same outcome twice or queueing nothing at all.
 # ---------------------------------------------------------------------------
-
-
-def _audit_service():
-    from lucent.services import subagent_reports
-
-    service = subagent_reports.SubagentReportService()
-    deferrals: list[str] = []
-    service._defer_reply = (  # type: ignore[method-assign]
-        lambda session_id, **kwargs: deferrals.append(kwargs.get("reason")) or True
-    )
-    return service, deferrals
 
 
 def _audit_args(kind="task.completed"):
@@ -599,77 +566,65 @@ def _audit_args(kind="task.completed"):
         "organization_id": "o",
         "request_id": "r",
     }
-    return signal, {"headline": "h", "body": ""}, {"session": session}, {"id": "e1"}
+    return signal, {"headline": "h", "body": ""}, {"session": session}
+
+
+def test_a_queued_outcome_carries_its_burst_identity():
+    """The queue key and the card key must be the same value.
+
+    A replay must not add a second card *or* a second continuation, and the two
+    are written by different statements, so they have to key off one identity.
+    """
+    from lucent.services.subagent_reports import _report_dedupe_key
+
+    card = {"dedupe_key": "request-1:task.completed:task-9"}
+    signal = {"request_id": "request-1", "kind": "task.completed"}
+    assert _report_dedupe_key(signal, card) == "request-1:task.completed:task-9"
+
+    # A card built without the burst identity still gets a stable key rather
+    # than an empty one, which would disable the unique index for that row.
+    fallback = _report_dedupe_key(signal, {})
+    assert fallback == "request-1:task.completed"
 
 
 @pytest.mark.asyncio
-async def test_busy_conversation_defers_the_reply_instead_of_dropping_it():
-    """The person being *present* is when the acknowledgement matters most."""
-    service, deferrals = _audit_service()
-    service._awaiting_user_turn = lambda sid: True  # type: ignore[method-assign]
+async def test_an_unqueueable_outcome_does_not_lose_the_card(db_pool, test_user, monkeypatch):
+    """A failure to enqueue may only delay the continuation, never lose it.
 
-    async def _never_finishes(sid):
-        return False
-
-    service._wait_for_user_turn = _never_finishes  # type: ignore[method-assign]
-    signal, card, context, event_row = _audit_args()
-    await service._maybe_generate_reply(signal, card, context, event_row)
-
-    assert deferrals == ["user turn still active"]
-
-
-@pytest.mark.asyncio
-async def test_failed_access_check_defers_instead_of_dropping():
-    """A broken check is not evidence the model is unavailable."""
-    service, deferrals = _audit_service()
-    service._awaiting_user_turn = lambda sid: False  # type: ignore[method-assign]
-    service._reply_too_soon = lambda sid: False  # type: ignore[method-assign]
-
-    signal, card, context, event_row = _audit_args()
-
-    import lucent.api.routers.chat as chat_router
-
-    async def _boom(*a, **k):
-        raise RuntimeError("db down")
-
-    monkeypatch_target = chat_router._can_user_access_model
-    chat_router._can_user_access_model = _boom  # type: ignore[assignment]
-    try:
-        await service._maybe_generate_reply(signal, card, context, event_row)
-    finally:
-        chat_router._can_user_access_model = monkeypatch_target  # type: ignore[assignment]
-
-    assert deferrals == ["model access check failed"]
-
-
-@pytest.mark.asyncio
-async def test_deferral_budget_is_bounded(monkeypatch):
-    """A permanently unreachable session must not retry forever."""
+    The card is the durable artifact. If the queue write fails the person still
+    sees what happened, and the next drain (or the sweep) can queue it again.
+    """
+    from lucent.db.llm_sessions import LLMSessionRepository
     from lucent.services import subagent_reports
+    from lucent.services.subagent_reports import SubagentReportService
 
-    monkeypatch.setattr(subagent_reports, "REPLY_MAX_DEFERRALS", 2)
-    service = subagent_reports.SubagentReportService()
-    scheduled: list[str] = []
-    service._schedule_deferred_reply_retry = (  # type: ignore[method-assign]
-        lambda sid: scheduled.append(sid)
+    org_id = str(test_user["organization_id"])
+    session = await LLMSessionRepository(db_pool).create_session(
+        org_id=org_id, user_id=str(test_user["id"]), kind="chat"
     )
-    signal, card, context, event_row = _audit_args()
+    service = SubagentReportService()
 
-    results = [
-        service._defer_reply(
-            "s1",
-            signal=signal,
-            card=card,
-            context=context,
-            event_row=event_row,
-            reason="test",
-        )
-        for _ in range(3)
-    ]
+    class _Boom:
+        def __init__(self, *_a, **_k):
+            raise RuntimeError("inbox table unavailable")
 
-    assert results == [True, True, False], "the third deferral must be refused"
-    assert len(scheduled) == 2
-    assert service._reply_deferrals["s1"] == 2
+    monkeypatch.setattr(subagent_reports, "_get_pool", _get_pool_stub(db_pool))
+    monkeypatch.setattr(
+        "lucent.db.session_inbox.SessionInboxRepository", _Boom
+    )
+
+    signal, card, context = _audit_args()
+    context["session"] = {
+        "id": str(session["id"]),
+        "kind": "chat",
+        "status": "active",
+        "user_id": str(test_user["id"]),
+    }
+    signal["session_id"] = str(session["id"])
+    signal["organization_id"] = org_id
+
+    # Must not raise: the card is already written by the time this runs.
+    await service._enqueue_report_turn(signal, card, context)
 
 
 @pytest.mark.asyncio
@@ -685,7 +640,7 @@ async def test_transient_context_failure_requeues_the_burst(monkeypatch):
         raise RuntimeError("connection reset")
 
     service._handle_batch = _broken  # type: ignore[method-assign]
-    signal, _card, _context, _event_row = _audit_args()
+    signal, _card, _context = _audit_args()
     service._pending[service._pending_key(signal)] = signal
 
     # One debounce window: the flush fails and must put the signal back.
@@ -835,10 +790,10 @@ async def test_distinct_bursts_with_same_kind_set_do_not_collide(
             "user_id": str(test_user["id"]),
         }
 
-    async def no_reply(*args, **kwargs):
+    async def no_continue(*args, **kwargs):
         return None
 
-    service._maybe_generate_reply = no_reply  # type: ignore[method-assign]
+    service._enqueue_report_turn = no_continue  # type: ignore[method-assign]
 
     first_signal = signal_for(first_task)
     second_signal = signal_for(second_task)
@@ -936,15 +891,17 @@ async def test_suppressed_card_still_generates_the_pending_reply(
 
     calls: list[str] = []
 
-    async def fake_reply(sig, crd, ctx, event_row):
-        calls.append(str(event_row.get("id")))
+    async def fake_enqueue(sig, crd, ctx):
+        calls.append(sig["kind"])
 
-    monkeypatch.setattr(service, "_maybe_generate_reply", fake_reply)
+    monkeypatch.setattr(service, "_enqueue_report_turn", fake_enqueue)
     monkeypatch.setattr(subagent_reports, "_get_pool", _get_pool_stub(db_pool))
 
-    # Replaying the same burst suppresses the card but must still answer.
+    # Replaying the same burst suppresses the card. The continuation must not be
+    # queued a second time either: the queue's own dedupe key covers exactly this
+    # case, and a suppressed card means this outcome was already reported.
     await service._handle_batch([signal])
-    assert calls, "a suppressed duplicate card must not swallow the reply"
+    assert calls == [], "a replayed burst must not queue a second continuation"
 
 
 @pytest.mark.asyncio
@@ -1010,14 +967,14 @@ async def test_reply_is_not_regenerated_when_already_delivered(
 
     calls: list[str] = []
 
-    async def fake_reply(*args, **kwargs):
+    async def fake_enqueue(*args, **kwargs):
         calls.append("called")
 
-    monkeypatch.setattr(service, "_maybe_generate_reply", fake_reply)
+    monkeypatch.setattr(service, "_enqueue_report_turn", fake_enqueue)
     monkeypatch.setattr(subagent_reports, "_get_pool", _get_pool_stub(db_pool))
 
     await service._handle_batch([signal])
-    assert calls == [], "an already-answered report must not trigger another turn"
+    assert calls == [], "an already-reported outcome must not trigger another turn"
 
 
 @pytest.mark.asyncio
@@ -1061,10 +1018,10 @@ async def test_repeated_request_level_burst_is_not_dropped(db_pool, test_user):
         "user_id": str(test_user["id"]),
     }
 
-    async def no_reply(*args, **kwargs):
+    async def no_continue(*args, **kwargs):
         return None
 
-    service._maybe_generate_reply = no_reply  # type: ignore[method-assign]
+    service._enqueue_report_turn = no_continue  # type: ignore[method-assign]
 
     await service._handle_batch([signal])
 
@@ -1104,30 +1061,50 @@ def _get_pool_stub(pool):
 
 
 @pytest.mark.asyncio
-async def test_unseen_report_reply_disables_provider_resume(db_pool, test_user):
-    """Resuming a provider session would silently drop the report reply."""
+async def test_a_background_event_is_persisted_as_a_user_turn_with_a_marker(
+    db_pool, test_user
+):
+    """A continuation is input, so it must replay — but not as the person.
+
+    The turn builder stores a system event as a ``user`` role row because that is
+    the role the model has to read it in. Rendering or replaying it as the person
+    speaking would be a lie, so the row carries ``metadata.kind='system_event'``
+    and the transcript renders it as a system line.
+    """
+    from lucent.api.routers.chat import _prepare_persistent_chat_session
     from lucent.db.llm_sessions import LLMSessionRepository
-    from lucent.services.subagent_reports import REPORT_REPLY_KIND
 
     org_id = str(test_user["organization_id"])
     sessions = LLMSessionRepository(db_pool)
     session = await sessions.create_session(
         org_id=org_id, user_id=str(test_user["id"]), kind="chat"
     )
-    assert not await sessions.has_messages_with_kind(
-        str(session["id"]), org_id, kind=REPORT_REPLY_KIND
+    await _prepare_persistent_chat_session(
+        user=test_user,
+        pool=db_pool,
+        session_id=str(session["id"]),
+        kind="chat",
+        engine_name="langchain",
+        model="gpt-4o-mini",
+        reasoning_effort=None,
+        last_message="[background event] The request completed.",
+        input_kind="system",
     )
-    await sessions.add_message(
-        str(session["id"]),
-        role="assistant",
-        content="The task finished.",
-        org_id=org_id,
-        user_id=str(test_user["id"]),
-        metadata={"kind": REPORT_REPLY_KIND},
+    messages = await sessions.list_messages(
+        str(session["id"]), org_id, roles={"user", "assistant"}
     )
-    assert await sessions.has_messages_with_kind(
-        str(session["id"]), org_id, kind=REPORT_REPLY_KIND
-    )
+    assert len(messages) == 1
+    assert messages[0]["role"] == "user"
+    assert (messages[0]["metadata"] or {}).get("kind") == "system_event"
+
+    # The transcript renderer must not put those words in the person's bubble.
+    from pathlib import Path
+
+    js = Path("src/lucent/web/static/chat-message-ui.js").read_text()
+    renderer = js.split("function appendUserMessage(", 1)[1]
+    renderer = renderer.split("function createAssistantMessage(", 1)[0]
+    assert "metadata.kind === 'system_event'" in renderer
+    assert "data-system-event" in renderer
 
 
 @pytest.mark.asyncio
@@ -1283,68 +1260,70 @@ def test_digest_omits_review_note_when_other_work_is_active():
 
 
 @pytest.mark.asyncio
-async def test_a_rate_limited_reply_is_retried_not_dropped():
-    """A suppressed reply must be re-armed, not forgotten.
+async def test_each_settled_outcome_queues_exactly_one_row(db_pool, test_user, monkeypatch):
+    """One row per distinct outcome, no matter how often it is delivered.
 
-    The reply interval is a cost control. Dropping the reply outright meant a
-    request's completion could go unacknowledged forever while the earlier
-    interim notice kept the single reply. Verified live: gaps of 29/44/46/50s
-    against a 60s interval, so completion always lost.
+    The report interval used to rate-limit replies, and a suppressed reply had to
+    be parked and retried. A queue row has no such problem: it is durable and
+    waits for its turn, so cost control is gone from this path entirely. What
+    remains to get right is that a replayed notification does not stack rows.
     """
+    from lucent.db.llm_sessions import LLMSessionRepository
+    from lucent.db.requests import RequestRepository
+    from lucent.db.session_inbox import SessionInboxRepository
     from lucent.services import subagent_reports
+    from lucent.services.subagent_reports import SubagentReportService
 
-    service = subagent_reports.SubagentReportService()
-    scheduled: list[str] = []
-    service._schedule_deferred_reply_retry = lambda sid: scheduled.append(sid)  # type: ignore[method-assign]
-
-    session = {"id": "s1", "kind": "chat", "status": "active", "model": "m", "user_id": "u"}
-    context = {"session": session}
-    signal = {"kind": "task.completed", "session_id": "s1", "organization_id": "o", "request_id": "r"}
-    card = {"headline": "Finished: x", "body": ""}
-
-    service._reply_too_soon = lambda sid: True  # type: ignore[method-assign]
-    service._awaiting_user_turn = lambda sid: False  # type: ignore[method-assign]
-
-    await service._maybe_generate_reply(signal, card, context, {"id": "e1"})
-
-    assert scheduled == ["s1"], "the suppressed reply must be scheduled for retry"
-    assert service._reply_pending["s1"]["signal"]["kind"] == "task.completed"
-
-
-@pytest.mark.asyncio
-async def test_a_terminal_outcome_bypasses_the_reply_interval(monkeypatch):
-    """A request's final outcome is never rate-limited away.
-
-    The interim `review` notice normally lands 30-55s before completion, inside
-    the 60s window — so without this exception the completion reply was always
-    the one that lost.
-    """
-    from lucent.services import subagent_reports
-
-    service = subagent_reports.SubagentReportService()
-    service._reply_too_soon = lambda sid: True  # type: ignore[method-assign]
-    service._awaiting_user_turn = lambda sid: False  # type: ignore[method-assign]
-
-    # The staleness check is the next guard after the interval gate. Making it
-    # raise proves the gate admitted us, without running a real model turn.
-    def _sentinel(_value):
-        raise RuntimeError("reached past the interval gate")
-
-    monkeypatch.setattr(subagent_reports, "_stale_beyond_age_hours", _sentinel)
-
-    session = {"id": "s1", "kind": "chat", "status": "active", "model": "m", "user_id": "u"}
-    context = {"session": session}
+    org_id = str(test_user["organization_id"])
+    sessions = LLMSessionRepository(db_pool)
+    session = await sessions.create_session(
+        org_id=org_id, user_id=str(test_user["id"]), kind="chat"
+    )
+    repo = RequestRepository(db_pool)
+    request = await repo.create_request(
+        title=f"queued {uuid.uuid4().hex[:8]}",
+        org_id=org_id,
+        created_by=str(test_user["id"]),
+        source="user",
+    )
     signal = {
+        "session_id": str(session["id"]),
+        "request_id": str(request["id"]),
+        "task_id": None,
         "kind": "request.completed",
-        "session_id": "s1",
-        "organization_id": "o",
-        "request_id": "r",
+        "organization_id": org_id,
+        "user_id": str(test_user["id"]),
     }
-    card = {"headline": "This request is complete.", "body": ""}
+    service = SubagentReportService()
+    context = await service._load_context(signal)
+    assert context is not None
+    card = service._build_card(signal, context)
 
-    with pytest.raises(RuntimeError, match="reached past the interval gate"):
-        await service._maybe_generate_reply(signal, card, context, {"id": "e1"})
-    assert not service._reply_pending, "a terminal outcome must not be deferred"
+    async def no_drain(*args, **kwargs):
+        return False
+
+    monkeypatch.setattr(subagent_reports, "_get_pool", _get_pool_stub(db_pool))
+    monkeypatch.setattr(
+        "lucent.services.chat_turns.ChatTurnExecutor.drain_session", no_drain
+    )
+
+    for _ in range(3):
+        await service._enqueue_report_turn(signal, card, context)
+
+    inbox = SessionInboxRepository(db_pool)
+    rows = await inbox.next_pending(
+        str(session["id"]), organization_id=org_id, user_id=str(test_user["id"])
+    )
+    assert rows is not None
+    assert rows["kind"] == "system"
+    assert rows["source"] == "chat.subagent_report"
+    assert "background event" in rows["content"]
+    async with db_pool.acquire() as conn:
+        count = await conn.fetchval(
+            "SELECT COUNT(*) FROM llm_session_inbox WHERE session_id = $1",
+            session["id"],
+        )
+    assert count == 1, "a replayed outcome must not stack queue rows"
 
 
 @pytest.mark.asyncio
@@ -1717,65 +1696,43 @@ def test_exhausted_budget_is_a_blocked_request_not_a_retryable_one():
     assert "blocked" in card["headline"].lower()
 
 
-def test_blocked_outcome_bypasses_the_reply_interval():
-    """A stalled request can never be a rate-limit casualty."""
-    from lucent.services import subagent_reports
-    from lucent.services.subagent_reports import SubagentReportService
+def test_a_blocked_outcome_still_produces_a_queue_row():
+    """A stalled request is a standing obligation, not a rate-limit casualty.
+
+    The card marks it `blocked` and the guidance tells the continuation that the
+    automatic path is spent. Nothing here may decide the outcome is not worth
+    queueing: a spent rework budget never resolves itself, so this is exactly the
+    report the person most needs acted on.
+    """
+    from lucent.services.subagent_reports import (
+        SubagentReportService,
+        _report_input_text,
+    )
 
     service = SubagentReportService()
-    scheduled: list[str] = []
-    service._defer_reply = (  # type: ignore[method-assign]
-        lambda sid, **kwargs: scheduled.append(sid)
-    )
-    service._reply_too_soon = lambda sid: True  # type: ignore[method-assign]
-    service._awaiting_user_turn = lambda sid: False  # type: ignore[method-assign]
-
-    card = {
-        "headline": "Blocked: needs your decision.",
-        "body": "",
-        "blocked": True,
-        "needs_attention": True,
-    }
     context = {
-        "session": {
-            "id": "s1",
-            "kind": "chat",
-            "status": "active",
-            "model": "m",
-            "user_id": "u",
-        }
+        "request": {
+            "id": "r1",
+            "title": "Stuck",
+            "status": "review",
+            "review_count": 3,
+            "max_reviews": 3,
+        },
+        "task": None,
+        "counts": {"total": 1, "completed": 1},
+        "task_results": [],
+        "review": None,
     }
+    card = service._build_card({"kind": "request.review", "request_id": "r1"}, context)
+    assert card["blocked"] is True
 
-    import asyncio
-
-    # Reach past the interval gate: the staleness check is next and raises, which
-    # proves the gate admitted this card. A deferral would have appended instead.
-    async def run():
-        try:
-            await service._maybe_generate_reply(
-                {
-                    "kind": "request.review",
-                    "session_id": "s1",
-                    "organization_id": "o",
-                    "request_id": "r",
-                },
-                card,
-                context,
-                {"id": "e1"},
-            )
-        except Exception:
-            pass
-
-    original = subagent_reports._stale_beyond_age_hours
-    subagent_reports._stale_beyond_age_hours = lambda _v: (_ for _ in ()).throw(  # type: ignore[assignment]
-        RuntimeError("past the gate")
+    text = _report_input_text(
+        {"kind": "request.review", "request_id": "r1"}, card
     )
-    try:
-        asyncio.run(run())
-    finally:
-        subagent_reports._stale_beyond_age_hours = original  # type: ignore[assignment]
-
-    assert scheduled == [], "a blocked request must not be deferred"
+    assert "[background event]" in text
+    assert card["guidance"] in text, (
+        "the continuation must be told the automatic path is spent"
+    )
 
 
 @pytest.mark.asyncio
@@ -1836,10 +1793,10 @@ async def test_sweep_reports_outcomes_whose_notification_was_lost(
     monkeypatch.setattr(subagent_reports, "_get_pool", _get_pool_stub(db_pool))
     service = SubagentReportService()
 
-    async def no_reply(*args, **kwargs):
+    async def no_continue(*args, **kwargs):
         return None
 
-    service._maybe_generate_reply = no_reply  # type: ignore[method-assign]
+    service._enqueue_report_turn = no_continue  # type: ignore[method-assign]
 
     repaired = await service._sweep_once()
     assert repaired >= 1
@@ -1965,16 +1922,14 @@ def test_digest_tells_the_agent_a_blocked_request_is_its_problem():
     )
 
 
-def test_report_preamble_tells_the_agent_to_diagnose_a_failure():
-    """The report turn must not relay a fixable failure as the person's problem."""
+def test_the_report_prompt_tells_the_agent_to_diagnose_a_failure():
+    """A continuation must not relay a fixable failure as the person's problem."""
     from lucent.services import subagent_reports
 
-    preamble = subagent_reports.REPORT_SYSTEM_PREAMBLE
-    assert "CAUSE" in preamble
-    assert "fixable failure" in preamble
     directive = subagent_reports._CORRECTION_DIRECTIVE
     for verb in ("Diagnose", "retry", "re-scope"):
         assert verb in directive, f"the correction directive must tell the agent to {verb}"
+    assert "Only hand it to the person" in directive
 
 
 def test_failed_request_is_not_called_finished():

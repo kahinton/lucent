@@ -57,6 +57,11 @@ from lucent.logging import get_logger
 
 logger = get_logger("chat.turns")
 
+# How long a claimed inbox row may sit unfinished before startup reconciliation
+# treats it as abandoned input. Comfortably longer than any live turn's own
+# timeout, so a slow but healthy turn is never preempted.
+_INBOX_STALE_SECONDS = 1800
+
 # Ledger statuses (migration 171 CHECK constraint).
 TURN_QUEUED = "queued"
 TURN_RUNNING = "running"
@@ -1160,6 +1165,10 @@ class ChatTurnSpec:
     # Durable copy written to llm_turns.request for restart resumption.
     request: dict[str, Any] = field(default_factory=dict)
 
+    #: The ``llm_session_inbox`` row this turn was started from, if any. Its
+    #: completion is what releases the session for the next queued input.
+    inbox_id: str | None = None
+
     # Set only when this spec was reconstructed by startup reconciliation.
     resumed: bool = False
     #: Assistant text already durable before the restart; joined with anything
@@ -1787,8 +1796,55 @@ class ChatTurnExecutor:
             summary["interrupted"] = int(summary["interrupted"]) + 1
             summary["errors"] = int(summary["errors"]) + 1
 
+        # A claimed inbox row whose turn is gone is input that would otherwise sit
+        # behind the queue head forever. Reclaiming it here mirrors what this
+        # method just did to the turns themselves: after startup, nothing is left
+        # looking like it is being worked on when nothing owns it.
+        try:
+            reclaimed = await self._reclaim_stale_inbox(pool)
+            if reclaimed:
+                summary["inbox_reclaimed"] = reclaimed
+        except Exception:
+            logger.warning(
+                "Chat turn reconciliation could not reclaim stale inbox rows",
+                exc_info=True,
+            )
+            summary["errors"] = int(summary["errors"]) + 1
+
         logger.info("Chat turn startup reconciliation: %s", summary)
         return summary
+
+    @staticmethod
+    async def _reclaim_stale_inbox(pool: Any) -> int:
+        """Un-claim queue rows whose turn never finished.
+
+        Bounded to rows old enough that no live turn can still be starting them,
+        and conditional on the turn not being active in the ledger, so a slow but
+        healthy turn is never preempted.
+        """
+        from lucent.db.session_inbox import SessionInboxRepository
+
+        try:
+            async with scoped_acquire_on(pool, role="system") as conn:
+                orgs = [
+                    row["organization_id"]
+                    for row in await conn.fetch(
+                        """SELECT DISTINCT organization_id FROM llm_session_inbox
+                            WHERE completed_at IS NULL AND claimed_at IS NOT NULL"""
+                    )
+                ]
+        except Exception:
+            logger.debug(
+                "Could not list organizations with claimed inbox rows", exc_info=True
+            )
+            return 0
+        reclaimed = 0
+        inbox = SessionInboxRepository(pool)
+        for org_id in orgs:
+            reclaimed += await inbox.reclaim_stale(
+                organization_id=org_id, older_than_seconds=_INBOX_STALE_SECONDS
+            )
+        return reclaimed
 
     async def _resolve_resume_engine(
         self,
@@ -2872,6 +2928,212 @@ class ChatTurnExecutor:
             handle.status = terminal
             handle.close()
             self._deregister(handle)
+            # Complete the inbox row this turn came from *after* deregistering:
+            # the session must be free before the next row can claim it.
+            await self._finish_inbox_row(handle)
+            await self._drain_inbox(handle)
+
+    # -- inbox drain ------------------------------------------------------
+
+    async def _finish_inbox_row(self, handle: TurnHandle) -> None:
+        """Mark the queue row this turn consumed as complete."""
+        inbox_id = getattr(handle.spec, "inbox_id", None)
+        if not inbox_id:
+            return
+        try:
+            from lucent.db.session_inbox import SessionInboxRepository
+
+            await SessionInboxRepository(handle.spec.pool).complete(
+                inbox_id,
+                organization_id=str(handle.spec.user["organization_id"]),
+                user_id=str(handle.spec.user.get("id") or "") or None,
+            )
+        except Exception:
+            logger.warning(
+                "Chat turn %s could not complete its inbox row %s",
+                handle.turn_id,
+                inbox_id,
+                exc_info=True,
+            )
+
+    async def _drain_inbox(self, handle: TurnHandle) -> None:
+        """Continue a session whose turn just finished, if it may continue.
+
+        This is the whole autonomy mechanism, and the second half of it: a turn
+        that completes asks the session's queue for the oldest unclaimed row and
+        hands it to :meth:`drain_session`, which is the same entry point a
+        producer uses right after enqueuing. One implementation, so a turn
+        finishing and a turn being queued can never disagree about whether, or
+        how, the conversation continues.
+
+        No drain happens when: the turn was cancelled or failed (the person or a
+        real error owns the next move), the conversation is not in an autonomous
+        mode, or the session is being stopped.
+        """
+        session_id = handle.session_id
+        if not session_id or self._stopping:
+            return
+        if handle.status not in (TURN_COMPLETED, TURN_INTERRUPTED):
+            return
+        spec = handle.spec
+        try:
+            await self.drain_session(
+                session_id,
+                organization_id=str(spec.user["organization_id"]),
+                user_id=str(spec.user.get("id") or "") or None,
+                pool=spec.pool,
+            )
+        except Exception:
+            logger.warning(
+                "Chat turn %s could not drain its session inbox",
+                handle.turn_id,
+                exc_info=True,
+            )
+
+    @staticmethod
+    async def _session_approval_mode(
+        pool: Any, session_id: str, org_id: str, user_id: str | None
+    ) -> str:
+        """The conversation's saved tool mode, which also selects autonomy."""
+        from lucent.db.llm_sessions import LLMSessionRepository
+
+        session = await LLMSessionRepository(pool).get_session(
+            session_id, org_id, user_id=user_id
+        )
+        metadata = (session or {}).get("metadata") or {}
+        return str(metadata.get("tool_approval_mode") or "auto")
+
+    @staticmethod
+    async def _load_user(pool: Any, user_id: str | None, org_id: str) -> dict[str, Any] | None:
+        """The real user record for an unattended turn.
+
+        A synthesized stub (id + organization_id) is not enough: the turn builder
+        composes the identity block, the display name, the role, and the model
+        access checks from it. An unattended turn must run as the same principal
+        a typed message would, so it loads the row the request would have carried.
+        """
+        if not user_id:
+            return None
+        try:
+            from uuid import UUID
+
+            from lucent.db.user import UserRepository
+
+            row = await UserRepository(pool).get_by_id(UUID(str(user_id)))
+        except Exception:
+            logger.warning(
+                "Could not load the owner of session input (user=%s)", user_id,
+                exc_info=True,
+            )
+            return None
+        if not row:
+            return None
+        if str(row.get("organization_id") or "") != str(org_id):
+            # The session and the user must agree on the tenant before an
+            # unattended turn runs at that user's authority.
+            logger.warning(
+                "Session inbox user %s is not in organization %s", user_id, org_id
+            )
+            return None
+        return row
+
+    async def drain_session(
+        self,
+        session_id: str,
+        *,
+        organization_id: str,
+        user_id: str | None,
+        pool: Any,
+    ) -> bool:
+        """Start the next queued turn for a session if it is idle.
+
+        Called by a producer that has just enqueued input (a background report)
+        as well as after a turn finishes. Returns whether a turn was started.
+        Safe to call redundantly: the queue claim is conditional, so two callers
+        racing for the same row cannot both start it, and an already-running
+        session simply leaves the row pending.
+        """
+        if self._stopping:
+            return False
+        session_id = str(session_id)
+        org_id = str(organization_id)
+        if self._by_session.get(session_id):
+            # A turn is already executing; its finish will drain the queue.
+            return False
+        try:
+            from lucent.db.session_inbox import SessionInboxRepository
+            from lucent.llm.tool_approval import is_autonomous_mode
+
+            mode = await self._session_approval_mode(pool, session_id, org_id, user_id)
+            if not is_autonomous_mode(mode):
+                return False
+            row = await SessionInboxRepository(pool).next_pending(
+                session_id, organization_id=org_id, user_id=user_id
+            )
+            if row is None:
+                return False
+            user = await self._load_user(pool, user_id or row.get("user_id"), org_id)
+            if user is None:
+                return False
+            await self._start_inbox_turn(row, user, pool)
+            return True
+        except Exception:
+            logger.warning(
+                "Could not drain the session inbox for %s", session_id, exc_info=True
+            )
+            return False
+
+    async def _start_inbox_turn(
+        self, row: dict[str, Any], user: dict[str, Any], pool: Any
+    ) -> None:
+        """Build and submit a turn for one queued row."""
+        from lucent.db.session_inbox import SessionInboxRepository
+        from lucent.services.chat_turn_builder import TurnInput, build_turn
+
+        org_id = str(user["organization_id"])
+        user_id = str(user.get("id") or "") or None
+        session_id = str(row["session_id"])
+        inbox = SessionInboxRepository(pool)
+        claimed = await inbox.claim(
+            row["id"], organization_id=org_id, user_id=user_id
+        )
+        if claimed is None:
+            # Another executor took it; nothing to do.
+            return
+        metadata = dict(claimed.get("metadata") or {})
+        try:
+            built = await build_turn(
+                user=user,
+                pool=pool,
+                input=TurnInput(
+                    content=str(claimed.get("content") or ""),
+                    kind=str(claimed.get("kind") or "system"),
+                    source=str(claimed.get("source") or "chat.inbox"),
+                    metadata=metadata,
+                    inbox_id=str(claimed["id"]),
+                ),
+                session_id=session_id,
+                surface=str(metadata.get("surface") or "chat"),
+            )
+            # The turn id only exists now, so it is attached after the build.
+            # Recovery keys on it: a row whose turn is still live in the ledger
+            # must not be reclaimed.
+            await inbox.attach_turn(
+                claimed["id"],
+                turn_id=built.spec.turn_id,
+                organization_id=org_id,
+                user_id=user_id,
+            )
+            await self.submit(built.spec)
+        except Exception:
+            # The input stays queued rather than vanishing: a transient failure
+            # (model access, provider outage) should not consume the event.
+            logger.warning(
+                "Could not start queued chat turn for session %s; row stays pending",
+                session_id,
+                exc_info=True,
+            )
+            await inbox.release(claimed["id"], organization_id=org_id, user_id=user_id)
 
     # -- interaction channel ---------------------------------------------
 

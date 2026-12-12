@@ -1086,13 +1086,21 @@
 
     function appendUserMessage(container, text, attachments, msg) {
         const div = document.createElement('div');
-        div.className = 'msg-enter px-6 py-4';
-        const attachmentsHtml = renderMessageAttachmentsHtml(attachments);
-        const textHtml = text
-            ? `<div class="chat-user-bubble max-w-[75%] bg-primary-600 text-white rounded-2xl rounded-br-sm px-4 py-3 text-sm leading-relaxed shadow-sm">${escapeHtml(text)}</div>`
-            : '';
+        // A background event is stored as a user-role row (that is the role the
+        // model must read it in) but it is not the person speaking. Rendering it
+        // in the user bubble would put words in their mouth after a reload, so it
+        // is shown as a quiet system line instead.
+        const isSystemEvent = !!(msg && msg.metadata && msg.metadata.kind === 'system_event');
+        div.className = isSystemEvent ? 'msg-enter px-6 py-2' : 'msg-enter px-6 py-4';
+        const attachmentsHtml = isSystemEvent ? '' : renderMessageAttachmentsHtml(attachments);
+        let textHtml = '';
+        if (text) {
+            textHtml = isSystemEvent
+                ? `<div class="max-w-3xl mx-auto text-[11px] leading-relaxed text-gray-400 italic whitespace-pre-wrap" data-system-event="1">${escapeHtml(text)}</div>`
+                : `<div class="chat-user-bubble max-w-[75%] bg-primary-600 text-white rounded-2xl rounded-br-sm px-4 py-3 text-sm leading-relaxed shadow-sm">${escapeHtml(text)}</div>`;
+        }
         div.innerHTML = `
-            <div class="max-w-3xl mx-auto flex flex-col items-end gap-1">
+            <div class="max-w-3xl mx-auto flex flex-col gap-1 ${isSystemEvent ? '' : 'items-end'}">
                 ${attachmentsHtml}
                 ${textHtml}
             </div>`;

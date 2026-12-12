@@ -387,13 +387,17 @@ def test_chat_mcp_config_exposes_all_lucent_tools():
 
 
 def test_definition_engineer_chat_gets_all_lucent_tools():
-    tools = chat.chat_allowed_tools_for_agent("definition-engineer", [])
+    from lucent.tool_policy import chat_allowed_tools_for_agent
+
+    tools = chat_allowed_tools_for_agent("definition-engineer", [])
 
     assert tools == ["*"]
 
 
 def test_workflow_composer_chat_gets_all_lucent_tools():
-    tools = chat.chat_allowed_tools_for_agent("workflow-composer", [])
+    from lucent.tool_policy import chat_allowed_tools_for_agent
+
+    tools = chat_allowed_tools_for_agent("workflow-composer", [])
 
     assert tools == ["*"]
 

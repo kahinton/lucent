@@ -1,21 +1,23 @@
 """Push background task and request results into the conversation that caused them.
 
-A chat session that delegates work becomes a supervisor: the person expects to be
-told when a task finishes and when the request as a whole reaches a decision
-point, without having to ask or reload. Three things make that real:
+A chat session that delegates work becomes a supervisor: the person expects it to
+follow through when a task finishes or a request reaches a decision point,
+without having to ask or reload. Three things make that real:
 
 * **Signal** — migration 145 publishes content-free ``lucent_subagent_report``
   notifications. This service consumes them on its own LISTEN connection.
 * **Card** — a durable, visible ``subagent_report`` event is appended to the
   session transcript, so the report survives reload and reads as part of the
   conversation rather than as transient UI chrome.
-* **Turn** — Lucent answers. The reply is a real assistant message in the
-  thread, generated with no tools (an unattended turn must not have side
-  effects) and without provider resume (the reply would otherwise be missing
-  from a resumed provider history).
+* **Turn** — the outcome is enqueued on the session's inbox, which the chat turn
+  executor drains. A conversation in an autonomous mode continues immediately,
+  with its normal tool surface, so it can act on what it just learned instead of
+  only describing it. Any other mode leaves the row pending until the person
+  speaks, which is the same queue and the same turn builder either way — there
+  is no separate "reporting" turn.
 
 Everything is best-effort by design: a report that cannot be produced must
-never break chat, and a failed reply must never lose the card.
+never break chat, and a failed enqueue must never lose the card.
 """
 
 from __future__ import annotations
@@ -25,16 +27,15 @@ from collections import defaultdict
 import json
 import os
 from typing import Any
-from uuid import UUID, uuid4
+from uuid import UUID
 
 import asyncpg
 
 from lucent.constants import (
     INTERRUPTIBLE_TASK_STATUSES,
-    SUBAGENT_REPORT_LOCK_NAMESPACE,
     TERMINAL_TASK_STATUSES,
 )
-from lucent.db.llm_sessions import LLMSessionRepository, replay_char_budget
+from lucent.db.llm_sessions import LLMSessionRepository
 from lucent.db.pool import scoped_acquire
 from lucent.db.requests import RequestRepository
 from lucent.logging import get_logger
@@ -49,39 +50,11 @@ logger = get_logger(__name__)
 
 REPORT_CHANNEL = "lucent_subagent_report"
 REPORT_EVENT_TYPE = "subagent_report"
-REPORT_REPLY_KIND = "subagent_report_reply"
 
 # Coalesce a burst of transitions (a task finishing usually moves its request
 # too) into a single report rather than a card per row.
 DEBOUNCE_SECONDS = float(os.environ.get("LUCENT_SUBAGENT_REPORT_DEBOUNCE_SECONDS", "8"))
-# One generated reply per session per window. Every distinct outcome still gets
-# a durable card, and anything suppressed by this window is re-armed through
-# ``_defer_reply`` rather than dropped — so this is purely a cost control and
-# never a correctness rule. A request's terminal outcome bypasses it entirely.
-# Kept well above the ~40-55s review→completed gap so the two do not compete for
-# the single slot, and because a collaboration reply arriving a minute or two
-# late is far better than a wrong or missing one.
-REPLY_MIN_INTERVAL_SECONDS = float(
-    os.environ.get("LUCENT_SUBAGENT_REPORT_REPLY_INTERVAL_SECONDS", "180")
-)
-# Do not start a turn on a conversation nobody has touched in a long time. The
-# card still lands; the person sees it next time they open the thread.
-REPLY_MAX_AGE_HOURS = float(os.environ.get("LUCENT_SUBAGENT_REPORT_MAX_AGE_HOURS", "24"))
-# A user turn in flight wins. Wait this long for it to finish, then card-only.
-REPLY_TURN_WAIT_SECONDS = float(
-    os.environ.get("LUCENT_SUBAGENT_REPORT_TURN_WAIT_SECONDS", "20")
-)
-# Fallback only. The live value comes from the organization's
-# ``chat.timeout_seconds`` so a report turn is bounded the same way a normal
-# chat turn is — an unattended turn must not outlive the interactive setting.
-REPLY_TIMEOUT_SECONDS = int(os.environ.get("LUCENT_SUBAGENT_REPORT_TIMEOUT_SECONDS", "300"))
-REPLY_MAX_CHARS = 1200
 _MAX_REPORT_TEXT = 4000
-# How many times a reply may be re-deferred before it is abandoned. Unbounded
-# retries on a permanently-broken session (no model, revoked access) would spin
-# forever; a handful of attempts covers transient causes (a busy conversation,
-# a momentary engine failure) without turning a durable card into a task queue.
-REPLY_MAX_DEFERRALS = int(os.environ.get("LUCENT_SUBAGENT_REPORT_MAX_DEFERRALS", "6"))
 
 # ``pg_notify`` is fire-and-forget: a transition that lands while this process
 # is restarting, or while the LISTEN connection is re-establishing, produces no
@@ -97,8 +70,8 @@ SWEEP_INTERVAL_SECONDS = float(
 # Bound one sweep so a large backlog cannot hold the loop for minutes.
 SWEEP_BATCH_LIMIT = int(os.environ.get("LUCENT_SUBAGENT_REPORT_SWEEP_LIMIT", "50"))
 # How far back the catch-up looks. A deploy must not resurrect every historical
-# outcome into threads that moved on long ago; this window matches the
-# reply-age cutoff so a recovered report is still one the person would be
+# outcome into threads that moved on long ago; this window matches the inbox
+# retention window so a recovered report is still one the person would be
 # answered about.
 SWEEP_CATCHUP_HOURS = float(
     os.environ.get("LUCENT_SUBAGENT_REPORT_CATCHUP_HOURS", "48")
@@ -112,50 +85,17 @@ _REPORTABLE_REQUEST_STATUSES = (
     "cancelled",
 )
 
-# Appended to the reported content (which is the *prompt*, not an appendix) when
-# the outcome is a failure, a rework, or a stall. The report turn itself stays
-# tool-free — an unattended turn must not be able to act — so this is addressed
-# to the next interactive turn, which reads the card and the delegated-work
-# digest and does have the person's own authority to fix things.
+# Agent-facing guidance appended to a failure/rework/stall report. It rides in
+# the report's own prompt (never in the card body, which renders verbatim to the
+# person) and tells the continuing turn what it now owns.
 _CORRECTION_DIRECTIVE = (
     "This work did not land. Diagnose it before you describe it: the cause is in "
     "the report above, not in the fact that it stopped. Then correct what you "
-    "can yourself on your next turn — reopen or retry the failed task with the "
-    "failure text as guidance, add the missing step, or re-scope the plan. Only "
-    "hand it to the person when the fix needs something you cannot reach "
-    "(a credential, a machine, a decision that is genuinely theirs), and say "
-    "plainly what that is."
+    "can yourself — reopen or retry the failed task with the failure text as "
+    "guidance, add the missing step, or re-scope the plan. Only hand it to the "
+    "person when the fix needs something you cannot reach (a credential, a "
+    "machine, a decision that is genuinely theirs), and say plainly what that is."
 )
-
-REPORT_SYSTEM_PREAMBLE = """\
-You are Lucent, continuing a conversation in which you delegated work to the daemon.
-
-A background sub-agent just reported. Write the short message you would naturally
-say to the person now — as their collaborator, not as a status system.
-
-Rules:
-- Lead with what the work PRODUCED, quoting the concrete result below. The person
-  asked for an outcome, not a status.
-- Use the reported result, not speculation. If it failed, say so directly and name
-  the concrete next step.
-- Do not list internal IDs, task statuses as statuses, or tool names.
-- Do not call tools. This turn is a report, not a work session.
-- Keep it under 150 words. No greeting, no sign-off.
-- NEVER describe the result as missing, thin, empty, or unavailable when the
-  REPORTED RESULT below contains work output. Quote the finding.
-- The REPORTED RESULT is the authoritative content of THIS report. Earlier turns
-  may have said a report was empty; that referred to an earlier report and must
-  not be repeated.
-- "The work finished" and "the request was approved" are different milestones and
-  both are reported. When the request is complete, say plainly that it is finished
-  and approved — do not leave the person wondering whether a further approval step
-  is still owed to them.
-- When the report names a failure, a rework, or a stall, name the CAUSE that the
-  report gives — not merely that it stopped — and say what you are doing about it.
-  Do not present a fixable failure as the person's problem to solve.
-
---- REPORTED RESULT ---
-"""
 
 
 def _is_terminal_request_status(status: str | None) -> bool:
@@ -231,13 +171,6 @@ class SubagentReportService:
         self._database_url: str | None = None
         self._pending: dict[str, dict[str, Any]] = {}
         self._session_locks: dict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._last_reply_at: dict[str, float] = {}
-        # Reports whose card was written but whose reply was suppressed by the
-        # reply interval. Without a retry these are answered never.
-        self._reply_pending: dict[str, dict[str, Any]] = {}
-        # Re-deferral counters per session, so a permanently unreachable session
-        # cannot retry forever.
-        self._reply_deferrals: dict[str, int] = {}
         self._debounce_task: asyncio.Task | None = None
         self._sweep_task: asyncio.Task | None = None
         self._shutdown = asyncio.Event()
@@ -528,103 +461,6 @@ class SubagentReportService:
                 repaired += 1
         return repaired
 
-    # -- deferred replies ----------------------------------------------
-
-    def _defer_reply(
-        self,
-        session_id: str,
-        *,
-        signal: dict[str, Any],
-        card: dict[str, Any],
-        context: dict[str, Any],
-        event_row: dict[str, Any],
-        reason: str,
-    ) -> bool:
-        """Park a reply that could not be generated now, and re-arm it.
-
-        Every path that cannot answer immediately must come through here. The
-        card is already durable, so nothing would ever retry it: a drop here is
-        permanent silence about work the person is waiting on. Returning False
-        means the retry budget is spent and the silence is accepted (the card
-        remains the record).
-        """
-        attempts = self._reply_deferrals.get(session_id, 0)
-        if attempts >= REPLY_MAX_DEFERRALS:
-            logger.warning(
-                "Subagent report for session %s: giving up on the reply after "
-                "%s deferrals (last reason: %s); the card remains in the transcript",
-                session_id,
-                attempts,
-                reason,
-            )
-            return False
-        self._reply_deferrals[session_id] = attempts + 1
-        self._reply_pending[session_id] = {
-            "signal": signal,
-            "card": card,
-            "context": context,
-            "event_row": event_row,
-        }
-        self._schedule_deferred_reply_retry(session_id)
-        logger.info(
-            "Subagent report for session %s: reply deferred (%s, attempt %s/%s)",
-            session_id,
-            reason,
-            attempts + 1,
-            REPLY_MAX_DEFERRALS,
-        )
-        return True
-
-    def _schedule_deferred_reply_retry(self, session_id: str) -> None:
-        """Answer a suppressed report once the blocking condition has cleared.
-
-        ``_reply_too_soon`` used to drop the reply outright, and nothing ever
-        retried: the card was already written, so no further notification would
-        arrive for it. A request's completion could therefore go unacknowledged
-        forever while an interim notice got the single reply. This re-arms the
-        answer after the window.
-        """
-        delay = max(1.0, REPLY_MIN_INTERVAL_SECONDS + 1.0)
-
-        async def _retry() -> None:
-            try:
-                await asyncio.sleep(delay)
-            except asyncio.CancelledError:
-                return
-            entry = self._reply_pending.get(session_id)
-            if not entry or self._shutdown.is_set():
-                return
-            if self._awaiting_user_turn(session_id):
-                # Still busy — re-arm through the shared helper so the re-defer
-                # is counted and cannot loop forever.
-                self._defer_reply(
-                    session_id,
-                    signal=entry["signal"],
-                    card=entry["card"],
-                    context=entry["context"],
-                    event_row=entry["event_row"],
-                    reason="user turn still active",
-                )
-                return
-            self._reply_pending.pop(session_id, None)
-            try:
-                await self._maybe_generate_reply(
-                    entry["signal"],
-                    entry["card"],
-                    entry["context"],
-                    entry["event_row"],
-                )
-            except asyncio.CancelledError:
-                raise
-            except Exception:
-                logger.warning(
-                    "Deferred subagent reply failed for session %s",
-                    session_id,
-                    exc_info=True,
-                )
-
-        asyncio.create_task(_retry(), name="subagent-report-deferred-reply")
-
     @staticmethod
     def _signal_identity(signal: dict[str, Any]) -> str:
         """A stable identity for one contributing notification.
@@ -755,12 +591,10 @@ class SubagentReportService:
             )
             event_row = await self._write_card(primary, card, context)
             if event_row is None:
-                # The card is a duplicate, but a reply owed for an earlier
-                # suppressed burst may never have been generated. Suppressing a
-                # duplicate card must not also swallow that reply.
-                await self._reply_for_suppressed_burst(primary, card, context)
+                # The card already reflects this outcome; the work is unchanged
+                # so there is nothing new for the model to act on.
                 return
-            await self._maybe_generate_reply(primary, card, context, event_row)
+            await self._enqueue_report_turn(primary, card, context)
 
     @staticmethod
     def _adds_information(primary: dict[str, Any], other: dict[str, Any]) -> bool:
@@ -800,70 +634,8 @@ class SubagentReportService:
             )
             event_row = await self._write_card(signal, card, context)
             if event_row is None:
-                await self._reply_for_suppressed_burst(signal, card, context)
                 return
-            await self._maybe_generate_reply(signal, card, context, event_row)
-
-    async def _reply_for_suppressed_burst(
-        self,
-        signal: dict[str, Any],
-        card: dict[str, Any],
-        context: dict[str, Any],
-    ) -> None:
-        """Answer a burst whose card was de-duplicated, when no reply exists yet.
-
-        Suppression is about the *card*, not the answer. Two paths used to
-        return early on a suppressed card and lose the reply entirely: a burst
-        replayed while its first reply turn was still rate-limited or blocked by
-        an in-flight user turn (``_reply_too_soon`` / ``_awaiting_user_turn``),
-        and any burst that matched an existing key. The person then saw the work
-        finish with no acknowledgement, because the only card for it had already
-        been written.
-
-        The reply is generated only when this session's most recent report
-        event has no reply attached, so a genuine duplicate (card *and* reply
-        already delivered) stays silent.
-        """
-        session_id = context["session"]["id"]
-        org_id = signal["organization_id"]
-        try:
-            repo = LLMSessionRepository(await _get_pool())
-            events = await repo.list_events(
-                session_id,
-                org_id,
-                user_id=context["session"].get("user_id"),
-                limit=50,
-                newest_first=True,
-            )
-        except Exception:
-            logger.debug("Could not check report reply state", exc_info=True)
-            return
-        for row in events:
-            if row.get("event_type") != REPORT_EVENT_TYPE:
-                continue
-            # Only the newest report matters: if it already has a reply, the
-            # conversation is up to date and another turn would be noise.
-            if row.get("message_id"):
-                return
-            # Answer from the card that is actually in the transcript, not from
-            # the suppressed duplicate's freshly built one — the reply must
-            # describe what the person can see.
-            stored = row.get("raw") if isinstance(row.get("raw"), dict) else None
-            await self._maybe_generate_reply(
-                signal, stored or card, context, dict(row)
-            )
-            return
-
-    async def _context_window_for(self, model: str, org_id: str) -> int:
-        """Context window of the model that will write the report (0 unknown)."""
-        try:
-            from lucent.db.models import ModelRepository
-
-            row = await ModelRepository(await _get_pool()).get_model(str(model))
-            return int((row or {}).get("context_window") or 0)
-        except Exception:
-            logger.debug("Could not resolve report model context window", exc_info=True)
-            return 0
+            await self._enqueue_report_turn(signal, card, context)
 
     async def _load_context(self, signal: dict[str, Any]) -> dict[str, Any] | None:
         """Re-read the real state. The notification payload is never trusted.
@@ -989,11 +761,6 @@ class SubagentReportService:
             "review": dict(review_row) if review_row else None,
             "repo": repo,
         }
-
-    @staticmethod
-    def _dedupe_key(signal: dict[str, Any]) -> str:
-        """Legacy single-signal key. ``_build_card`` uses the burst identity."""
-        return f"{signal['kind']}:{signal['request_id']}:{signal.get('task_id') or ''}"
 
     def _build_card(
         self, signal: dict[str, Any], context: dict[str, Any]
@@ -1170,7 +937,6 @@ class SubagentReportService:
                 if task
                 else None
             ),
-            "dedupe_key": self._dedupe_key(signal),
             "url": f"/activity/{request.get('id')}" if request.get("id") else None,
         }
 
@@ -1196,7 +962,16 @@ class SubagentReportService:
         session = context["session"]
         org_id = signal["organization_id"]
         repo = LLMSessionRepository(await _get_pool())
-        raw = {**card, "request_id": signal["request_id"], "report_kind": signal["kind"]}
+        # De-duplication is decided here, not by the caller: the burst identity
+        # when one was supplied, and a stable request+kind identity otherwise, so
+        # a direct call cannot accidentally store a second card for one outcome.
+        key = _report_dedupe_key(signal, card)
+        raw = {
+            **card,
+            "dedupe_key": key,
+            "request_id": signal["request_id"],
+            "report_kind": signal["kind"],
+        }
         if signal.get("task_id"):
             raw["task_id"] = signal["task_id"]
         try:
@@ -1234,330 +1009,132 @@ class SubagentReportService:
             )
         return row
 
-    async def _maybe_generate_reply(
+    async def _enqueue_report_turn(
         self,
         signal: dict[str, Any],
         card: dict[str, Any],
         context: dict[str, Any],
-        event_row: dict[str, Any],
     ) -> None:
-        """Answer in the thread when doing so is safe and useful."""
+        """Queue this outcome as input; the executor decides when to continue.
+
+        A report used to generate its own reply with tools disabled, which meant
+        the agent could describe a failure but never correct it, and the reply
+        could not be acted on until the person typed again. The completion is now
+        an ordinary queue row: if the conversation is in an autonomous mode the
+        executor runs the next turn immediately, with the full tool surface; if
+        it is not, the row simply waits for the person's next message.
+
+        The card is already durable, so a failure here loses nothing the person
+        can see — it only delays the continuation.
+        """
         session = context["session"]
         session_id = session["id"]
         org_id = signal["organization_id"]
-
         if str(session.get("kind") or "") != "chat":
             return
         if str(session.get("status") or "") in {"archived", "deleted"}:
             return
-        if self._awaiting_user_turn(session_id):
-            if not await self._wait_for_user_turn(session_id):
-                # A busy conversation used to end the reply for good. Defer
-                # instead: the person is actively here, which is exactly when
-                # an acknowledgement matters most.
-                self._defer_reply(
-                    session_id,
-                    signal=signal,
-                    card=card,
-                    context=context,
-                    event_row=event_row,
-                    reason="user turn still active",
-                )
-                return
-        # Which outcomes earn a direct message. A request's meaningful
-        # milestones are "the work finished" (review) and "it was approved"
-        # (completed) — the person asked to be told about BOTH, so neither is a
-        # rate-limit casualty. Intermediate bookkeeping (needs_rework on a step,
-        # individual task rows) still rides the interval so a long request cannot
-        # produce a message per row. The card is the streaming progress view; the
-        # message is the substantive report.
-        #
-        # A *blocked* request always earns one: it will never advance on its own,
-        # so deferring it behind a cost-control window is how it went silent for
-        # days while the transcript showed the previous, cheerier card.
-        kind = str(signal.get("kind", ""))
-        status = kind.split(".", 1)[-1]
-        milestone_outcome = (
-            kind.startswith("request.") and status in {
-                "review",
-                "completed",
-                "failed",
-                "cancelled",
-            }
-        ) or bool(card.get("blocked")) or (
-            kind.startswith("request.") and status == "needs_rework"
-        )
-        if self._reply_too_soon(session_id) and not milestone_outcome:
-            self._defer_reply(
-                session_id,
-                signal=signal,
-                card=card,
-                context=context,
-                event_row=event_row,
-                reason=f"reply interval for {kind}",
-            )
-            return
-        # A conversation nobody has touched in a day still gets the card, but not
-        # a turn. A blocked request is the exception: it is the one outcome that
-        # cannot wait for the person to come back, because nothing else will
-        # move it.
-        if (
-            _stale_beyond_age_hours(session.get("last_message_at"))
-            and not card.get("blocked")
-        ):
-            logger.info(
-                "Subagent report for session %s: conversation idle beyond %sh, "
-                "card only (the person sees it when they return)",
-                session_id,
-                REPLY_MAX_AGE_HOURS,
-            )
-            return
 
-        model = session.get("model")
-        if not model:
-            logger.info(
-                "Subagent report for session %s: no model on the session, card only",
-                session_id,
-            )
-            return
-        user_id = session.get("user_id")
-        if not user_id:
-            logger.info(
-                "Subagent report for session %s: no session owner, card only",
-                session_id,
-            )
-            return
-
-        from lucent.api.routers.chat import _can_user_access_model
-        from lucent.llm import get_engine_for_model
-        from lucent.settings import chat_timeout_seconds
-
-        pool = await _get_pool()
-        user_context = {"id": user_id, "organization_id": org_id}
-        try:
-            if not await _can_user_access_model(user_context, pool, model):
-                logger.info(
-                    "Subagent report for session %s: model %s no longer accessible",
-                    session_id,
-                    model,
-                )
-                return
-        except Exception:
-            # The access check itself failed — that is not evidence the model is
-            # unavailable, so defer rather than silently dropping the reply.
-            logger.warning(
-                "Subagent report for session %s: model access check failed; "
-                "deferring the reply",
-                session_id,
-                exc_info=True,
-            )
-            self._defer_reply(
-                session_id,
-                signal=signal,
-                card=card,
-                context=context,
-                event_row=event_row,
-                reason="model access check failed",
-            )
-            return
-
-        repo = LLMSessionRepository(pool)
-        try:
-            # Same replay the chat path uses: recent context plus the tool
-            # results that produced it. A report generated from narration alone
-            # is how confidently wrong summaries happen. Sized by the report
-            # model's own window rather than a fixed row count.
-            history = await repo.replay_messages(
-                session_id,
-                org_id,
-                user_id=user_id,
-                max_chars=replay_char_budget(await self._context_window_for(model, org_id)),
-            )
-        except Exception:
-            # Without history the reply loses conversational continuity but can
-            # still report the result, which is the point. Log it so a persistent
-            # history failure is visible rather than merely degraded.
-            logger.warning(
-                "Subagent report for session %s: could not load history; "
-                "replying without it",
-                session_id,
-                exc_info=True,
-            )
-            history = []
+        from lucent.db.session_inbox import SessionInboxRepository
 
         try:
-            reply_timeout = chat_timeout_seconds(organization_id=org_id)
-        except Exception:
-            logger.debug("Could not resolve chat timeout; using default", exc_info=True)
-            reply_timeout = REPLY_TIMEOUT_SECONDS
-
-        system_prompt = await self._build_system_message(session, org_id, card)
-        engine = get_engine_for_model(model)
-        await _acquire_session_lock(session_id, org_id)
-        try:
-            result = await engine.run_session(
-                model=model,
-                system_message=system_prompt,
-                # The reported content is the *prompt*, not a trailing appendix
-                # on the system message. Sending only the headline left the
-                # actual result at the far end of a long system prompt, and the
-                # reply reliably reported "the report came back empty" while the
-                # card body carried the full output.
-                prompt=(
-                    f"{card['headline']}\n\n"
-                    f"{card.get('body') or ''}"
-                    + (
-                        "\n\n--- INSTRUCTIONS FOR YOU (do not quote this section) ---\n"
-                        f"{card['guidance']}"
-                        if card.get("guidance")
-                        else ""
-                    )
-                ).strip(),
-                mcp_config={},
-                timeout=reply_timeout,
-                # No tools: an unattended turn must not be able to act.
-                message_history=[
-                    {"role": m["role"], "content": m["content"]} for m in history
-                ],
-                # Never resume: this reply is not part of the provider history.
-                provider_session_id=None,
-                resume=False,
-                approve_permissions=False,
-                audit_context={
-                    "source": "chat.subagent_report",
-                    "organization_id": org_id,
-                    "user_id": user_id,
-                    "session_id": session_id,
-                    "model": model,
-                    "engine": engine.name,
-                },
-            )
-        except Exception:
-            logger.warning(
-                "Subagent report reply failed for session %s; will retry",
+            await SessionInboxRepository(await _get_pool()).enqueue(
                 session_id,
-                exc_info=True,
-            )
-            self._defer_reply(
-                session_id,
-                signal=signal,
-                card=card,
-                context=context,
-                event_row=event_row,
-                reason="reply turn failed",
-            )
-            return
-        finally:
-            await _release_session_lock(session_id, org_id)
-
-        reply = _clip(result, REPLY_MAX_CHARS)
-        if not reply:
-            # An empty completion is usually a transient engine hiccup, not a
-            # verdict. Retry rather than silently leaving the card unanswered.
-            self._defer_reply(
-                session_id,
-                signal=signal,
-                card=card,
-                context=context,
-                event_row=event_row,
-                reason="reply turn returned nothing",
-            )
-            return
-        # One turn id stitches the card and the reply into a single unit: the
-        # transcript renders the card inside the reply's row, and a reload shows
-        # the same pairing the stream produced.
-        report_turn_id = str(uuid4())
-        try:
-            message = await repo.add_message(
-                session_id,
-                role="assistant",
-                content=reply,
-                org_id=org_id,
-                user_id=user_id,
-                turn_id=report_turn_id,
+                organization_id=org_id,
+                user_id=session.get("user_id"),
+                kind="system",
+                source="chat.subagent_report",
+                content=_report_input_text(signal, card),
                 metadata={
-                    "kind": REPORT_REPLY_KIND,
-                    "report_event_id": str(event_row.get("id") or ""),
+                    "surface": "chat",
                     "report_kind": signal["kind"],
                     "request_id": signal["request_id"],
+                    "task_id": signal.get("task_id"),
+                    "headline": card.get("headline") or "",
+                    "guidance": card.get("guidance") or "",
                 },
+                # The burst identity is the same key the card de-duplicates on,
+                # so the transcript and the continuation always agree: one card
+                # per distinct outcome, and one turn per card.
+                dedupe_key=_report_dedupe_key(signal, card),
             )
         except Exception:
             logger.warning(
-                "Failed to persist subagent report reply for session %s",
+                "Could not queue the report turn for session %s; card is durable",
                 session_id,
                 exc_info=True,
             )
             return
-        self._last_reply_at[session_id] = asyncio.get_running_loop().time()
-        message_id = message.get("id")
-        if message_id and event_row.get("id"):
-            try:
-                async with scoped_acquire(organization_id=org_id) as conn:
-                    await conn.execute(
-                        """UPDATE llm_session_events
-                           SET message_id = $2, turn_id = $3
-                           WHERE id = $1
-                             AND session_id = $4
-                             AND event_type = $5""",
-                        _as_uuid(event_row["id"]),
-                        _as_uuid(message_id),
-                        _as_uuid(report_turn_id),
-                        _as_uuid(session_id),
-                        REPORT_EVENT_TYPE,
-                    )
-            except Exception:
-                pass
+        # Kick the drain directly: the enqueuing process may be the same one
+        # that owns the executor, and a conversation sitting idle would
+        # otherwise wait for an unrelated turn to finish before continuing.
+        try:
+            from lucent.services.chat_turns import chat_turn_executor
 
-    async def _build_system_message(
-        self, session: dict[str, Any], org_id: str, card: dict[str, Any]
-    ) -> str:
-        """Compose the report turn's system prompt from the session's own agent."""
-        parts: list[str] = []
-        agent_id = session.get("agent_definition_id")
-        if agent_id:
-            try:
-                from lucent.db.definitions import DefinitionRepository
+            await chat_turn_executor.drain_session(
+                session_id,
+                organization_id=org_id,
+                user_id=session.get("user_id"),
+                pool=await _get_pool(),
+            )
+        except Exception:
+            logger.debug("Could not kick the inbox drain", exc_info=True)
 
-                agent = await DefinitionRepository(await _get_pool()).get_agent(
-                    agent_id, org_id
-                )
-                if agent and agent.get("content"):
-                    parts.append(agent["content"])
-            except Exception:
-                logger.debug("Could not load agent content for report turn", exc_info=True)
-        # The reported content rides in the *prompt* (see run_session above), so
-        # the system message carries only the instructions. Appending the body
-        # here as well would duplicate it and push it behind a long agent
-        # definition, where it went unread.
-        parts.append(REPORT_SYSTEM_PREAMBLE)
-        return "\n\n".join(parts)
 
-    # -- concurrency helpers -------------------------------------------
 
-    @staticmethod
-    def _awaiting_user_turn(session_id: str) -> bool:
-        from lucent.api.routers.chat import active_chat_turn_count
+def _report_dedupe_key(signal: dict[str, Any], card: dict[str, Any]) -> str:
+    """Identity of one reported outcome, shared by the card and the queue row.
 
-        return active_chat_turn_count(session_id) > 0
+    ``pg_notify`` is at-least-once by nature and the catch-up sweep re-derives
+    the same outcomes from durable state, so the same completion can be handled
+    two or three times. Both the card and the inbox row key off this value, which
+    is what keeps a replay from adding a second card *or* a second turn.
+    """
+    key = str(card.get("dedupe_key") or "").strip()
+    if key:
+        return key
+    return f"{signal.get('request_id') or ''}:{signal.get('kind') or ''}"
 
-    @staticmethod
-    async def _wait_for_user_turn(session_id: str) -> bool:
-        from lucent.api.routers.chat import active_chat_turn_count
 
-        deadline = asyncio.get_running_loop().time() + REPLY_TURN_WAIT_SECONDS
-        while asyncio.get_running_loop().time() < deadline:
-            await asyncio.sleep(1.0)
-            if active_chat_turn_count(session_id) == 0:
-                return True
-        return False
+def _report_input_text(signal: dict[str, Any], card: dict[str, Any]) -> str:
+    """The message text a background outcome contributes to the conversation.
 
-    def _reply_too_soon(self, session_id: str) -> bool:
-        last = self._last_reply_at.get(session_id)
-        if last is None:
-            return False
-        elapsed = asyncio.get_running_loop().time() - last
-        return elapsed < REPLY_MIN_INTERVAL_SECONDS
+    Written as an observation, never as an instruction: the model must read it
+    as "this is what happened", not as the person granting new authority. It
+    names the outcome and what it produced so the agent can decide whether to
+    act on it.
+
+    The prompt used to be the *card* body, which read like a status report to a
+    human. A continuation turn needs the agent's own framing: what settled, and
+    what it now owns.
+    """
+    kind = str(signal.get("kind") or "")
+    headline = str(card.get("headline") or "").strip()
+    body = str(card.get("body") or "").strip()
+    status = kind.split(".", 1)[1] if "." in kind else kind
+    subject = "request" if kind.startswith("request.") else "task"
+    lines = [
+        f"[background event] The {subject} this conversation delegated has moved "
+        f"to '{status}'.",
+    ]
+    if headline:
+        lines.append(headline)
+    if body:
+        lines.append(body)
+    guidance = str(card.get("guidance") or "").strip()
+    if guidance:
+        lines.extend([
+            "",
+            "What this means for you:",
+            guidance,
+        ])
+    lines.extend([
+        "",
+        "This is an automated event, not a message from the person. Continue the "
+        "work if there is work to do; if you need a decision only they can make, "
+        "ask them with `ask_user`.",
+    ])
+    return "\n".join(line for line in lines if line is not None).strip()
 
 
 def _severity_for(status: str) -> str:
@@ -1576,52 +1153,6 @@ async def _get_pool():
     from lucent.db import get_pool
 
     return await get_pool()
-
-
-async def _acquire_session_lock(session_id: str, org_id: str) -> None:
-    """Cross-replica mutual exclusion for one session's report turn."""
-    from lucent.db.pool import scoped_acquire
-
-    try:
-        async with scoped_acquire(organization_id=org_id) as conn:
-            await conn.execute(
-                "SELECT pg_advisory_lock($1, hashtext($2)::int)",
-                SUBAGENT_REPORT_LOCK_NAMESPACE,
-                session_id,
-            )
-    except Exception:
-        logger.debug("Could not acquire report session lock", exc_info=True)
-
-
-async def _release_session_lock(session_id: str, org_id: str) -> None:
-    from lucent.db.pool import scoped_acquire
-
-    try:
-        async with scoped_acquire(organization_id=org_id) as conn:
-            await conn.execute(
-                "SELECT pg_advisory_unlock($1, hashtext($2)::int)",
-                SUBAGENT_REPORT_LOCK_NAMESPACE,
-                session_id,
-            )
-    except Exception:
-        logger.debug("Could not release report session lock", exc_info=True)
-
-
-def _stale_beyond_age_hours(last_message_at: Any) -> bool:
-    if not last_message_at:
-        return False
-    from datetime import datetime, timezone
-
-    try:
-        stamp = last_message_at
-        if not isinstance(stamp, datetime):
-            stamp = datetime.fromisoformat(str(stamp))
-        if stamp.tzinfo is None:
-            stamp = stamp.replace(tzinfo=timezone.utc)
-    except (TypeError, ValueError):
-        return False
-    age_hours = (datetime.now(timezone.utc) - stamp).total_seconds() / 3600.0
-    return age_hours > REPLY_MAX_AGE_HOURS
 
 
 subagent_report_service = SubagentReportService()

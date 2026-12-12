@@ -61,6 +61,7 @@ from lucent.db.projects import ProjectRepository, get_authorized_projects_pool
 from lucent.db.reviews import ReviewRepository
 from lucent.db.runtime_settings import RuntimeSettingsRepository
 from lucent.db.secrets import SecretMigrationRepository, SecretRepository
+from lucent.db.session_inbox import SessionInboxRepository
 from lucent.db.token_usage import TokenUsageRepository
 from lucent.db.token_quota import TokenQuotaRepository
 from lucent.db.tool_audit import ToolAuditRepository
@@ -74,6 +75,7 @@ __all__ = [
     "close_db",
     # Repositories
     "MemoryRepository",
+    "SessionInboxRepository",
     "TokenUsageRepository",
     "TokenQuotaRepository",
     "ContentShrinkError",
