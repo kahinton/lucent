@@ -3,10 +3,11 @@
 C  get_request_details must echo the received id on the not-found path so an
    invented value is distinguishable from an out-of-scope one; the malformed
    branch already raises a self-describing ToolError.
-D  get_skill_definition must distinguish nonexistent from ungranted: a
-   nonexistent id is a not-found shape, an existing-but-ungranted one keeps the
-   403 refusal, and a malformed id is described as malformed. Existence of a
-   definition the caller cannot read is never disclosed.
+D  get_skill_definition and get_hook_definition must distinguish nonexistent
+   from ungranted: a nonexistent id is a not-found shape, an existing-but-
+   ungranted one keeps the 403 refusal, and a malformed id is described as
+   malformed. Existence of a definition the caller cannot read is never
+   disclosed.
 
 No database: context, repository and capability-gate seams are monkeypatched.
 """
@@ -22,6 +23,11 @@ from lucent.tools import requests as requests_mod
 
 _GATE_MESSAGE = (
     "This skill is not available in the current agent: it is not approved for "
+    "this user. Approve it on the agent's page under Definitions, then retry."
+)
+
+_HOOK_GATE_MESSAGE = (
+    "This hook is not available in the current agent: it is not approved for "
     "this user. Approve it on the agent's page under Definitions, then retry."
 )
 
@@ -197,3 +203,86 @@ async def test_get_skill_definition_granted_returns_definition(
     body = json.loads(await get_skill_definition(sid))
 
     assert body == skill
+
+
+# ----------------------------------------------------- D': hook definitions
+
+@pytest.fixture
+def get_hook_definition():
+    return _registered(definitions_mod, "register_definition_tools")[
+        "get_hook_definition"
+    ]
+
+
+def _patch_hook_context(monkeypatch):
+    async def _ctx():
+        return (uuid4(), uuid4(), "owner", None, None)
+
+    monkeypatch.setattr(definitions_mod, "_get_current_user_context", _ctx)
+
+
+async def test_get_hook_definition_malformed_id(monkeypatch, get_hook_definition):
+    """A non-UUID is described as malformed, never as an approval state."""
+    _patch_hook_context(monkeypatch)
+
+    async def _lookup(*args, **kwargs):
+        return None
+
+    async def _gate(**kwargs):
+        return None
+
+    monkeypatch.setattr(definitions_mod, "_usage_get_definition_by_id", _lookup)
+    monkeypatch.setattr(definitions_mod, "_capability_gate_error", _gate)
+
+    body = json.loads(await get_hook_definition("not-a-uuid"))
+
+    assert "not-a-uuid" in body["error"]
+    assert "must be a UUID" in body["error"]
+    assert "approved" not in body["error"].lower()
+
+
+async def test_get_hook_definition_nonexistent_is_not_found(
+    monkeypatch, get_hook_definition
+):
+    """Nonexistent id is not-found shaped with the id echoed; gate runs after.
+
+    The gate is stubbed to return the real 403 message — the pre-fix code
+    calls it first and returns 403, which this test rejects.
+    """
+    _patch_hook_context(monkeypatch)
+
+    async def _lookup(*args, **kwargs):
+        return None
+
+    async def _gate(**kwargs):
+        return _HOOK_GATE_MESSAGE
+
+    monkeypatch.setattr(definitions_mod, "_usage_get_definition_by_id", _lookup)
+    monkeypatch.setattr(definitions_mod, "_capability_gate_error", _gate)
+
+    hid = str(uuid4())
+    body = json.loads(await get_hook_definition(hid))
+
+    assert body == {"error": "Hook not found", "hook_id": hid}
+    assert "approved for this user" not in body["error"]
+
+
+async def test_get_hook_definition_ungranted_existing_refused(
+    monkeypatch, get_hook_definition
+):
+    """An existing-but-ungranted hook keeps the 403 refusal body unchanged."""
+    _patch_hook_context(monkeypatch)
+    hid = str(uuid4())
+
+    async def _lookup(*args, **kwargs):
+        return {"id": hid, "name": "readable-but-ungranted"}
+
+    async def _gate(**kwargs):
+        return _HOOK_GATE_MESSAGE
+
+    monkeypatch.setattr(definitions_mod, "_usage_get_definition_by_id", _lookup)
+    monkeypatch.setattr(definitions_mod, "_capability_gate_error", _gate)
+
+    body = json.loads(await get_hook_definition(hid))
+
+    assert body == {"error": _HOOK_GATE_MESSAGE, "code": 403}

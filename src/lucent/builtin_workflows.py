@@ -488,8 +488,8 @@ _LEARNING_EXTRACTION_GATE_SCRIPT = (
     '    include set; the parts of the live predicate the tool cannot express\n'
     '    (NOT ``lesson-extracted``, NOT heartbeat/state/telemetry, lifecycle\n'
     '    ``active``, ``updated_at >= since``) are applied here.\n'
-    '  * ``analyze_tool_failure_patterns(since_days=14, min_failures=3)`` counts\n'
-    '    repeated failure groups from the operational audit log.\n'
+    '  * ``analyze_tool_failure_patterns(since_days=14, min_failures=3, limit=100)``\n'
+    '    counts repeated failure groups from the operational audit log.\n'
     '\n'
     'Predicate source: ``src/lucent/db/schedules.py:learning_extraction_has_work``.\n'
     '\n'
@@ -946,7 +946,8 @@ _LEARNING_EXTRACTION_GATE = BuiltinGateDefinition(
         "search_memories through memories whose tags intersect the learning set "
         "(excluding lesson-extracted/heartbeat/state/telemetry client-side, "
         "lifecycle active, updated_at >= since) and counts "
-        "analyze_tool_failure_patterns(since_days=14, min_failures=3) groups. Emits "
+        "analyze_tool_failure_patterns(since_days=14, min_failures=3, limit=100) "
+        "groups. Emits "
         "has_work and the shared flow gate short-circuits the remaining sequence "
         "when it is false. Any token/network/parse failure fails OPEN "
         "(has_work=true, source=fetch_error, verbatim error)."

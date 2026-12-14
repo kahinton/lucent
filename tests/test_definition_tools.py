@@ -17,6 +17,7 @@ import pytest_asyncio
 from mcp.server import MCPServer as FastMCP
 
 from lucent.auth import set_current_user
+from lucent.db import UserRepository
 from lucent.db.definitions import DefinitionRepository
 from lucent.tools.definitions import register_definition_tools
 
@@ -1076,3 +1077,156 @@ class TestUpdateMcpServerDefinition:
             {"server_id": "00000000-0000-0000-0000-000000000000", "description": "x"},
         )
         assert "error" in result
+
+
+# ============================================================================
+# Rejected definitions are the organization's proposal audit trail
+# ============================================================================
+
+
+async def _rejected_skill(repo, org_id: str, name: str, owner_id: str) -> dict:
+    """Create a proposed skill and reject it, leaving an audit-trail row."""
+    created = await repo.create_skill(
+        name=name,
+        description="",
+        content=f"# {name}",
+        org_id=org_id,
+        created_by=owner_id,
+        status="proposed",
+        owner_user_id=owner_id,
+    )
+    rejected = await repo.reject_skill(
+        created["id"], org_id, owner_id, reason="duplicate of an existing rule"
+    )
+    assert rejected is not None and rejected["status"] == "rejected"
+    return rejected
+
+
+class TestListRejectedDefinitions:
+    """The clearance-for-use gate hid every rejection someone else proposed.
+
+    A rejected definition can never be used, so it is audit data, not a
+    capability: the kind-specific list tool with status='rejected' is the
+    documented way to check whether a subject was already rejected. That
+    check must see the whole organization's rejections, not only the
+    caller's own.
+    """
+
+    @pytest.mark.asyncio
+    async def test_rejected_returns_rows_owned_by_other_users(
+        self, mcp, auth_user, repo, db_pool, clean_test_data
+    ):
+        org_id = str(auth_user["organization_id"])
+        other = await UserRepository(db_pool).create(
+            external_id=f"{clean_test_data}other",
+            provider="local",
+            organization_id=auth_user["organization_id"],
+            email=f"{clean_test_data}other@test.com",
+            display_name="Other User",
+        )
+
+        own = await _rejected_skill(repo, org_id, "own-rejected", str(auth_user["id"]))
+        foreign = await _rejected_skill(repo, org_id, "foreign-rejected", str(other["id"]))
+
+        result = await _call(
+            mcp, "list_skill_definitions", {"status": "rejected", "limit": 100}
+        )
+        ids = {item["id"] for item in result["items"]}
+        assert str(own["id"]) in ids
+        assert str(foreign["id"]) in ids
+        # The reason is the whole point of the audit read.
+        foreign_item = next(i for i in result["items"] if i["id"] == str(foreign["id"]))
+        assert foreign_item["rejection_reason"] == "duplicate of an existing rule"
+
+    @pytest.mark.asyncio
+    async def test_rejected_total_matches_direct_count(
+        self, mcp, auth_user, repo, db_pool, clean_test_data
+    ):
+        org_id = str(auth_user["organization_id"])
+        other = await UserRepository(db_pool).create(
+            external_id=f"{clean_test_data}other2",
+            provider="local",
+            organization_id=auth_user["organization_id"],
+            email=f"{clean_test_data}other2@test.com",
+            display_name="Other User 2",
+        )
+        await _rejected_skill(repo, org_id, "count-own", str(auth_user["id"]))
+        await _rejected_skill(repo, org_id, "count-foreign", str(other["id"]))
+
+        direct = await db_pool.fetchval(
+            "SELECT count(*) FROM skill_definitions "
+            "WHERE organization_id = $1 AND status = 'rejected'",
+            auth_user["organization_id"],
+        )
+        result = await _call(
+            mcp, "list_skill_definitions", {"status": "rejected", "limit": 100}
+        )
+        assert result["total_count"] == direct
+
+    @pytest.mark.asyncio
+    async def test_rejected_pagination_covers_every_row_once(
+        self, mcp, auth_user, repo, db_pool, clean_test_data
+    ):
+        org_id = str(auth_user["organization_id"])
+        other = await UserRepository(db_pool).create(
+            external_id=f"{clean_test_data}other3",
+            provider="local",
+            organization_id=auth_user["organization_id"],
+            email=f"{clean_test_data}other3@test.com",
+            display_name="Other User 3",
+        )
+        owners = [str(auth_user["id"]), str(other["id"])]
+        created_ids = set()
+        for index in range(5):
+            row = await _rejected_skill(
+                repo, org_id, f"paged-rejected-{index}", owners[index % 2]
+            )
+            created_ids.add(str(row["id"]))
+
+        seen: list[str] = []
+        offset = 0
+        while True:
+            page = await _call(
+                mcp,
+                "list_skill_definitions",
+                {"status": "rejected", "limit": 2, "offset": offset},
+            )
+            assert page["total_count"] == len(created_ids)
+            seen.extend(item["id"] for item in page["items"])
+            if not page["has_more"]:
+                break
+            offset += 2
+
+        assert len(seen) == len(set(seen)), "a page repeated a row"
+        assert set(seen) == created_ids, "pagination skipped a rejected row"
+
+    @pytest.mark.asyncio
+    async def test_rejected_agent_definitions_also_org_wide(
+        self, mcp, auth_user, repo, db_pool, clean_test_data
+    ):
+        """The same dispatcher serves every kind, so agents behave alike."""
+        org_id = str(auth_user["organization_id"])
+        other = await UserRepository(db_pool).create(
+            external_id=f"{clean_test_data}other4",
+            provider="local",
+            organization_id=auth_user["organization_id"],
+            email=f"{clean_test_data}other4@test.com",
+            display_name="Other User 4",
+        )
+        created = await repo.create_agent(
+            name="foreign-rejected-agent",
+            description="",
+            content="# Agent",
+            org_id=org_id,
+            created_by=str(other["id"]),
+            status="proposed",
+            owner_user_id=str(other["id"]),
+        )
+        rejected = await repo.reject_agent(
+            created["id"], org_id, str(other["id"]), reason="not needed"
+        )
+        assert rejected is not None
+
+        result = await _call(mcp, "list_agent_definitions", {"status": "rejected"})
+        ids = {item["id"] for item in result["items"]}
+        assert str(created["id"]) in ids

@@ -4127,6 +4127,79 @@ class DefinitionRepository:
             "has_more": offset + len(rows) < total_count,
         }
 
+    # ── Rejected-proposal audit trail ─────────────────────────────────────
+
+    # Rejected definitions are the organization's proposal audit trail, not
+    # usable capabilities. A rejected row can never be used, so the
+    # clearance-for-use gate is the wrong one for it: the documented way to
+    # check whether a subject was already rejected is the kind-specific list
+    # tool with status='rejected' (see list_proposals), and the
+    # proposal-create path already reads rejected rows org-wide for
+    # suppression (_decide_proposal_attempt). This listing mirrors that read.
+    _REJECTED_AUDIT_TABLES = {
+        "agents": ("agent_definitions", "a"),
+        "skills": ("skill_definitions", "s"),
+        "mcp_servers": ("mcp_server_configs", "ms"),
+        "hooks": ("hook_definitions", "h"),
+        "managed_tools": ("managed_tool_definitions", "mt"),
+    }
+
+    async def list_rejected_definitions(
+        self,
+        kind: str,
+        org_id: str,
+        *,
+        search: str | None = None,
+        limit: int = 25,
+        offset: int = 0,
+    ) -> dict:
+        """List rejected definitions org-wide — the proposal audit trail.
+
+        No per-requester ACL: a rejection must stay discoverable by anyone
+        who might re-propose the subject, not only by the user who proposed
+        it. Only the rejected lifecycle state is exposed here; usable
+        definitions still go through the clearance-driven listers.
+        """
+        table, alias = self._REJECTED_AUDIT_TABLES[kind]
+        if kind == "hooks":
+            normalizer = self._normalize_hook_row
+        elif kind == "managed_tools":
+            normalizer = self._normalize_tool_row
+        else:
+            normalizer = self._normalize_definition_row
+
+        params: list[Any] = [UUID(org_id)]
+        search_clause = ""
+        term = (search or "").strip()
+        # Only skills expose a searchable body through the tool.
+        if kind == "skills" and term:
+            params.append(f"%{term}%")
+            search_clause = (
+                f" AND ({alias}.name ILIKE ${len(params)} "
+                f"OR {alias}.description ILIKE ${len(params)} "
+                f"OR {alias}.content ILIKE ${len(params)})"
+            )
+        where = (
+            f"{alias}.organization_id = $1 "
+            f"AND {alias}.status = 'rejected'{search_clause}"
+        )
+        count_query = f"SELECT COUNT(*) AS total FROM {table} {alias} WHERE {where}"
+        query = (
+            f"SELECT {alias}.* FROM {table} {alias} WHERE {where} "
+            f"ORDER BY {alias}.name LIMIT ${len(params) + 1} OFFSET ${len(params) + 2}"
+        )
+        async with scoped_acquire_on(self.pool, organization_id=org_id) as conn:
+            count_row = await conn.fetchrow(count_query, *params)
+            rows = await conn.fetch(query, *params, limit, offset)
+        total_count = count_row["total"] if count_row else 0
+        return {
+            "items": [normalizer(row) for row in rows],
+            "total_count": total_count,
+            "offset": offset,
+            "limit": limit,
+            "has_more": offset + len(rows) < total_count,
+        }
+
     async def _authorized_conn_fetchrow(self, query: str, *params: object):
         async with self.pool.acquire() as conn:
             return await conn.fetchrow(query, *params)

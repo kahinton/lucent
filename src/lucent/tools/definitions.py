@@ -83,7 +83,23 @@ async def _usage_list_definitions(
 
     User contexts get default-deny clearance reads; unscoped daemon contexts
     keep the legacy org-shared listing.
+
+    Rejected rows are the exception: they are the organization's proposal
+    audit trail, not usable capabilities, and the clearance gate hid every
+    rejection proposed by someone other than the caller. That made the
+    documented "check status='rejected'" workflow blind to prior rejections
+    (the same read the proposal-create path already does org-wide).
     """
+    if status == "rejected":
+        repo = await _get_definition_repository()
+        return await repo.list_rejected_definitions(
+            kind,
+            org_id,
+            search=search,
+            limit=limit,
+            offset=offset,
+        )
+
     legacy_method, cleared_method = _USAGE_LISTERS[kind]
     kwargs: dict = {
         "status": status,
@@ -1711,6 +1727,36 @@ Returns: JSON with the hook details, or an error if not found."""
         if not org_id:
             return json.dumps({"error": "No organization context"})
 
+        # Reject a non-UUID before the lookup reaches the driver as a bare
+        # error. A value that is not a UUID cannot name a row, so this says
+        # "malformed" rather than implying anything about approval.
+        try:
+            UUID(str(hook_id))
+        except (TypeError, ValueError):
+            return json.dumps({
+                "error": (
+                    f"hook_id must be a UUID; got {hook_id!r}, which is not a "
+                    "valid UUID. The value is echoed exactly as received, so a "
+                    "truncated or invented id is visible here."
+                )
+            })
+
+        # Resolve before applying the consent gate: a nonexistent id must read
+        # as not-found instead of a false claim that the caller has not
+        # approved it. The usage lookup is clearance-driven, so a definition
+        # the caller cannot read resolves to nothing here — the not-found
+        # shape covers both, and another user's hook is never disclosed.
+        hook = await _usage_get_definition_by_id(
+            "hooks",
+            hook_id,
+            org_id=str(org_id),
+            user_id=str(user_id) if user_id else None,
+            role=role,
+            memory_scope=memory_scope,
+        )
+        if not hook:
+            return json.dumps({"error": "Hook not found", "hook_id": hook_id})
+
         gate_error = await _capability_gate_error(
             kind="hooks",
             resource_id=hook_id,
@@ -1722,16 +1768,6 @@ Returns: JSON with the hook details, or an error if not found."""
         if gate_error:
             return json.dumps({"error": gate_error, "code": 403})
 
-        hook = await _usage_get_definition_by_id(
-            "hooks",
-            hook_id,
-            org_id=str(org_id),
-            user_id=str(user_id) if user_id else None,
-            role=role,
-            memory_scope=memory_scope,
-        )
-        if not hook:
-            return json.dumps({"error": "Hook not found"})
         return json.dumps(hook, default=_serialize)
 
     @mcp.tool(
