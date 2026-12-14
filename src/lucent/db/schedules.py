@@ -339,6 +339,8 @@ def _default_workflow_action(
 def workflow_actions_for_schedule(sched: dict) -> list[dict]:
     """Return normalized task actions for a schedule/workflow row.
     """
+    from lucent.task_kinds import UnknownTaskKindError, resolve_task_kind
+
     actions = _json_array(sched.get("actions"))
     normalized: list[dict] = []
     for idx, raw in enumerate(actions):
@@ -355,7 +357,23 @@ def workflow_actions_for_schedule(sched: dict) -> list[dict]:
             or sched.get("description")
             or "Run this workflow action and record any user-visible outputs.",
         )
-        action.setdefault("agent_type", sched.get("agent_type") or "code")
+        # Only an agent-kind action owns an agent_type. Stamping the schedule's
+        # agent_type onto a script/decision/fusion action re-creates the field
+        # the kind does not have, which is how a script step came back reading
+        # as an agent ("lucent") everywhere downstream.
+        try:
+            action_kind = resolve_task_kind(
+                kind=action.get("task_kind"),
+                agent_type=action.get("agent_type"),
+                decision_config=action.get("decision_config"),
+                fusion_config=action.get("fusion_config"),
+            )
+        except UnknownTaskKindError:
+            # An unrecognized explicit kind must not break the read; fall back
+            # to the historical agent default.
+            action_kind = "agent"
+        if action_kind == "agent":
+            action.setdefault("agent_type", sched.get("agent_type") or "code")
         action.setdefault("sequence_order", idx)
         normalized.append(action)
 

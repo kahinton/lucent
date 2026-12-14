@@ -1150,7 +1150,10 @@ def _action_sequence(
             "action_type": "task",
             "task_kind": "script",
             "title": gate.title,
-            "agent_type": "lucent",
+            # No agent_type: a script step owns no agent. Stamping one here is
+            # what made a gate read as a "lucent" agent downstream, and it is
+            # the field migration 182 strips from rows already on disk. The
+            # catalog must not re-inject it on the next --refresh-actions.
             "sequence_order": 0,
             "sandbox_template_id": GATE_SANDBOX_TEMPLATE_ID,
             "execution_config": {

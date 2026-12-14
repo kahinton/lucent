@@ -7,6 +7,7 @@ from mcp.server import MCPServer as FastMCP
 
 from lucent.db.schedules import ScheduleRepository, webhook_secret_hash
 from lucent.tools.memories import _get_current_user_context
+from lucent.workflow_actions import normalize_workflow_action
 
 FALLBACK_WORKFLOW_AGENT_TYPES = {
     "assessment",
@@ -450,20 +451,16 @@ Generate one with: python -c "import secrets; print(secrets.token_urlsafe(24))\"
 
         repo = await _get_schedule_repository()
         if actions:
+            raw_actions = list(actions)
             normalized_actions = []
             for idx, action in enumerate(actions):
                 if not isinstance(action, dict):
                     return json.dumps({"error": f"actions_json[{idx}] must be an object"})
-                action = dict(action)
-                if "action_type" not in action and "type" in action:
-                    action["action_type"] = action.pop("type")
-                if "description" not in action:
-                    if "instructions" in action:
-                        action["description"] = action.pop("instructions")
-                    elif "prompt" in action:
-                        action["description"] = action.pop("prompt")
-                action.setdefault("action_type", "task")
-                action.setdefault("sequence_order", idx)
+                raw_output_contract = action.get("output_contract") or action.get("output_schema")
+                try:
+                    action = normalize_workflow_action(action, index=idx, strict=True)
+                except ValueError as exc:
+                    return json.dumps({"error": f"actions_json[{idx}]: {exc}"})
                 if action.get("action_type", "task") == "server_function":
                     return json.dumps(
                         {"error": "server_function actions are reserved for built-in workflows"}
@@ -505,7 +502,7 @@ Generate one with: python -c "import secrets; print(secrets.token_urlsafe(24))\"
                                 )
                             }
                         )
-                    if action.get("output_contract") or action.get("output_schema"):
+                    if raw_output_contract:
                         return json.dumps(
                             {
                                 "error": (
@@ -696,7 +693,7 @@ Generate one with: python -c "import secrets; print(secrets.token_urlsafe(24))\"
             org_id=str(org_id),
             schedule_type=schedule_type,
             description=description,
-            agent_type=(actions[0].get("agent_type", "code") if actions else "code"),
+            agent_type=(raw_actions[0].get("agent_type", "code") if raw_actions else "code"),
             cron_expression=cron_expression,
             interval_seconds=interval_seconds,
             created_by=str(user_id),
@@ -897,16 +894,10 @@ Returns: JSON with the updated workflow object."""
             for idx, action in enumerate(actions):
                 if not isinstance(action, dict):
                     return json.dumps({"error": f"actions_json[{idx}] must be an object"})
-                action = dict(action)
-                if "action_type" not in action and "type" in action:
-                    action["action_type"] = action.pop("type")
-                if "description" not in action:
-                    if "instructions" in action:
-                        action["description"] = action.pop("instructions")
-                    elif "prompt" in action:
-                        action["description"] = action.pop("prompt")
-                action.setdefault("action_type", "task")
-                action.setdefault("sequence_order", idx)
+                try:
+                    action = normalize_workflow_action(action, index=idx, strict=True)
+                except ValueError as exc:
+                    return json.dumps({"error": f"actions_json[{idx}]: {exc}"})
                 if action.get("action_type", "task") == "server_function":
                     return json.dumps(
                         {"error": "server_function actions are reserved for built-in workflows"}

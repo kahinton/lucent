@@ -10,6 +10,7 @@ from pydantic import BaseModel, Field
 from lucent.api.deps import AuthenticatedUser, get_pool
 from lucent.constants import REQUEST_SOURCE_SCHEDULE
 from lucent.rbac import Role
+from lucent.workflow_actions import normalize_workflow_action
 
 router = APIRouter(prefix="/schedules", tags=["schedules"])
 workflow_router = APIRouter(prefix="/workflows", tags=["workflows"])
@@ -1146,6 +1147,28 @@ def _validate_workflow_decision_actions(actions: list[dict]) -> None:
             )
 
 
+def _normalize_workflow_actions(actions: list[dict]) -> list[dict]:
+    """Reshape each action to exactly the fields its kind owns before storage.
+
+    ``schedules.actions`` is JSONB and every downstream reader trusts the
+    stored shape, so a REST-authored action must be normalized exactly like
+    one authored through MCP or the web UI. Without this a script action keeps
+    a stray ``agent_type`` and a ``user_interaction`` keeps task-execution
+    fields — the drift the normalizer exists to prevent.
+    """
+    normalized: list[dict] = []
+    for index, action in enumerate(actions):
+        if not isinstance(action, dict):
+            raise HTTPException(422, f"actions[{index}] must be an object")
+        try:
+            normalized.append(
+                normalize_workflow_action(action, index=index, strict=True)
+            )
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    return normalized
+
+
 def _validate_workflow_fusion_actions(actions: list[dict], *, org_id: str) -> None:
     """Authoring-time fusion validation for workflow actions.
 
@@ -1244,16 +1267,20 @@ async def create_schedule(
     elif body.reasoning_effort:
         raise HTTPException(422, "reasoning_effort requires model")
 
-    _validate_workflow_decision_actions(body.actions or [])
+    # Normalize first: the validators below read kinds and configs, and a
+    # field foreign to an action's kind must be gone before any of them can
+    # mistake it for the action's type.
+    actions = _normalize_workflow_actions(body.actions or [])
+    _validate_workflow_decision_actions(actions)
     _validate_workflow_fusion_actions(
-        body.actions or [], org_id=str(user.organization_id)
+        actions, org_id=str(user.organization_id)
     )
     # Kind requirements (script → approved template + custom_sandboxes
     # capability) are refused here, where the author can fix them, instead of
     # at fire time when the stored action expands.
     try:
         await validate_task_action_kinds(
-            body.actions or [],
+            actions,
             pool=pool,
             organization_id=str(user.organization_id),
             user_id=str(user.id),
@@ -1266,10 +1293,7 @@ async def create_schedule(
     # template must be cleared for the schedule creator.
     referenced_templates = [
         body.sandbox_template_id or None,
-        *[
-            action.get("sandbox_template_id") or None
-            for action in (body.actions or [])
-        ],
+        *[action.get("sandbox_template_id") or None for action in actions],
     ]
     referenced_templates = [tid for tid in referenced_templates if tid]
     if referenced_templates:
@@ -1322,7 +1346,7 @@ async def create_schedule(
         trigger_type=body.trigger_type,
         trigger_config=body.trigger_config,
         request_template=body.request_template,
-        actions=body.actions,
+        actions=actions,
         review_instructions=body.review_instructions,
         webhook_secret_hash=webhook_secret_hash(webhook_secret),
     )
@@ -1475,6 +1499,7 @@ async def update_schedule(
     elif effective_effort:
         raise HTTPException(422, "reasoning_effort requires model")
     if "actions" in fields:
+        fields["actions"] = _normalize_workflow_actions(fields["actions"])
         _validate_workflow_decision_actions(fields["actions"])
         _validate_workflow_fusion_actions(
             fields["actions"], org_id=str(user.organization_id)
@@ -1665,6 +1690,8 @@ async def create_workflow(
         )
     except ValueError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+    actions = _normalize_workflow_actions(actions)
 
     repo = ScheduleRepository(pool)
     return await repo.create_schedule(

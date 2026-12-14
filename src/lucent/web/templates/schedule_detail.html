@@ -1,10 +1,16 @@
 {% extends "base.html" %}
-{% from "partials/decision_config_editor.html" import decision_editor, decision_kind_toggle, decision_question_template %}
+{% from "partials/decision_config_editor.html" import decision_editor, decision_question_template %}
+{% from "partials/step_kind_editors.html" import step_kind_selector, script_config_editor, fusion_config_editor, interaction_config_editor %}
 
 {% block title %}{{ sched.title }} - Lucent{% endblock %}
 
 {% block content %}
 {% set base_path = base_path|default('/schedules') %}
+{# The step's kind, not its agent_type, names it. A script step keeps a legacy
+   agent_type in older rows and has no agent at all — reading agent_type is
+   what made a script gate display as "lucent". #}
+{% macro action_kind_of(action) %}{% if action.action_type == 'user_interaction' %}user_interaction{% elif action.action_type == 'server_function' %}server_function{% elif action.task_kind is defined and action.task_kind %}{{ action.task_kind }}{% elif (action.decision_config is defined and action.decision_config) or action.agent_type == 'decision-step' %}decision{% elif action.fusion_config is defined and action.fusion_config %}fusion{% else %}agent{% endif %}{% endmacro %}
+{% macro kind_label(kind) %}{{ {'agent': 'Agent', 'script': 'Script', 'decision': 'Decision', 'fusion': 'Fusion', 'user_interaction': 'Interaction', 'server_function': 'Server function'}.get(kind, kind|capitalize) }}{% endmacro %}
 <!-- Breadcrumb -->
 <div class="mb-4">
     <div class="flex items-center gap-2 text-sm text-gray-500">
@@ -30,8 +36,8 @@
         </div>
     </div>
     {% endif %}
-    <div class="flex items-start justify-between">
-        <div>
+    <div class="flex flex-wrap items-start justify-between gap-3">
+        <div class="min-w-0">
             <h1 class="text-2xl font-bold text-gray-900">{{ sched.title }}</h1>
             {% if sched.description %}
             <p class="text-sm text-gray-500 mt-1">{{ sched.description }}</p>
@@ -204,6 +210,8 @@
         {% set stage_state = namespace(previous=0) %}
         {% for action in sched.actions %}
         {% set action_stage = (action.sequence_order + 1) if action.sequence_order is defined else loop.index %}
+        {% set action_kind = action_kind_of(action) %}
+        {% set action_kind_label = kind_label(action_kind) %}
         {% if action.action_type == 'task' and action_stage > stage_state.previous + 1 %}
         {% for missing_stage in range(stage_state.previous + 1, action_stage) %}
         <div class="flex items-center gap-3 border-y border-dashed border-pink-200 bg-pink-50 px-5 py-3 text-sm text-pink-700">
@@ -216,7 +224,7 @@
             <div class="flex items-center gap-2 flex-wrap">
                 <span class="rounded-full bg-gray-100 px-2.5 py-1 text-xs font-medium text-gray-600">#{{ loop.index }}</span>
                 {% if action.action_type == 'task' %}<span class="rounded bg-primary-50 px-2 py-0.5 text-xs text-primary-700">Stage {{ action_stage }}</span>{% endif %}
-                <h3 class="text-sm font-semibold text-gray-900">{{ action.title or sched.title }}</h3>
+                <h3 class="text-sm font-semibold text-gray-900">{% if action_kind == 'server_function' %}{{ action.title or sched.title }}{% else %}{{ action_kind_label }}{% if action.title or sched.title %}: {{ action.title or sched.title }}{% endif %}{% endif %}</h3>
                 {% if action.action_type == 'server_function' %}
                 <span class="rounded bg-indigo-50 px-2 py-0.5 text-xs text-indigo-700">server function</span>
                 {% if action.function %}<span class="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600">{{ action.function }}</span>{% endif %}
@@ -225,9 +233,17 @@
                 <span class="rounded bg-gray-100 px-2 py-0.5 text-xs text-gray-600">{{ action.interaction_type or 'message' }}</span>
                 {% if action.requires_response %}<span class="rounded bg-pink-50 px-2 py-0.5 text-xs text-pink-700">waits for reply</span>{% endif %}
                 {% else %}
+                {% if action_kind == 'agent' %}
                 <span class="rounded bg-blue-50 px-2 py-0.5 text-xs text-blue-700">{{ action.agent_type or sched.agent_type }}</span>
+                {% elif action_kind == 'script' %}
+                <span class="rounded bg-amber-50 px-2 py-0.5 text-xs text-amber-700">Script</span>
+                {% elif action_kind == 'decision' %}
+                <span class="rounded bg-sky-50 px-2 py-0.5 text-xs text-sky-700">Decision</span>
+                {% elif action_kind == 'fusion' %}
+                <span class="rounded bg-violet-50 px-2 py-0.5 text-xs text-violet-700">Fusion</span>
+                {% endif %}
                 {% if action.model %}<span class="rounded bg-purple-50 px-2 py-0.5 text-xs text-purple-700">{{ action.model }}</span>{% endif %}
-                {% if (action.agent_type or '') == 'decision-step' and action.decision_config is defined and action.decision_config is mapping %}
+                {% if action_kind == 'decision' and action.decision_config is defined and action.decision_config is mapping %}
                 {% set dp = namespace(min='') %}
                 {% set dpol = (action.decision_config.threshold_policy if (action.decision_config.threshold_policy is defined and action.decision_config.threshold_policy is mapping) else {}) %}
                 {% set dpq = (dpol.questions if (dpol.questions is defined and dpol.questions is mapping) else {}) %}
@@ -256,6 +272,16 @@
             </div>
             {% endif %}
             {% if action.description %}<p class="mt-2 whitespace-pre-wrap text-sm text-gray-600">{{ action.description }}</p>{% endif %}
+            {% if action_kind == 'script' and action.execution_config is defined and action.execution_config is mapping and action.execution_config.script %}
+            {% set script_body = action.execution_config.script %}
+            <details class="mt-3 rounded-lg border border-amber-200 bg-amber-50/40">
+                <summary class="cursor-pointer px-3 py-2 text-xs font-medium text-amber-900">Script body · {{ script_body|length }} chars — read-only preview</summary>
+                <div class="border-t border-amber-200 px-3 py-2">
+                    <p class="mb-2 text-xs text-amber-800">Saved byte-for-byte. Edit the workflow to change it; this preview is not editable.</p>
+                    <pre class="max-h-96 overflow-y-auto overflow-x-hidden whitespace-pre-wrap break-words rounded bg-white p-3 font-mono text-[11px] leading-5 text-gray-800">{{ script_body }}</pre>
+                </div>
+            </details>
+            {% endif %}
         </div>
         {% if action.action_type == 'task' %}{% set stage_state.previous = action_stage %}{% endif %}
         {% endfor %}
@@ -434,10 +460,12 @@
                 </div>
                 <div id="workflow-steps" class="mt-4 space-y-3">
                     {% for action in task_actions %}
+                    {% set action_kind = action_kind_of(action) %}
                     {% set action_model = action.model if action.model is defined else sched.model %}
                     {% set action_reasoning = action.reasoning_effort if action.reasoning_effort is defined else sched.reasoning_effort %}
                     <div class="workflow-step rounded-lg border border-gray-200 bg-gray-50/60 p-4" data-reasoning-current="{{ action_reasoning or '' }}">
                         <input type="hidden" name="action_existing_json" value="{{ action | tojson | forceescape }}">
+                        <input type="hidden" name="action_payload_json" class="action-payload" value="">
                         <div class="mb-4 flex items-center justify-between gap-3">
                             <div class="flex items-center gap-2">
                                 <span class="step-number flex h-7 w-7 items-center justify-center rounded-full bg-primary-100 text-xs font-semibold text-primary-700">{{ loop.index }}</span>
@@ -449,34 +477,34 @@
                                 <button type="button" class="remove-workflow-step rounded-md p-1.5 text-red-500 hover:bg-red-50 hover:text-red-700" title="Remove step" aria-label="Remove step"><svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg></button>
                             </div>
                         </div>
-                        {{ decision_kind_toggle() }}
+                        {{ step_kind_selector(action_kind) }}
                         <div class="grid gap-4 lg:grid-cols-3">
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1">Task title</label>
-                                <input name="action_title" value="{{ action.title or '' }}" required class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
+                                <input data-field="title" name="action_title" value="{{ action.title or '' }}" required class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
                             </div>
-                            <div class="step-agent-only">
+                            <div data-show-for="agent">
                                 <label class="block text-sm font-medium text-gray-700 mb-1">Agent</label>
-                                <select name="action_agent_type" class="step-agent w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
+                                <select data-field="agent-type" name="action_agent_type" class="step-agent w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
                                     {% for agent in active_agents %}<option value="{{ agent.name }}" data-definition-id="{{ agent.id }}" {% if agent.name == action.agent_type %}selected{% endif %}>{{ agent.name }}</option>{% endfor %}
-                                    {% if action.agent_type not in active_agents | map(attribute='name') | list %}<option value="{{ action.agent_type }}" selected>{{ action.agent_type }} (not found)</option>{% endif %}
+                                    {% if action.agent_type and action.agent_type not in active_agents | map(attribute='name') | list %}<option value="{{ action.agent_type }}" selected>{{ action.agent_type }} (not found)</option>{% endif %}
                                 </select>
-                                <input type="hidden" name="action_agent_definition_id" value="{{ action.agent_definition_id or '' }}">
+                                <input type="hidden" data-field="agent-definition" name="action_agent_definition_id" value="{{ action.agent_definition_id or '' }}">
                             </div>
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1">Stage</label>
-                                <input name="action_stage" type="number" min="1" value="{{ (action.sequence_order + 1) if action.sequence_order is defined else loop.index }}" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
+                                <input data-field="stage" name="action_stage" type="number" min="1" value="{{ (action.sequence_order + 1) if action.sequence_order is defined else loop.index }}" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
                                 <p class="mt-1 text-xs text-gray-400">Tasks with the same stage run in parallel.</p>
                             </div>
                         </div>
-                        <div class="mt-4 step-agent-only">
-                            <label class="block text-sm font-medium text-gray-700 mb-1">Instructions</label>
-                            <textarea name="action_prompt" rows="4" required class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">{{ action.description or '' }}</textarea>
+                        <div class="mt-4">
+                            <label class="step-description-label block text-sm font-medium text-gray-700 mb-1">Instructions</label>
+                            <textarea data-field="prompt" name="action_prompt" rows="4" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">{{ action.description or '' }}</textarea>
                         </div>
-                        <div class="mt-4 grid gap-4 md:grid-cols-2">
+                        <div data-show-for="agent decision fusion" class="mt-4 grid gap-4 md:grid-cols-2">
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1 step-model-label">Model override</label>
-                                <select name="action_model" class="step-model w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
+                                <select data-field="model" name="action_model" class="step-model w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
                                     <option value="" data-reasoning-efforts="">Daemon default</option>
                                     {% for model in available_models %}<option value="{{ model.id }}" data-reasoning-efforts="{{ (model.reasoning_efforts or [])|join(',') }}" data-model-class="{{ model.model_class or 'language' }}" {% if model.id == action_model %}selected{% endif %}>{{ model.name }}</option>{% endfor %}
                                     {% if action_model and action_model not in available_models | map(attribute='id') | list %}<option value="{{ action_model }}" selected>{{ action_model }} (not found)</option>{% endif %}
@@ -484,30 +512,31 @@
                             </div>
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1">Reasoning effort</label>
-                                <select name="action_reasoning_effort" class="step-reasoning w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="">Provider default</option></select>
+                                <select data-field="reasoning" name="action_reasoning_effort" class="step-reasoning w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="">Provider default</option></select>
                             </div>
                         </div>
                         {% set sandbox_config = action.sandbox_config or {} %}
-                        <details class="mt-4 rounded-lg border border-gray-200 bg-white step-agent-only">
+                        <details data-show-for="agent script" class="mt-4 rounded-lg border border-gray-200 bg-white">
                             <summary class="cursor-pointer px-4 py-3 text-sm font-medium text-gray-700">Sandbox and runtime{% if action.sandbox_template_id or sandbox_config %}<span class="ml-2 text-xs font-normal text-primary-600">Configured</span>{% endif %}</summary>
                             <div class="space-y-4 border-t border-gray-200 p-4">
                                 <div class="grid gap-4 md:grid-cols-2">
                                     <div>
                                         <label class="block text-sm font-medium text-gray-700 mb-1">Sandbox template</label>
-                                        <select name="action_sandbox_template_id" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="">No template</option>{% for template in available_sandbox_templates %}<option value="{{ template.id }}" {% if template.id == (action.sandbox_template_id|string) %}selected{% endif %}>{{ template.name }}</option>{% endfor %}{% if action.sandbox_template_id and action.sandbox_template_id|string not in available_sandbox_templates | map(attribute='id') | list %}<option value="{{ action.sandbox_template_id }}" selected>{{ action.sandbox_template_id }} (not found)</option>{% endif %}</select>
+                                        <select data-field="sandbox-template" name="action_sandbox_template_id" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="">No template</option>{% for template in available_sandbox_templates %}<option value="{{ template.id }}" {% if template.id == (action.sandbox_template_id|string) %}selected{% endif %}>{{ template.name }}</option>{% endfor %}{% if action.sandbox_template_id and action.sandbox_template_id|string not in available_sandbox_templates | map(attribute='id') | list %}<option value="{{ action.sandbox_template_id }}" selected>{{ action.sandbox_template_id }} (not found)</option>{% endif %}</select>
+                                        <p class="mt-1 text-xs text-gray-400" data-required-for="script">Required for a script step.</p>
                                     </div>
-                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Timeout</label><input name="action_timeout_seconds" type="number" min="60" value="{{ sandbox_config.timeout_seconds or '' }}" placeholder="Template default" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"></div>
-                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Repository URL override</label><input name="action_repo_url" value="{{ sandbox_config.repo_url or '' }}" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"></div>
-                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Branch override</label><input name="action_branch" value="{{ sandbox_config.branch or '' }}" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"></div>
+                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Timeout</label><input data-field="timeout" name="action_timeout_seconds" type="number" min="60" value="{{ sandbox_config.timeout_seconds or '' }}" placeholder="Template default" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"></div>
+                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Repository URL override</label><input data-field="repo-url" name="action_repo_url" value="{{ sandbox_config.repo_url or '' }}" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"></div>
+                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Branch override</label><input data-field="branch" name="action_branch" value="{{ sandbox_config.branch or '' }}" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"></div>
                                 </div>
                                 <div class="grid gap-4 md:grid-cols-3">
-                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Output mode</label><select name="action_output_mode" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">{% for value, label in [('', 'None'), ('diff', 'Diff'), ('pr', 'Pull request'), ('review', 'Review'), ('commit', 'Commit')] %}<option value="{{ value }}" {% if sandbox_config.output_mode == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
-                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Reuse sandbox</label><select name="action_reuse_sandbox" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="false">No</option><option value="true" {% if sandbox_config.reuse_within_request %}selected{% endif %}>Within this request</option></select></div>
-                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Approve commit</label><select name="action_commit_approved" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="false">No</option><option value="true" {% if sandbox_config.commit_approved %}selected{% endif %}>Yes</option></select></div>
+                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Output mode</label><select data-field="output-mode" name="action_output_mode" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">{% for value, label in [('', 'None'), ('diff', 'Diff'), ('pr', 'Pull request'), ('review', 'Review'), ('commit', 'Commit')] %}<option value="{{ value }}" {% if sandbox_config.output_mode == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
+                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Reuse sandbox</label><select data-field="reuse-sandbox" name="action_reuse_sandbox" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="false">No</option><option value="true" {% if sandbox_config.reuse_within_request %}selected{% endif %}>Within this request</option></select></div>
+                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Approve commit</label><select data-field="commit-approved" name="action_commit_approved" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="false">No</option><option value="true" {% if sandbox_config.commit_approved %}selected{% endif %}>Yes</option></select></div>
                                 </div>
                                                                 <div>
                                                                         <label class="block text-sm font-medium text-gray-700 mb-1">Additional sandbox config JSON</label>
-                                                                        <textarea name="action_sandbox_config_json" rows="5" placeholder='{"image":"lucent-sandbox:base","setup_commands":["npm ci"],"env_vars":{"NODE_ENV":"test"}}' class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs">{{ sandbox_config | tojson(indent=2) if sandbox_config else '' }}</textarea>
+                                                                        <textarea data-field="sandbox-config-json" name="action_sandbox_config_json" rows="5" placeholder='{"image":"lucent-sandbox:base","setup_commands":["npm ci"],"env_vars":{"NODE_ENV":"test"}}' class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs">{{ sandbox_config | tojson(indent=2) if sandbox_config else '' }}</textarea>
                                                                         <p class="mt-1 text-xs text-gray-500">Advanced fields are merged with the controls above. Example:</p>
                                                                         <pre class="mt-2 overflow-x-auto border-l-2 border-gray-200 pl-3 text-[11px] leading-5 text-gray-500">{
     "image": "lucent-sandbox:base",
@@ -522,12 +551,12 @@
                             </div>
                         </details>
                         {% set output_contract = action.output_contract or {} %}
-                        <details class="mt-3 rounded-lg border border-gray-200 bg-white step-agent-only">
+                        <details data-show-for="agent script fusion" class="mt-3 rounded-lg border border-gray-200 bg-white">
                             <summary class="cursor-pointer px-4 py-3 text-sm font-medium text-gray-700">Structured output{% if output_contract %}<span class="ml-2 text-xs font-normal text-primary-600">Configured</span>{% endif %}</summary>
                             <div class="space-y-4 border-t border-gray-200 p-4">
                                                                 <div>
                                                                         <label class="block text-sm font-medium text-gray-700 mb-1">JSON Schema</label>
-                                                                        <textarea name="action_output_schema_json" rows="6" placeholder='{"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}}' class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs">{{ output_contract.json_schema | tojson(indent=2) if output_contract.json_schema else '' }}</textarea>
+                                                                        <textarea data-field="output-schema" name="action_output_schema_json" rows="6" placeholder='{"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}}' class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs">{{ output_contract.json_schema | tojson(indent=2) if output_contract.json_schema else '' }}</textarea>
                                                                         <p class="mt-1 text-xs text-gray-500">Describe the structured result the task must return. Example:</p>
                                                                         <pre class="mt-2 overflow-x-auto border-l-2 border-gray-200 pl-3 text-[11px] leading-5 text-gray-500">{
     "type": "object",
@@ -542,12 +571,15 @@
 }</pre>
                                                                 </div>
                                 <div class="grid gap-4 md:grid-cols-2">
-                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Validation failure</label><select name="action_output_failure" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">{% for value, label in [('fallback', 'Keep text fallback'), ('fail', 'Fail task'), ('retry_then_fallback', 'Retry, then fallback')] %}<option value="{{ value }}" {% if output_contract.on_failure == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
-                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Maximum retries</label><input name="action_output_retries" type="number" min="0" value="{{ output_contract.max_retries if output_contract.max_retries is defined else 1 }}" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"></div>
+                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Validation failure</label><select data-field="output-failure" name="action_output_failure" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">{% for value, label in [('fallback', 'Keep text fallback'), ('fail', 'Fail task'), ('retry_then_fallback', 'Retry, then fallback')] %}<option value="{{ value }}" {% if output_contract.on_failure == value %}selected{% endif %}>{{ label }}</option>{% endfor %}</select></div>
+                                    <div><label class="block text-sm font-medium text-gray-700 mb-1">Maximum retries</label><input data-field="output-retries" name="action_output_retries" type="number" min="0" value="{{ output_contract.max_retries if output_contract.max_retries is defined else 1 }}" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"></div>
                                 </div>
                             </div>
                         </details>
-                        {{ decision_editor(action, agent_type=action.agent_type or 'code') }}
+                        {{ script_config_editor(action) }}
+                        {{ fusion_config_editor(action) }}
+                        {{ interaction_config_editor(action) }}
+                        {{ decision_editor(action, kind=action_kind) }}
                     </div>
                     {% endfor %}
                 </div>
@@ -639,6 +671,8 @@ const seedModelOptions = (() => {
 })();
 const decisionOpts = {
     templateId: 'decision-question-template',
+    stepSelector: '.workflow-step',
+    kindSelector: '.step-kind-select',
     agentSelector: '.step-agent',
     modelSelector: '.step-model',
     modelOptionsSeed: seedModelOptions,
@@ -687,7 +721,7 @@ function wireWorkflowStep(step) {
     const syncAgentDefinition = () => {
         const selectedId = agent?.selectedOptions[0]?.dataset.definitionId;
         if (agentDefinition && selectedId) agentDefinition.value = selectedId;
-        if (window.lucentDecisionUI) window.lucentDecisionUI.syncDecision(step, decisionOpts);
+        if (window.lucentDecisionUI) window.lucentDecisionUI.syncStep(step, decisionOpts);
     };
     step.querySelector('.move-step-up')?.addEventListener('click', () => {
         const previous = step.previousElementSibling;
@@ -727,6 +761,18 @@ document.getElementById('add-workflow-step')?.addEventListener('click', () => {
     const step = source.cloneNode(true);
     step.dataset.reasoningCurrent = '';
     step.querySelector('input[name="action_existing_json"]').value = '{}';
+    const emptyPayload = step.querySelector('input[name="action_payload_json"]');
+    if (emptyPayload) emptyPayload.value = '';
+    const emptyKind = step.querySelector('.step-kind-select');
+    if (emptyKind) emptyKind.value = 'agent';
+    const emptyScriptBody = step.querySelector('[data-field="script-body"]');
+    if (emptyScriptBody) emptyScriptBody.value = '';
+    const emptyScriptAdvanced = step.querySelector('[data-field="script-advanced"]');
+    if (emptyScriptAdvanced) emptyScriptAdvanced.value = '';
+    const emptyScriptInterpreter = step.querySelector('[data-field="script-interpreter"]');
+    if (emptyScriptInterpreter) emptyScriptInterpreter.value = '';
+    const emptyFusion = step.querySelector('[data-field="fusion-config"]');
+    if (emptyFusion) emptyFusion.value = '';
     step.querySelector('input[name="action_agent_definition_id"]').value = '';
     step.querySelector('input[name="action_title"]').value = '';
     step.querySelector('textarea[name="action_prompt"]').value = '';
@@ -770,7 +816,7 @@ refreshWorkflowSteps();
                 <button type="submit" class="w-full rounded-md border border-pink-200 bg-pink-50 px-3 py-2 text-sm font-medium text-pink-800 hover:bg-pink-100">Share with organization</button>
             </form>
             {% if access_users | selectattr('id', 'ne', sched.created_by|string) | list %}
-            <form method="post" action="{{ base_path }}/{{ sched.id }}/access" class="flex gap-2">
+            <form method="post" action="{{ base_path }}/{{ sched.id }}/access" class="flex min-w-0 gap-2">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
                 <input type="hidden" name="grantee_type" value="user">
                 <select name="grantee_id" class="min-w-0 flex-1 rounded-md border border-gray-300 px-2 py-2 text-sm">

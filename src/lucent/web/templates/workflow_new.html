@@ -1,6 +1,7 @@
 {% extends "base.html" %}
 
-{% from "partials/decision_config_editor.html" import decision_editor, decision_kind_toggle, decision_question_template %}
+{% from "partials/decision_config_editor.html" import decision_editor, decision_question_template %}
+{% from "partials/step_kind_editors.html" import step_kind_selector, script_config_editor, fusion_config_editor, interaction_config_editor %}
 
 {% block title %}New Workflow - Lucent{% endblock %}
 
@@ -251,36 +252,37 @@
                         <button type="button" class="remove-action rounded-md p-1.5 text-red-500 hover:bg-red-50 hover:text-red-700" title="Remove step" aria-label="Remove step"><svg class="h-4 w-4" fill="none" viewBox="0 0 24 24" stroke-width="1.5" stroke="currentColor"><path stroke-linecap="round" stroke-linejoin="round" d="M6 18 18 6M6 6l12 12" /></svg></button>
                     </div>
                 </div>
-                {{ decision_kind_toggle() }}
+                {{ step_kind_selector('agent') }}
+                <input type="hidden" name="action_payload_json" class="action-payload" value="">
                 <div class="grid gap-4 lg:grid-cols-3">
                     <div>
                         <label class="block text-sm font-medium text-gray-700 mb-1">Task title</label>
-                        <input name="action_title" placeholder="e.g. Check dependencies" class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
+                        <input data-field="title" name="action_title" placeholder="e.g. Check dependencies" class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
                     </div>
-                    <div class="step-agent-only">
+                    <div data-show-for="agent">
                         <label class="block text-sm font-medium text-gray-700 mb-1">Agent</label>
-                        <select name="action_agent_type" class="action-agent w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
+                        <select data-field="agent-type" name="action_agent_type" class="action-agent w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
                             {% for agent in active_agents %}
                             <option value="{{ agent.name }}" data-definition-id="{{ agent.id }}" {% if agent.name == 'code' %}selected{% endif %}>{{ agent.name }}</option>
                             {% endfor %}
                             {% if active_agents|length == 0 %}<option value="code">code</option>{% endif %}
                         </select>
-                        <input type="hidden" name="action_agent_definition_id" value="">
+                        <input type="hidden" data-field="agent-definition" name="action_agent_definition_id" value="">
                     </div>
                     <div>
                         <label class="block text-sm font-medium text-gray-700 mb-1">Stage</label>
-                        <input name="action_stage" type="number" min="1" value="1" class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
+                        <input data-field="stage" name="action_stage" type="number" min="1" value="1" class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
                         <p class="mt-1 text-xs text-gray-400">Tasks with the same stage run in parallel.</p>
                     </div>
                 </div>
-                <div class="step-agent-only">
-                    <label class="block text-sm font-medium text-gray-700 mb-1">Instructions</label>
-                    <textarea name="action_prompt" rows="5" placeholder="Tell the task agent exactly what to do and what output to record." class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none"></textarea>
+                <div>
+                    <label class="step-description-label block text-sm font-medium text-gray-700 mb-1">Instructions</label>
+                    <textarea data-field="prompt" name="action_prompt" rows="5" placeholder="Tell the task agent exactly what to do and what output to record." class="w-full rounded-lg border border-gray-300 px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none"></textarea>
                 </div>
-                <div class="grid gap-4 md:grid-cols-2">
+                <div data-show-for="agent decision fusion" class="grid gap-4 md:grid-cols-2">
                     <div>
                         <label class="block text-sm font-medium text-gray-700 mb-1 step-model-label">Model override</label>
-                        <select name="action_model" class="action-model w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
+                        <select data-field="model" name="action_model" class="action-model w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">
                             <option value="" data-reasoning-efforts="">daemon default</option>
                             {% for model in available_models %}
                             <option value="{{ model.id }}" data-model-class="{{ model.model_class or 'language' }}" data-reasoning-efforts="{{ (model.reasoning_efforts or [])|join(',') }}">{{ model.name }} ({{ model.id }})</option>
@@ -289,40 +291,41 @@
                     </div>
                     <div>
                         <label class="block text-sm font-medium text-gray-700 mb-1">Reasoning effort</label>
-                        <select name="action_reasoning_effort" class="action-reasoning w-full rounded-lg border border-purple-200 bg-purple-50 px-3 py-2 text-sm focus:border-purple-500 focus:ring-2 focus:ring-purple-100 outline-none">
+                        <select data-field="reasoning" name="action_reasoning_effort" class="action-reasoning w-full rounded-lg border border-purple-200 bg-purple-50 px-3 py-2 text-sm focus:border-purple-500 focus:ring-2 focus:ring-purple-100 outline-none">
                             <option value="">provider default</option>
                         </select>
                     </div>
                 </div>
-                <details class="rounded-lg border border-gray-200 bg-gray-50 step-agent-only">
+                <details data-show-for="agent script" class="rounded-lg border border-gray-200 bg-gray-50">
                     <summary class="cursor-pointer px-4 py-3 text-sm font-medium text-gray-700">Sandbox and runtime</summary>
                     <div class="space-y-4 border-t border-gray-200 p-4">
                         <div class="grid gap-4 md:grid-cols-2">
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1">Sandbox template</label>
-                                <select name="action_sandbox_template_id" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="">No template</option>{% for template in available_sandbox_templates %}<option value="{{ template.id }}">{{ template.name }}</option>{% endfor %}</select>
+                                <select data-field="sandbox-template" name="action_sandbox_template_id" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="">No template</option>{% for template in available_sandbox_templates %}<option value="{{ template.id }}">{{ template.name }}</option>{% endfor %}</select>
+                                <p class="mt-1 text-xs text-gray-400" data-required-for="script">Required for a script step.</p>
                             </div>
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1">Timeout</label>
-                                <input name="action_timeout_seconds" type="number" min="60" placeholder="Template default" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
+                                <input data-field="timeout" name="action_timeout_seconds" type="number" min="60" placeholder="Template default" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
                             </div>
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1">Repository URL override</label>
-                                <input name="action_repo_url" placeholder="https://github.com/org/repo" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
+                                <input data-field="repo-url" name="action_repo_url" placeholder="https://github.com/org/repo" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
                             </div>
                             <div>
                                 <label class="block text-sm font-medium text-gray-700 mb-1">Branch override</label>
-                                <input name="action_branch" placeholder="main" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
+                                <input data-field="branch" name="action_branch" placeholder="main" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
                             </div>
                         </div>
                         <div class="grid gap-4 md:grid-cols-3">
-                            <div><label class="block text-sm font-medium text-gray-700 mb-1">Output mode</label><select name="action_output_mode" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="">None</option><option value="diff">Diff</option><option value="pr">Pull request</option><option value="review">Review</option><option value="commit">Commit</option></select></div>
-                            <div><label class="block text-sm font-medium text-gray-700 mb-1">Reuse sandbox</label><select name="action_reuse_sandbox" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="false">No</option><option value="true">Within this request</option></select></div>
-                            <div><label class="block text-sm font-medium text-gray-700 mb-1">Approve commit</label><select name="action_commit_approved" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="false">No</option><option value="true">Yes</option></select></div>
+                            <div><label class="block text-sm font-medium text-gray-700 mb-1">Output mode</label><select data-field="output-mode" name="action_output_mode" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="">None</option><option value="diff">Diff</option><option value="pr">Pull request</option><option value="review">Review</option><option value="commit">Commit</option></select></div>
+                            <div><label class="block text-sm font-medium text-gray-700 mb-1">Reuse sandbox</label><select data-field="reuse-sandbox" name="action_reuse_sandbox" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="false">No</option><option value="true">Within this request</option></select></div>
+                            <div><label class="block text-sm font-medium text-gray-700 mb-1">Approve commit</label><select data-field="commit-approved" name="action_commit_approved" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="false">No</option><option value="true">Yes</option></select></div>
                         </div>
                         <div>
                             <label class="block text-sm font-medium text-gray-700 mb-1">Additional sandbox config JSON</label>
-                                                        <textarea name="action_sandbox_config_json" rows="5" placeholder='{"image":"lucent-sandbox:base","setup_commands":["npm ci"],"env_vars":{"NODE_ENV":"test"}}' class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs"></textarea>
+                                                        <textarea data-field="sandbox-config-json" name="action_sandbox_config_json" rows="5" placeholder='{"image":"lucent-sandbox:base","setup_commands":["npm ci"],"env_vars":{"NODE_ENV":"test"}}' class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs"></textarea>
                                                         <p class="mt-1 text-xs text-gray-500">Optional advanced fields are merged with the controls above. Example:</p>
                                                         <pre class="mt-2 overflow-x-auto border-l-2 border-gray-200 pl-3 text-[11px] leading-5 text-gray-500">{
     "image": "lucent-sandbox:base",
@@ -336,13 +339,16 @@
                         </div>
                     </div>
                 </details>
+                {{ script_config_editor() }}
+                {{ fusion_config_editor() }}
+                {{ interaction_config_editor() }}
                 {{ decision_editor() }}
-                <details class="rounded-lg border border-gray-200 bg-gray-50 step-agent-only">
+                <details data-show-for="agent script fusion" class="rounded-lg border border-gray-200 bg-gray-50">
                     <summary class="cursor-pointer px-4 py-3 text-sm font-medium text-gray-700">Structured output</summary>
                     <div class="space-y-4 border-t border-gray-200 p-4">
                                                 <div>
                                                         <label class="block text-sm font-medium text-gray-700 mb-1">JSON Schema</label>
-                                                        <textarea name="action_output_schema_json" rows="6" placeholder='{"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}}' class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs"></textarea>
+                                                        <textarea data-field="output-schema" name="action_output_schema_json" rows="6" placeholder='{"type":"object","required":["summary"],"properties":{"summary":{"type":"string"}}}' class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs"></textarea>
                                                         <p class="mt-1 text-xs text-gray-500">Describe the structured result the task must return. Example:</p>
                                                         <pre class="mt-2 overflow-x-auto border-l-2 border-gray-200 pl-3 text-[11px] leading-5 text-gray-500">{
     "type": "object",
@@ -357,8 +363,8 @@
 }</pre>
                                                 </div>
                         <div class="grid gap-4 md:grid-cols-2">
-                            <div><label class="block text-sm font-medium text-gray-700 mb-1">Validation failure</label><select name="action_output_failure" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="fallback">Keep text fallback</option><option value="fail">Fail task</option><option value="retry_then_fallback">Retry, then fallback</option></select></div>
-                            <div><label class="block text-sm font-medium text-gray-700 mb-1">Maximum retries</label><input name="action_output_retries" type="number" min="0" value="1" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"></div>
+                            <div><label class="block text-sm font-medium text-gray-700 mb-1">Validation failure</label><select data-field="output-failure" name="action_output_failure" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"><option value="fallback">Keep text fallback</option><option value="fail">Fail task</option><option value="retry_then_fallback">Retry, then fallback</option></select></div>
+                            <div><label class="block text-sm font-medium text-gray-700 mb-1">Maximum retries</label><input data-field="output-retries" name="action_output_retries" type="number" min="0" value="1" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm"></div>
                         </div>
                     </div>
                 </details>
@@ -674,6 +680,8 @@
     })();
     const decisionOpts = {
         templateId: 'decision-question-template',
+        stepSelector: '.action-row',
+        kindSelector: '.step-kind-select',
         agentSelector: '.action-agent',
         modelSelector: '.action-model',
         modelOptionsSeed: seedModelOptions,
@@ -747,7 +755,7 @@
         const agentDefinition = row.querySelector('input[name="action_agent_definition_id"]');
         const syncAgentDefinition = () => {
             if (agentDefinition) agentDefinition.value = agent?.selectedOptions[0]?.dataset.definitionId || '';
-            if (window.lucentDecisionUI) window.lucentDecisionUI.syncDecision(row, decisionOpts);
+            if (window.lucentDecisionUI) window.lucentDecisionUI.syncStep(row, decisionOpts);
         };
         if (remove) remove.addEventListener('click', () => {
             if (actions.querySelectorAll('.action-row').length === 1) return;
@@ -792,6 +800,10 @@
         });
         clone.querySelector('input[name="action_stage"]').value = Math.max(...stages) + 1;
         clone.querySelector('input[name="action_output_retries"]').value = '1';
+        const kindSelect = clone.querySelector('.step-kind-select');
+        if (kindSelect) kindSelect.value = 'agent';
+        const payload = clone.querySelector('input[name="action_payload_json"]');
+        if (payload) payload.value = '';
         if (window.lucentDecisionUI) window.lucentDecisionUI.resetDecision(clone, decisionOpts);
         actions.appendChild(clone);
         wireAction(clone);

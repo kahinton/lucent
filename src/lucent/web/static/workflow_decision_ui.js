@@ -1,8 +1,19 @@
 /*
- * Shared decision-step editor wiring for the workflow builder.
+ * Shared workflow-builder step wiring (create and edit forms).
+ *
+ * Each step card owns one kind (agent / script / decision / fusion /
+ * user_interaction). The kind selector at the top of the card decides which
+ * field groups are visible; every other group is hidden *and disabled*, so a
+ * field the user cannot see is never submitted.
+ *
+ * The step posts a single `action_payload_json` built here from the visible
+ * controls. That payload is the only description of the step the server uses:
+ * a script payload contains no agent_type and always carries its
+ * sandbox_template_id and execution_config.
+ *
  * Used by workflow_new.html (create) and schedule_detail.html (edit):
- * each page wires its step cards through lucentDecisionUI.wireStep and
- * calls syncDecision whenever the step's agent select changes.
+ * lucentDecisionUI.wireStep(card, opts) for every card, syncStep(card, opts)
+ * whenever the kind or agent select changes.
  */
 
 (function () {
@@ -24,6 +35,14 @@
             criteriaHidden: false,
             minHidden: true,
         },
+    };
+
+    var DESCRIPTION_LABEL = {
+        agent: 'Instructions',
+        script: 'Description',
+        decision: 'Description',
+        fusion: 'Description',
+        user_interaction: 'Handoff message',
     };
 
     function templateRow(templateId) {
@@ -149,6 +168,7 @@
     function setModelOptions(root, opts, decisionMode) {
         var model = root.querySelector(opts.modelSelector);
         if (!model) return;
+        if (!!model.__decisionSwapped === !!decisionMode) return;
         var all = fullModelOptions(model, opts);
         var previous = model.value;
         model.innerHTML = '';
@@ -173,37 +193,13 @@
             }
         }
         if (!restored) model.value = model.options.length ? model.options[0].value : '';
-        model.__decisionSwapped = decisionMode;
+        model.__decisionSwapped = !!decisionMode;
         if (opts.onModelSwap) opts.onModelSwap(root);
     }
 
-    function applyView(root, isDecision, opts) {
-        // Segmented kind toggle + which parts of the card each mode shows.
-        var toggle = root.querySelector('.step-kind-toggle');
-        if (toggle) {
-            toggle.querySelectorAll('button[data-kind]').forEach(function (button) {
-                var active = (button.dataset.kind === 'decision') === isDecision;
-                button.classList.toggle('bg-white', active);
-                button.classList.toggle('text-gray-900', active);
-                button.classList.toggle('shadow-sm', active);
-                button.classList.toggle('text-gray-500', !active);
-            });
-        }
-        var hint = root.querySelector('.step-kind-hint');
-        if (hint) {
-            hint.textContent = isDecision
-                ? 'No agent session — a local decision model answers the questions below against the request and completed steps.'
-                : 'Runs the selected agent in a session — instructions, sandbox, and structured output apply.';
-        }
-        root.querySelectorAll('.step-agent-only').forEach(function (el) {
-            el.classList.toggle('hidden', isDecision);
-        });
-        var prompt = root.querySelector('textarea[name="action_prompt"]');
-        if (prompt) prompt.required = !isDecision;
-        var modelLabel = root.querySelector('.step-model-label');
-        if (modelLabel) {
-            modelLabel.textContent = isDecision ? 'Decision model' : 'Model override';
-        }
+    function kindOf(root, opts) {
+        var select = root.querySelector(opts.kindSelector || '.step-kind-select');
+        return select ? (select.value || 'agent') : 'agent';
     }
 
     function setAgentValue(agent, value) {
@@ -216,43 +212,39 @@
         return false;
     }
 
-    function syncDecision(root, opts) {
-        var agent = root.querySelector(opts.agentSelector);
-        var isDecision = agent ? agent.value === 'decision-step' : false;
-        var details = root.querySelector('.decision-step-details');
-        if (details) {
-            details.hidden = !isDecision;
-            if (isDecision) details.open = true;
-        }
-        var mode = root.querySelector('input[name="action_decision_mode"]');
-        if (mode) mode.value = isDecision ? 'builder' : '';
-        applyView(root, isDecision, opts);
-        var model = root.querySelector(opts.modelSelector);
-        if (!model) return;
-        var swapped = !!model.__decisionSwapped;
-        if (isDecision && !swapped) setModelOptions(root, opts, true);
-        else if (!isDecision && swapped) setModelOptions(root, opts, false);
-    }
+    /* Show only the current kind's groups, and disable everything else so a
+       hidden control cannot be submitted. */
+    function applyKind(root, opts) {
+        var kind = kindOf(root, opts);
+        root.dataset.stepKind = kind;
+        root.querySelectorAll('[data-show-for]').forEach(function (group) {
+            var show = (group.dataset.showFor || '').split(/\s+/).indexOf(kind) !== -1;
+            group.hidden = !show;
+            group.classList.toggle('hidden', !show);
+            group.querySelectorAll('input, select, textarea').forEach(function (control) {
+                control.disabled = !show;
+            });
+            group.querySelectorAll('button').forEach(function (button) {
+                if (!show) button.disabled = true;
+            });
+        });
 
-    function setKind(root, kind, opts) {
+        var prompt = root.querySelector('textarea[data-field="prompt"]');
+        if (prompt) prompt.required = kind === 'agent';
+        var descriptionLabel = root.querySelector('.step-description-label');
+        if (descriptionLabel) {
+            descriptionLabel.textContent = DESCRIPTION_LABEL[kind] || 'Description';
+        }
+
         var agent = root.querySelector(opts.agentSelector);
-        if (!agent) return;
-        if (kind === 'decision') {
-            if (agent.value !== 'decision-step') {
-                root.__lastAgent = agent.value;
-                if (!setAgentValue(agent, 'decision-step')) return;
-            }
-            syncDecision(root, opts);
-            if (opts.onAgentChange) opts.onAgentChange(root);
-        } else {
-            if (agent.value === 'decision-step') {
-                // Keep the question rows in the DOM (hidden) so an accidental
-                // toggle back and forth does not destroy the user's work; saving
-                // with a non-decision agent still fails loudly with the rows' reason.
-                var restored = false;
-                if (root.__lastAgent) {
-                    restored = setAgentValue(agent, root.__lastAgent);
+        if (agent) {
+            if (kind === 'decision') {
+                if (agent.value !== 'decision-step') {
+                    root.__lastAgent = agent.value;
+                    setAgentValue(agent, 'decision-step');
                 }
+            } else if (agent.value === 'decision-step') {
+                var restored = root.__lastAgent ? setAgentValue(agent, root.__lastAgent) : false;
                 if (!restored) {
                     for (var i = 0; i < agent.options.length; i++) {
                         if (agent.options[i].value !== 'decision-step') {
@@ -263,9 +255,22 @@
                 }
                 root.__lastAgent = null;
             }
-            syncDecision(root, opts);
-            if (opts.onAgentChange) opts.onAgentChange(root);
         }
+
+        setModelOptions(root, opts, kind === 'decision');
+    }
+
+    function syncStep(root, opts) {
+        var kind = kindOf(root, opts);
+        var details = root.querySelector('.decision-step-details');
+        if (details) {
+            details.hidden = kind !== 'decision';
+            if (kind === 'decision') details.open = true;
+        }
+        var mode = root.querySelector('input[name="action_decision_mode"]');
+        if (mode) mode.value = kind === 'decision' ? 'builder' : '';
+        applyKind(root, opts);
+        if (kind === 'decision') refreshQuestionLabels(root);
     }
 
     function resetDecision(root, opts) {
@@ -285,41 +290,241 @@
         if (raw) raw.value = '';
         var mode = root.querySelector('input[name="action_decision_mode"]');
         if (mode) mode.value = '';
-        var details = root.querySelector('.decision-step-details');
-        if (details) details.hidden = true;
-        var model = root.querySelector(opts.modelSelector);
-        if (model) setModelOptions(root, opts, false);
         refreshQuestionLabels(root);
+    }
+
+    /* ── Step payload ─────────────────────────────────────────────────────
+       The server reads this object and nothing else about the step, so it
+       must describe exactly the kind's own fields. */
+
+    function fieldValue(root, name) {
+        var el = root.querySelector('[data-field="' + name + '"]');
+        return el ? el.value : '';
+    }
+
+    function trimmedField(root, name) {
+        return fieldValue(root, name).trim();
+    }
+
+    function jsonField(root, name, label) {
+        var raw = fieldValue(root, name).trim();
+        if (!raw) return null;
+        try {
+            return JSON.parse(raw);
+        } catch (err) {
+            throw new Error(label + ' is not valid JSON: ' + err.message);
+        }
+    }
+
+    function decisionQuestions(root) {
+        return questionRows(root).map(function (row) {
+            var read = function (selector) {
+                var el = row.querySelector(selector);
+                return el ? el.value : '';
+            };
+            return {
+                name: read('input[name="decision_q_name"]'),
+                type: read('.decision-question-type') || 'noul',
+                instructions: read('textarea[name="decision_q_instructions"]'),
+                criteria: read('textarea[name="decision_q_criteria"]'),
+                min: read('input[name="decision_q_min"]'),
+            };
+        });
+    }
+
+    function scriptConfig(root) {
+        var advanced = jsonField(root, 'script-advanced', 'Advanced script config');
+        var config = advanced && typeof advanced === 'object' ? advanced : {};
+        var source = fieldValue(root, 'script-source') || 'inline';
+        config.source = source;
+        var interpreter = trimmedField(root, 'script-interpreter');
+        if (interpreter) config.interpreter = interpreter;
+        else delete config.interpreter;
+        // The body is carried verbatim — never trimmed, never re-encoded.
+        var body = fieldValue(root, 'script-body');
+        if (source === 'inline' || body) config.script = body;
+        return config;
+    }
+
+    function serializeStep(root, opts) {
+        var kind = kindOf(root, opts);
+        var payload = {
+            kind: kind,
+            title: trimmedField(root, 'title'),
+            description: fieldValue(root, 'prompt'),
+            stage: trimmedField(root, 'stage'),
+        };
+
+        if (kind === 'agent' || kind === 'decision' || kind === 'fusion') {
+            payload.model = fieldValue(root, opts.modelSelector);
+            payload.reasoning_effort = trimmedField(root, 'reasoning');
+        }
+
+        if (kind === 'agent') {
+            payload.agent_type = fieldValue(root, opts.agentSelector) || 'code';
+            payload.agent_definition_id = trimmedField(root, 'agent-definition');
+        }
+
+        if (kind === 'decision') {
+            payload.agent_type = 'decision-step';
+            payload.decision = {
+                raw_json: fieldValue(root, '[name="action_decision_config_json"]'),
+                on_fail: fieldValue(root, '[name="action_decision_on_fail"]'),
+                state_json: fieldValue(root, '[name="action_decision_state_json"]'),
+                questions: decisionQuestions(root),
+            };
+        }
+
+        if (kind === 'agent' || kind === 'script') {
+            payload.sandbox_template_id = trimmedField(root, 'sandbox-template');
+            payload.sandbox_config_json = fieldValue(root, 'sandbox-config-json');
+            payload.timeout_seconds = trimmedField(root, 'timeout');
+            payload.repo_url = trimmedField(root, 'repo-url');
+            payload.branch = trimmedField(root, 'branch');
+            payload.output_mode = trimmedField(root, 'output-mode');
+            payload.commit_approved = fieldValue(root, 'commit-approved') === 'true';
+            payload.reuse_sandbox = fieldValue(root, 'reuse-sandbox') === 'true';
+        }
+
+        if (kind === 'agent' || kind === 'script' || kind === 'fusion') {
+            payload.output_schema_json = fieldValue(root, 'output-schema');
+            payload.output_failure = fieldValue(root, 'output-failure') || 'fallback';
+            payload.output_retries = trimmedField(root, 'output-retries') || '1';
+        }
+
+        if (kind === 'script') {
+            if (!payload.sandbox_template_id) {
+                throw new Error('A script step needs an approved sandbox template.');
+            }
+            var config = scriptConfig(root);
+            if (config.source === 'inline' && !String(config.script || '').trim()) {
+                throw new Error('A script step with an inline source needs a script body.');
+            }
+            payload.execution_config = config;
+        }
+
+        if (kind === 'fusion') {
+            var fusion = jsonField(root, 'fusion-config', 'Fusion config');
+            if (!fusion || typeof fusion !== 'object') {
+                throw new Error('A fusion step needs a fusion config object.');
+            }
+            payload.fusion_config = fusion;
+        }
+
+        if (kind === 'user_interaction') {
+            payload.interaction_type = fieldValue(root, 'interaction-type') || 'handoff';
+            payload.requires_response = fieldValue(root, 'requires-response') === 'true';
+            payload.response_prompt = trimmedField(root, 'response-prompt');
+        }
+
+        return payload;
+    }
+
+    function stepError(root, message) {
+        var el = root.querySelector('.step-payload-error');
+        if (!message) {
+            if (el) el.remove();
+            return;
+        }
+        if (!el) {
+            el = document.createElement('p');
+            el.className = 'step-payload-error mt-2 rounded-lg bg-red-50 px-3 py-2 text-xs font-medium text-red-700';
+            root.insertBefore(el, root.firstChild);
+        }
+        el.textContent = message;
+    }
+
+    function writePayload(root, opts, quiet) {
+        var target = root.querySelector('input[name="action_payload_json"]');
+        if (!target) return true;
+        try {
+            target.value = JSON.stringify(serializeStep(root, opts));
+            target.disabled = false;
+            stepError(root, '');
+            return true;
+        } catch (err) {
+            // Never leave a stale payload behind for a step the author is
+            // mid-edit: an incomplete step must not post its previous shape.
+            target.value = '';
+            if (!quiet) {
+                stepError(root, err.message || 'This step is incomplete.');
+            }
+            return false;
+        }
+    }
+
+    function collectPayloads(form, opts) {
+        var ok = true;
+        form.querySelectorAll(opts.stepSelector).forEach(function (root) {
+            if (!writePayload(root, opts)) ok = false;
+        });
+        return ok;
+    }
+
+    function hookForm(root, opts) {
+        var form = root.closest('form');
+        if (!form || form.__lucentStepPayload) return;
+        form.__lucentStepPayload = true;
+        form.addEventListener('submit', function (event) {
+            var rawToggle = form.querySelector('input[name="use_raw_json"]');
+            if (rawToggle && rawToggle.checked) return;
+            if (!collectPayloads(form, opts)) {
+                event.preventDefault();
+                event.stopImmediatePropagation();
+                var firstError = form.querySelector('.step-payload-error');
+                if (firstError) firstError.scrollIntoView({ block: 'center' });
+            }
+        }, true);
+        var refreshRow = function (target) {
+            var row = target && target.closest ? target.closest(opts.stepSelector) : null;
+            if (row) writePayload(row, opts, true);
+            return row;
+        };
+        form.addEventListener('input', function (event) {
+            var row = refreshRow(event.target);
+            // Keep the script body's character count honest while typing: the
+            // label is the only signal that the body is stored verbatim.
+            if (
+                row &&
+                event.target.matches &&
+                event.target.matches('[data-field="script-body"]')
+            ) {
+                var count = row.querySelector('[data-script-count]');
+                if (count) {
+                    count.textContent =
+                        event.target.value.length + ' chars — saved exactly as written';
+                }
+            }
+        });
+        form.addEventListener('change', function (event) { refreshRow(event.target); });
     }
 
     function wireStep(root, opts) {
         questionRows(root).forEach(function (row) { wireQuestionRow(root, row, opts); });
         var addButton = root.querySelector('.add-decision-question');
         if (addButton) addButton.addEventListener('click', function () { addQuestion(root, opts); });
-        var agent = root.querySelector(opts.agentSelector);
-        var hasDecisionAgent = agent && Array.prototype.some.call(agent.options, function (option) {
-            return option.value === 'decision-step';
-        });
-        root.querySelectorAll('.step-kind-toggle button[data-kind]').forEach(function (button) {
-            if (button.dataset.kind === 'decision' && !hasDecisionAgent) {
-                button.disabled = true;
-                button.title = 'No decision-step agent is available';
-                button.classList.add('cursor-not-allowed', 'opacity-30');
-                return;
-            }
-            button.addEventListener('click', function () {
-                setKind(root, button.dataset.kind, opts);
+
+        var kindSelect = root.querySelector(opts.kindSelector || '.step-kind-select');
+        if (kindSelect) {
+            kindSelect.addEventListener('change', function () {
+                syncStep(root, opts);
                 if (opts.onDirty) opts.onDirty();
             });
-        });
-        syncDecision(root, opts);
+        }
+
+        hookForm(root, opts);
+        syncStep(root, opts);
         refreshQuestionLabels(root);
+        writePayload(root, opts, true);
     }
 
     window.lucentDecisionUI = {
         wireStep: wireStep,
-        syncDecision: syncDecision,
+        syncStep: syncStep,
+        syncDecision: syncStep,
         resetDecision: resetDecision,
         addQuestion: addQuestion,
+        serializeStep: serializeStep,
+        collectPayloads: collectPayloads,
     };
 })();

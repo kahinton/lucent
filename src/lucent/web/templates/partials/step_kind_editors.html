@@ -1,0 +1,135 @@
+{#
+  Per-kind step editors for the workflow builder forms.
+
+  The step card's kind selector (step_kind_selector) decides which of these
+  editors is visible. Anything wrapped in data-show-for="<kinds>" is hidden and
+  disabled for every other kind, so a hidden field is never submitted — the
+  step posts one action_payload_json built by workflow_decision_ui.js.
+
+  Usage:
+    {% from "partials/step_kind_editors.html" import
+         step_kind_selector, script_config_editor,
+         fusion_config_editor, interaction_config_editor %}
+
+  The kinds mirror lucent.task_kinds plus the user_interaction action type.
+#}
+
+{# Kind selector shown at the top of every step card. Unlike the old
+   two-button toggle this is a real form control: its value is read into the
+   step payload, so the selected kind survives the save. #}
+{% macro step_kind_selector(kind='agent') %}
+{% set current = kind or 'agent' %}
+<div class="step-kind mb-3">
+    <div class="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+        <label class="text-sm font-medium text-gray-700">Step kind</label>
+        <select name="action_kind" class="step-kind-select w-full rounded-lg border border-gray-300 bg-white px-3 py-1.5 text-sm focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none sm:w-auto">
+            <option value="agent" {% if current == 'agent' %}selected{% endif %}>Agent task — runs an agent session</option>
+            <option value="script" {% if current == 'script' %}selected{% endif %}>Script — runs a program in a sandbox</option>
+            <option value="decision" {% if current == 'decision' %}selected{% endif %}>Decision check — local model answers questions</option>
+            <option value="fusion" {% if current == 'fusion' %}selected{% endif %}>Fusion — several models, one answer</option>
+            <option value="user_interaction" {% if current == 'user_interaction' %}selected{% endif %}>Handoff — message to the user</option>
+        </select>
+    </div>
+    <p class="step-kind-hint mt-1.5 text-xs text-gray-400">Only the fields this kind owns are shown and submitted.</p>
+</div>
+{% endmacro %}
+
+
+{# Inline script body editor. The body is rendered verbatim into a textarea and
+   posted back untouched: it is never trimmed, wrapped, or re-encoded as JSON.
+   Everything else in execution_config (env, stdin, tool_access, git fields)
+   lives in the advanced JSON box so the script body is never escaped. #}
+{% macro script_config_editor(action=None) %}
+{% set ns = namespace(cfg={}) %}
+{% if action and action.execution_config is defined and action.execution_config is mapping %}
+    {% set ns.cfg = action.execution_config %}
+{% endif %}
+{% set cfg = ns.cfg %}
+{% set source = cfg.source if cfg.source is defined and cfg.source else 'inline' %}
+{% set body = cfg.script if cfg.script is defined and cfg.script is not none else '' %}
+{% set interpreter = cfg.interpreter if cfg.interpreter is defined and cfg.interpreter else '' %}
+{% set advanced = {} %}
+{% for key, value in cfg.items() if key not in ['source', 'script', 'interpreter'] %}
+{% set _ = advanced.update({key: value}) %}
+{% endfor %}
+<div data-show-for="script">
+    <div class="rounded-lg border border-amber-200 bg-amber-50/60 p-4 space-y-4">
+        <p class="text-sm text-amber-900">Runs this program directly inside an approved sandbox template — no agent session, model, or engine. The body below is saved byte-for-byte.</p>
+        <div class="grid gap-4 md:grid-cols-2">
+            <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">Source</label>
+                <select data-field="script-source" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
+                    <option value="inline" {% if source == 'inline' %}selected{% endif %}>Inline — the body below</option>
+                    <option value="git" {% if source == 'git' %}selected{% endif %}>Git — run a file from a repository</option>
+                </select>
+            </div>
+            <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">Interpreter (optional)</label>
+                <input data-field="script-interpreter" value="{{ interpreter }}" placeholder="python3 — shebang wins when present" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
+            </div>
+        </div>
+        <div>
+            <div class="mb-1 flex flex-wrap items-center justify-between gap-2">
+                <label class="block text-sm font-medium text-gray-700">Script body</label>
+                <span class="text-xs text-gray-500" data-script-count>{{ body|length }} chars — saved exactly as written</span>
+            </div>
+            <textarea data-field="script-body" rows="18" spellcheck="false" autocomplete="off" placeholder="#!/usr/bin/env python3&#10;print('hello')" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs leading-5 focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none">{{ body }}</textarea>
+        </div>
+        <details class="rounded-lg border border-gray-200 bg-white">
+            <summary class="cursor-pointer px-3 py-2 text-sm font-medium text-gray-700">Advanced: other execution_config fields</summary>
+            <div class="space-y-2 border-t border-gray-200 p-3">
+                <textarea data-field="script-advanced" rows="5" spellcheck="false" placeholder='{"env": {"MODE": "report"}, "tool_access": {"tools": ["search_memories"]}}' class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs">{{ advanced|tojson(indent=2) if advanced else '' }}</textarea>
+                <p class="text-xs text-gray-500">Optional JSON: env, stdin, tool_access, credential, and git (repo_url / ref / path). The script body is not part of this JSON, so it is never re-encoded.</p>
+            </div>
+        </details>
+    </div>
+</div>
+{% endmacro %}
+
+
+{# Fusion config editor — a JSON document, matching the catalog schema. #}
+{% macro fusion_config_editor(action=None) %}
+{% set cfg = (action.fusion_config if action and action.fusion_config is defined and action.fusion_config is mapping else {}) %}
+<div data-show-for="fusion">
+    <div class="rounded-lg border border-violet-200 bg-violet-50/60 p-4 space-y-2">
+        <p class="text-sm text-violet-900">Runs several candidate chat models, then settles on the best answer (best_of_n) or a synthesized one.</p>
+        <label class="block text-sm font-medium text-gray-700">Fusion config (JSON)</label>
+        <textarea data-field="fusion-config" rows="8" spellcheck="false" placeholder='{"mode": "best_of_n", "candidates": {"models": ["<chat-model>"]}}' class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 font-mono text-xs">{{ cfg|tojson(indent=2) if cfg else '' }}</textarea>
+        <p class="text-xs text-gray-500">Requires <span class="font-mono">mode</span> (best_of_n or synthesize) and a <span class="font-mono">candidates</span> document.</p>
+    </div>
+</div>
+{% endmacro %}
+
+
+{# Handoff editor — a user_interaction action, not a task kind. #}
+{% macro interaction_config_editor(action=None) %}
+{% set itype = (action.interaction_type if action and action.interaction_type is defined and action.interaction_type else 'handoff') %}
+{% set waits = (action.requires_response if action and action.requires_response is defined else false) %}
+<div data-show-for="user_interaction">
+    <div class="rounded-lg border border-emerald-200 bg-emerald-50/60 p-4 space-y-4">
+        <p class="text-sm text-emerald-900">Sends a Handoff message to the user instead of dispatching task work.</p>
+        <div class="grid gap-4 md:grid-cols-2">
+            <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">Message type</label>
+                <select data-field="interaction-type" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
+                    {% for value, label in [('handoff', 'Handoff'), ('message', 'Message'), ('clarification', 'Question'), ('review', 'Review'), ('decision', 'Decision'), ('workflow_output', 'Workflow update')] %}
+                    <option value="{{ value }}" {% if itype == value %}selected{% endif %}>{{ label }}</option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div>
+                <label class="block text-sm font-medium text-gray-700 mb-1">Wait for a reply</label>
+                <select data-field="requires-response" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
+                    <option value="false" {% if not waits %}selected{% endif %}>No — send and continue</option>
+                    <option value="true" {% if waits %}selected{% endif %}>Yes — the flow waits for the answer</option>
+                </select>
+            </div>
+        </div>
+        <div>
+            <label class="block text-sm font-medium text-gray-700 mb-1">What to ask (optional)</label>
+            <input data-field="response-prompt" value="{{ action.response_prompt if action and action.response_prompt is defined and action.response_prompt else '' }}" placeholder="e.g. Approve the release notes?" class="w-full rounded-lg border border-gray-300 bg-white px-3 py-2 text-sm">
+            <p class="mt-1 text-xs text-gray-500">The handoff message itself is the step's instructions/description above.</p>
+        </div>
+    </div>
+</div>
+{% endmacro %}

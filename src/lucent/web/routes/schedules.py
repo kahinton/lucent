@@ -13,6 +13,7 @@ from lucent.db import get_pool
 from lucent.rbac import Role
 from lucent.script_tasks import summarize_tool_access
 from lucent.settings import auto_selection_enabled
+from lucent.workflow_actions import normalize_workflow_action
 
 from ._shared import _check_csrf, _parse_env_vars, get_user_context, templates
 
@@ -70,6 +71,20 @@ def _annotate_workflow_execution(sched: dict[str, Any]) -> None:
     actions = sched.get("actions") or []
     if not isinstance(actions, list):
         actions = []
+    # Legacy rows were written before the per-kind shape existed. Normalize on
+    # read (never strict) so they render with only their own fields and no
+    # migration is needed; a row that cannot even be kind-resolved stays as
+    # stored rather than breaking the page.
+    normalized: list[dict[str, Any]] = []
+    for index, action in enumerate(actions):
+        if not isinstance(action, dict):
+            continue
+        try:
+            normalized.append(normalize_workflow_action(action, index=index))
+        except ValueError:
+            normalized.append(action)
+    actions = normalized
+    sched["actions"] = actions
     server_actions = [
         action
         for action in actions
@@ -601,6 +616,415 @@ def _parse_step_decision(
     )
 
 
+# ── Visual step editor → stored action ────────────────────────────────────
+#
+# The builder posts one ``action_payload_json`` per step card, built from the
+# fields the selected kind actually owns. These helpers turn that payload into
+# the stored action shape; a hidden field is never part of it.
+
+STEP_KINDS: tuple[str, ...] = ("agent", "script", "decision", "fusion", "user_interaction")
+
+INTERACTION_TYPES = frozenset(
+    {"message", "clarification", "review", "decision", "workflow_output", "handoff"}
+)
+
+
+def _step_payloads(form) -> list[dict[str, Any] | None]:
+    """Per-row payloads posted by workflow_decision_ui.js, in row order."""
+    payloads: list[dict[str, Any] | None] = []
+    for raw in _form_list(form, "action_payload_json"):
+        raw = raw.strip()
+        parsed: Any = None
+        if raw:
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = None
+        payloads.append(parsed if isinstance(parsed, dict) else None)
+    return payloads
+
+
+def _step_existing_actions(form) -> list[dict[str, Any]]:
+    """The stored action each edit row was hydrated from, in row order."""
+    rows: list[dict[str, Any]] = []
+    for raw in _form_list(form, "action_existing_json"):
+        parsed: Any = None
+        if raw.strip():
+            try:
+                parsed = json.loads(raw)
+            except json.JSONDecodeError:
+                parsed = None
+        rows.append(parsed if isinstance(parsed, dict) else {})
+    return rows
+
+
+async def _step_sandbox_config(
+    payload: dict[str, Any],
+    *,
+    existing: dict[str, Any],
+    step_number: int,
+    org_id: str,
+    prune_missing: bool,
+) -> dict[str, Any]:
+    """Merge the runtime controls over the step's sandbox_config JSON."""
+    sandbox_json = str(payload.get("sandbox_config_json") or "").strip()
+    if sandbox_json:
+        try:
+            sandbox_config = json.loads(sandbox_json)
+        except json.JSONDecodeError as exc:
+            raise HTTPException(422, f"Invalid sandbox JSON for step {step_number}") from exc
+        if not isinstance(sandbox_config, dict):
+            raise HTTPException(422, f"Sandbox config for step {step_number} must be an object")
+        # Same entitlement the dispatch gate enforces, without a template.
+        from lucent.services.entitlements import (
+            CAPABILITY_SANDBOXES,
+            capability_gate_message,
+        )
+
+        gate_error = await capability_gate_message(org_id, CAPABILITY_SANDBOXES)
+        if gate_error:
+            raise HTTPException(409, gate_error)
+    else:
+        sandbox_config = dict(existing.get("sandbox_config") or {})
+    if not isinstance(sandbox_config, dict):
+        sandbox_config = {}
+
+    for key, value in (
+        ("repo_url", str(payload.get("repo_url") or "").strip()),
+        ("branch", str(payload.get("branch") or "").strip()),
+        ("output_mode", str(payload.get("output_mode") or "").strip()),
+    ):
+        if value:
+            sandbox_config[key] = value
+        elif prune_missing:
+            sandbox_config.pop(key, None)
+    timeout = str(payload.get("timeout_seconds") or "").strip()
+    if timeout:
+        try:
+            sandbox_config["timeout_seconds"] = max(60, int(timeout))
+        except ValueError as exc:
+            raise HTTPException(
+                422, f"Step {step_number} timeout must be a number"
+            ) from exc
+    elif prune_missing:
+        sandbox_config.pop("timeout_seconds", None)
+    for key, field_name in (
+        ("commit_approved", "commit_approved"),
+        ("reuse_within_request", "reuse_sandbox"),
+    ):
+        if payload.get(field_name) is True:
+            sandbox_config[key] = True
+        else:
+            sandbox_config.pop(key, None)
+    return sandbox_config
+
+
+def _step_output_contract(
+    payload: dict[str, Any], *, step_number: int
+) -> dict[str, Any] | None:
+    """The step's output_contract, or None when the schema is blank."""
+    schema_json = str(payload.get("output_schema_json") or "").strip()
+    if not schema_json:
+        return None
+    try:
+        output_schema = json.loads(schema_json)
+    except json.JSONDecodeError as exc:
+        raise HTTPException(422, f"Invalid output schema for step {step_number}") from exc
+    if not isinstance(output_schema, dict):
+        raise HTTPException(422, f"Output schema for step {step_number} must be an object")
+    try:
+        max_retries = max(0, int(str(payload.get("output_retries") or "1")))
+    except ValueError as exc:
+        raise HTTPException(
+            422, f"Step {step_number} output retries must be a number"
+        ) from exc
+    on_failure = str(payload.get("output_failure") or "fallback")
+    if on_failure not in {"fail", "fallback", "retry_then_fallback"}:
+        raise HTTPException(422, f"Invalid output failure policy for step {step_number}")
+    return {
+        "json_schema": output_schema,
+        "on_failure": on_failure,
+        "max_retries": max_retries,
+    }
+
+
+async def _validate_model_for_step(
+    *,
+    kind: str,
+    model: str | None,
+    effort: str | None,
+    access_control,
+    user,
+    org_id: str,
+) -> None:
+    """Model access/class checks shared by every model-bearing kind."""
+    if not model:
+        if effort:
+            raise HTTPException(422, "reasoning_effort requires model")
+        return
+    from lucent.llm.model_auto import split_auto_sentinel
+    from lucent.model_registry import (
+        validate_decision_model,
+        validate_model,
+        validate_reasoning_effort,
+    )
+    from lucent.settings import auto_selection_enabled
+
+    is_auto, auto_error = split_auto_sentinel(
+        model, enabled=auto_selection_enabled(organization_id=org_id)
+    )
+    if auto_error:
+        raise HTTPException(422, auto_error)
+    if is_auto:
+        if kind == "decision":
+            raise HTTPException(
+                422,
+                'Model "auto" applies to chat tasks — decision steps name a '
+                "decision model directly",
+            )
+        return
+    model_error = (
+        validate_decision_model(model)
+        if kind == "decision"
+        else validate_model(model, require_tools=True)
+    )
+    if model_error:
+        raise HTTPException(422, model_error)
+    if not await access_control.can_access(str(user.id), "model", model, org_id):
+        raise HTTPException(403, "Model is not available to this user")
+    if kind != "decision":
+        effort_error = validate_reasoning_effort(model, effort)
+        if effort_error:
+            raise HTTPException(422, effort_error)
+
+
+async def _actions_from_step_payloads(
+    payloads: list[dict[str, Any] | None],
+    *,
+    pool,
+    access_control,
+    template_probe_repo,
+    user,
+    org_id: str,
+    schedule_title: str,
+    schedule_description: str,
+    existing_actions: list[dict[str, Any]] | None = None,
+    schedule_sandbox_template_id: str | None = None,
+    kinds: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Build stored actions from the visual editor's per-step payloads.
+
+    Each payload describes exactly one kind's own fields, so a script action is
+    built without an agent_type and always carries its sandbox_template_id and
+    execution_config. Every action is then normalized to the kind's field set
+    (dropping anything foreign) and validated against the same kind rules the
+    MCP/API authoring paths use.
+    """
+    from lucent.db.schedules import validate_task_action_kinds
+
+    existing_actions = existing_actions or []
+    actions: list[dict[str, Any]] = []
+    for idx, payload in enumerate(payloads):
+        if payload is None:
+            continue
+        step_number = idx + 1
+        # The kind selector is a real form control (name="action_kind"); the
+        # payload normally echoes it. Fall back to the posted value so the
+        # selection is honored even if a payload predates the field.
+        posted_kind = kinds[idx] if kinds and idx < len(kinds) else ""
+        kind = str(payload.get("kind") or posted_kind or "agent").strip().lower()
+        if kind not in STEP_KINDS:
+            raise HTTPException(422, f"Step {step_number}: unknown step kind {kind!r}")
+        title = str(payload.get("title") or "").strip()
+        description = str(payload.get("description") or "")
+        existing = existing_actions[idx] if idx < len(existing_actions) else {}
+        if not isinstance(existing, dict):
+            existing = {}
+        execution_config = payload.get("execution_config")
+        has_script_source = isinstance(execution_config, dict) and bool(
+            execution_config.get("script") or execution_config.get("repo_url")
+        )
+        if not title and not description and not (kind == "script" and has_script_source):
+            continue
+        try:
+            stage = max(0, int(str(payload.get("stage") or step_number)) - 1)
+        except ValueError as exc:
+            raise HTTPException(422, f"Step {step_number} stage must be a number") from exc
+
+        model = str(payload.get("model") or "").strip() or None
+        effort = str(payload.get("reasoning_effort") or "").strip() or None
+        if kind in {"agent", "decision", "fusion"}:
+            await _validate_model_for_step(
+                kind=kind,
+                model=model,
+                effort=effort,
+                access_control=access_control,
+                user=user,
+                org_id=org_id,
+            )
+
+        action: dict[str, Any] = {
+            "action_type": "user_interaction" if kind == "user_interaction" else "task",
+            "title": title or f"{schedule_title} step {step_number}",
+            "description": description,
+            "sequence_order": stage,
+        }
+
+        if kind == "agent":
+            action.update(
+                {
+                    "agent_type": str(payload.get("agent_type") or "code").strip() or "code",
+                    "agent_definition_id": str(
+                        payload.get("agent_definition_id") or ""
+                    ).strip()
+                    or None,
+                    "model": model,
+                    "reasoning_effort": effort,
+                    "sandbox_template_id": await _validate_action_template(
+                        template_probe_repo,
+                        str(payload.get("sandbox_template_id") or "").strip() or None,
+                        org_id=org_id,
+                    ),
+                    "sandbox_config": await _step_sandbox_config(
+                        payload,
+                        existing=existing,
+                        step_number=step_number,
+                        org_id=org_id,
+                        prune_missing=True,
+                    ),
+                    "output_contract": _step_output_contract(
+                        payload, step_number=step_number
+                    ),
+                }
+            )
+        elif kind == "script":
+            if not isinstance(execution_config, dict) or not execution_config:
+                raise HTTPException(
+                    422, f"Step {step_number}: a script step needs an execution_config"
+                )
+            action.update(
+                {
+                    "task_kind": "script",
+                    "execution_config": execution_config,
+                    "sandbox_template_id": await _validate_action_template(
+                        template_probe_repo,
+                        str(payload.get("sandbox_template_id") or "").strip() or None,
+                        org_id=org_id,
+                    ),
+                    "sandbox_config": await _step_sandbox_config(
+                        payload,
+                        existing=existing,
+                        step_number=step_number,
+                        org_id=org_id,
+                        prune_missing=True,
+                    ),
+                    "output_contract": _step_output_contract(
+                        payload, step_number=step_number
+                    ),
+                }
+            )
+        elif kind == "decision":
+            decision_input = payload.get("decision")
+            if not isinstance(decision_input, dict):
+                decision_input = {}
+            question_rows = [
+                row for row in (decision_input.get("questions") or []) if isinstance(row, dict)
+            ]
+            decision_cfg = _parse_step_decision(
+                raw_json=str(decision_input.get("raw_json") or ""),
+                rows=[
+                    {
+                        "name": str(row.get("name") or ""),
+                        "type": str(row.get("type") or "noul"),
+                        "instructions": str(row.get("instructions") or ""),
+                        "criteria": str(row.get("criteria") or ""),
+                        "min": str(row.get("min") or ""),
+                    }
+                    for row in question_rows
+                ],
+                on_fail=str(decision_input.get("on_fail") or ""),
+                state_text=str(decision_input.get("state_json") or ""),
+                step_number=step_number,
+                agent_type="decision-step",
+                existing_config=existing.get("decision_config"),
+            )
+            action.update(
+                {
+                    "task_kind": "decision",
+                    "agent_type": "decision-step",
+                    "model": model,
+                    "reasoning_effort": effort,
+                    "decision_config": decision_cfg,
+                }
+            )
+        elif kind == "fusion":
+            fusion_config = payload.get("fusion_config")
+            if not isinstance(fusion_config, dict) or not fusion_config:
+                raise HTTPException(
+                    422, f"Step {step_number}: a fusion step needs a fusion config"
+                )
+            action.update(
+                {
+                    "task_kind": "fusion",
+                    "fusion_config": fusion_config,
+                    "model": model,
+                    "reasoning_effort": effort,
+                    "output_contract": _step_output_contract(
+                        payload, step_number=step_number
+                    ),
+                }
+            )
+        else:  # user_interaction
+            interaction_type = (
+                str(payload.get("interaction_type") or "handoff").strip() or "handoff"
+            )
+            if interaction_type not in INTERACTION_TYPES:
+                raise HTTPException(
+                    422,
+                    f"Step {step_number}: unknown handoff type {interaction_type!r}",
+                )
+            action.update(
+                {
+                    "interaction_type": interaction_type,
+                    "requires_response": payload.get("requires_response") is True,
+                    "response_prompt": str(payload.get("response_prompt") or "").strip()
+                    or None,
+                }
+            )
+            # The visual editor does not expose these; keep what the stored
+            # action already had so an edit cannot drop a handoff's payload.
+            for key in (
+                "metadata",
+                "references",
+                "dedupe_key",
+                "body",
+                "include_trigger_context",
+            ):
+                if existing.get(key) is not None:
+                    action[key] = existing[key]
+        actions.append(action)
+
+    if not actions:
+        return []
+    try:
+        await validate_task_action_kinds(
+            actions,
+            pool=pool,
+            organization_id=org_id,
+            user_id=str(user.id),
+            schedule_sandbox_template_id=schedule_sandbox_template_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(422, str(exc)) from exc
+    normalized: list[dict[str, Any]] = []
+    for index, action in enumerate(actions):
+        try:
+            normalized.append(normalize_workflow_action(action, index=index, strict=True))
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+    return normalized
+
+
 @router.post("/workflows/new", response_class=HTMLResponse)
 async def workflow_create_from_wizard(request: Request):
     """Create a workflow from the non-technical wizard form."""
@@ -679,8 +1103,26 @@ async def workflow_create_from_wizard(request: Request):
         pool, {"id": str(user.id), "organization_id": str(user.organization_id)}
     )
     template_probe_repo = SandboxTemplateRepository(template_probe_pool)
-    actions = []
-    max_actions = max(len(action_titles), len(action_prompts), 1)
+    # The visual editor posts one per-step payload built from the selected
+    # kind's own fields. When present, that is the whole description of the
+    # step and the parallel legacy field lists are not consulted.
+    step_payloads = _step_payloads(form)
+    has_step_payloads = any(payload is not None for payload in step_payloads)
+    if has_step_payloads:
+        actions = await _actions_from_step_payloads(
+            step_payloads,
+            pool=pool,
+            access_control=access_control,
+            template_probe_repo=template_probe_repo,
+            user=user,
+            org_id=str(user.organization_id),
+            schedule_title=title,
+            schedule_description=description,
+            kinds=_form_list(form, "action_kind"),
+        )
+    else:
+        actions = []
+    max_actions = 0 if has_step_payloads else max(len(action_titles), len(action_prompts), 1)
     for idx in range(max_actions):
         action_title = _form_value(action_titles, idx, title)
         action_prompt = _form_value(action_prompts, idx, description)
@@ -1181,7 +1623,11 @@ async def schedule_edit(request: Request, schedule_id: str):
         }
         updates["request_template"] = request_template
 
-    if not use_raw_json and ("action_title" in form or "action_prompt" in form):
+    step_payloads = _step_payloads(form) if not use_raw_json else []
+    has_step_payloads = any(payload is not None for payload in step_payloads)
+    if not use_raw_json and (
+        has_step_payloads or "action_title" in form or "action_prompt" in form
+    ):
         action_titles = _form_list(form, "action_title")
         action_prompts = _form_list(form, "action_prompt")
         action_agents = _form_list(form, "action_agent_type")
@@ -1225,8 +1671,25 @@ async def schedule_edit(request: Request, schedule_id: str):
                 pool, {"id": str(user.id), "organization_id": org_id}
             )
         )
-        actions = []
-        for idx in range(max(len(action_titles), len(action_prompts))):
+        if has_step_payloads:
+            actions = await _actions_from_step_payloads(
+                step_payloads,
+                pool=pool,
+                access_control=access_control,
+                template_probe_repo=template_probe_repo,
+                user=user,
+                org_id=org_id,
+                schedule_title=sched["title"],
+                schedule_description=sched.get("description") or "",
+                existing_actions=_step_existing_actions(form),
+                schedule_sandbox_template_id=sched.get("sandbox_template_id"),
+                kinds=_form_list(form, "action_kind"),
+            )
+        else:
+            actions = []
+        for idx in range(
+            0 if has_step_payloads else max(len(action_titles), len(action_prompts))
+        ):
             action_title = _form_value(action_titles, idx)
             action_prompt = _form_value(action_prompts, idx)
             if not action_title and not action_prompt:
@@ -1381,31 +1844,45 @@ async def schedule_edit(request: Request, schedule_id: str):
                     "output contract — a decision step carries its own "
                     "question schema",
                 )
-            actions.append(
-                {
-                    **existing_action,
-                    "action_type": "task",
-                    "title": action_title or f"{sched['title']} step {idx + 1}",
-                    "description": action_prompt,
-                    "agent_type": step_agent,
-                    "agent_definition_id": _form_value(action_agent_definition_ids, idx) or None,
-                    "model": action_model,
-                    "reasoning_effort": action_effort,
-                    "sandbox_template_id": await _validate_action_template(
-                        template_probe_repo,
-                        _form_value(action_sandbox_templates, idx) or None,
-                        org_id=str(user.organization_id),
-                    ),
-                    "sandbox_config": sandbox_config or None,
-                    "output_contract": output_contract,
-                    "decision_config": decision_cfg,
-                    "sequence_order": stage,
-                }
+            merged_action = {
+                **existing_action,
+                "action_type": "task",
+                "title": action_title or f"{sched['title']} step {idx + 1}",
+                "description": action_prompt,
+                "agent_type": step_agent,
+                "agent_definition_id": _form_value(action_agent_definition_ids, idx) or None,
+                "model": action_model,
+                "reasoning_effort": action_effort,
+                "sandbox_template_id": await _validate_action_template(
+                    template_probe_repo,
+                    _form_value(action_sandbox_templates, idx) or None,
+                    org_id=str(user.organization_id),
+                ),
+                "sandbox_config": sandbox_config or None,
+                "output_contract": output_contract,
+                "decision_config": decision_cfg,
+                "sequence_order": stage,
+            }
+            from lucent.task_kinds import resolve_task_kind
+
+            merged_kind = resolve_task_kind(
+                kind=merged_action.get("task_kind"),
+                agent_type=merged_action.get("agent_type"),
+                decision_config=merged_action.get("decision_config"),
+                fusion_config=merged_action.get("fusion_config"),
             )
+            if merged_kind not in {"agent", "decision"}:
+                # A script/fusion row edited through the legacy field list must
+                # not have an agent_type (or chat model) stamped back onto it:
+                # the form rewrites those fields from inputs it never showed.
+                merged_action = normalize_workflow_action(merged_action, index=idx)
+            actions.append(merged_action)
         if not actions:
             raise HTTPException(422, "A workflow must have at least one step")
         updates["actions"] = actions
-        updates["agent_type"] = actions[0]["agent_type"]
+        updates["agent_type"] = (
+            actions[0].get("agent_type") or sched.get("agent_type") or "code"
+        )
 
     for field_name, default in (
         ("request_template", {}),
