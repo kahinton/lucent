@@ -501,7 +501,11 @@ def test_build_gate_state_omits_empty_fields_and_caps_window():
         "user_message",
         *[f"memory_{n}" for n in range(1, MEMORY_INJECT_DECISION_MAX_QUESTIONS + 1)],
     ]
-    assert state["memory_1"] == "Id: aaaaaaaa | Content: mem 0"
+    # Empty optional fields (tags, type) are omitted, and the id is rendered in
+    # full and verbatim — never truncated to a prefix.
+    assert state["memory_1"] == (
+        "Id: aaaaaaaa-0000-0000-0000-000000000000 | Content: mem 0"
+    )
 
 
 def test_build_gate_state_limits_conversation_window():
