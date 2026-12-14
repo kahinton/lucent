@@ -4109,7 +4109,18 @@ Returns: JSON with request details, task breakdown, events timeline, memory link
             **_request_visibility_args(user_id, user_role, memory_scope),
         )
         if not req:
-            return json.dumps({"error": "Request not found"})
+            # Echo the id so an invented or mistyped value is visible, and say
+            # plainly that invisibility covers both "no such request" and
+            # "another scope" without revealing which. An out-of-scope id must
+            # not disclose that the row exists.
+            return json.dumps({
+                "error": (
+                    f"Request not found: {request_id}. No request with this id "
+                    "is visible to you. It may not exist, or it may belong to "
+                    "a different user or organization."
+                ),
+                "request_id": request_id,
+            })
 
         memory_access = await _memory_access_service(
             is_admin=user_role in ("admin", "owner") and memory_scope is None,

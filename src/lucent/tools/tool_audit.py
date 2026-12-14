@@ -20,6 +20,68 @@ def _serialize(obj: Any) -> str:
     return str(obj)
 
 
+# The MCP transport frames a tool result as a single SSE message. A payload
+# larger than this many bytes cannot be delivered: the client aborts and the
+# caller receives an unparseable error instead of JSON. ``analyze_tool_failure_
+# patterns`` can legally be called with ``limit=100``, and each pattern carries
+# 3 sample rows plus a nested ``proposal_evidence`` that duplicates the same
+# arrays, so its serialized form can exceed this limit. The response must be
+# bounded server-side so the worst legal argument still returns parseable JSON.
+SSE_FRAME_LIMIT_BYTES = 1_048_576
+# Target comfortably under the hard frame limit, leaving room for JSON-RPC/SSE
+# framing overhead.
+_RESPONSE_BUDGET_BYTES = 900_000
+
+
+def _serialized_size(payload: Any) -> int:
+    """UTF-8 byte length of the exact serialization the tool returns."""
+    return len(json.dumps(payload, default=_serialize).encode("utf-8"))
+
+
+def _bound_analysis_payload(
+    result: dict[str, Any],
+    *,
+    max_bytes: int = _RESPONSE_BUDGET_BYTES,
+) -> dict[str, Any]:
+    """Bound ``analyze_tool_failure_patterns`` output to one transportable frame.
+
+    ``result["patterns"]`` arrives sorted by ``failure_count`` descending, so the
+    order is deterministic and an omitted pattern is predictable: the
+    lowest-value (trailing) patterns are the ones dropped. Reductions are never
+    silent — ``truncated`` is always present and ``patterns_omitted`` counts the
+    whole patterns dropped. Per-pattern detail is shed first (the duplicated
+    ``proposal_evidence``, then ``sample_failures``) so pattern coverage is kept
+    as long as possible.
+    """
+    result["truncated"] = False
+    result["patterns_omitted"] = 0
+    if _serialized_size(result) <= max_bytes:
+        return result
+
+    patterns = result.get("patterns") or []
+    total = len(patterns)
+    result["truncated"] = True
+    result["detail_truncated"] = True
+
+    # Stage 1 — shed per-pattern detail while keeping every pattern.
+    for keep_samples in (1, 0):
+        for pattern in patterns:
+            pattern.pop("proposal_evidence", None)
+            if keep_samples == 0:
+                pattern.pop("sample_failures", None)
+            else:
+                samples = pattern.get("sample_failures") or []
+                pattern["sample_failures"] = samples[:keep_samples]
+        if _serialized_size(result) <= max_bytes:
+            return result
+
+    # Stage 2 — still too large; drop trailing patterns (deterministic order).
+    while patterns and _serialized_size(result) > max_bytes:
+        patterns.pop()
+        result["patterns_omitted"] = total - len(patterns)
+    return result
+
+
 def _parse_json_object(value: dict | str | None) -> dict:
     if value is None:
         return {}
@@ -114,7 +176,9 @@ Returns: JSON containing repeated failure patterns, evidence, and recommended ac
             "Do not create memories for raw audit rows; only definition proposals "
             "or later distilled learning memories should be created."
         )
-        return json.dumps(result, default=_serialize)
+        return json.dumps(
+            _bound_analysis_payload(result), default=_serialize
+        )
 
     @mcp.tool(
         description="""Propose an agent/skill/hook definition improvement for human approval.

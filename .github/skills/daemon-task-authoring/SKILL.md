@@ -117,6 +117,21 @@ Reach for a remote when the work must observe or change a specific machine —
 that host's files, its toolchain, its network position — rather than generic
 code work that any environment could perform.
 
+#### What the Local Executor Cannot Do
+
+The default local placement is the Lucent agent container: `pwd` is `/app`,
+`/Users` does not exist, there is no git binary and no `.git` at any depth,
+and only `/app/src` and `/app/daemon` are mounted read-write plus a read-only
+`/shared`. pytest and source greps work; diffs, branches, and baseline commit
+comparison do not. Any task whose gate or deliverable depends on git — `git diff`,
+`git rev-parse`, branch or HEAD inspection, commit comparison — must set
+`remote_target_id` with `execution_config={"executor": "engine"}`, `backend_id`,
+and `model`; a local dispatch cannot satisfy it, and an edit written to `/app`
+carries no diff and cannot be shipped. A host-tree check that lands locally can
+still run real git via `DOCKER_HOST=tcp://docker-socket-proxy:2375` and a
+read-only bind-mount of the host tree — a fallback reported as a workaround,
+never as a passed placement gate; check git in the first shell call.
+
 ### Target Repository
 
 Every request that involves code work MUST set `target_repo` in owner/repo format. This enables automatic injection of technical memories into the working agent's context. Optionally set `target_paths` to narrow which areas' conventions are loaded.

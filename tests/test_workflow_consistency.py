@@ -231,6 +231,57 @@ class TestTagNormalization:
         )
 
 
+class TestTechnicalMemoryTaskReportHeuristic:
+    """One ambiguous token must not reject an otherwise durable technical memory."""
+
+    _ANCHOR = {"category": "architecture"}
+
+    def test_single_ambiguous_marker_with_daemon_tag_is_accepted(self):
+        validate_memory_content_quality(
+            "technical",
+            "Release builds read the source branch: v.12 from the deploy runbook.",
+            metadata=self._ANCHOR,
+            tags=["daemon"],
+        )
+
+    def test_two_ambiguous_markers_are_rejected(self):
+        with pytest.raises(ValueError, match="task report"):
+            validate_memory_content_quality(
+                "technical",
+                "Release builds read the source branch: v.12, and the rollout is done.",
+                metadata=self._ANCHOR,
+                tags=["daemon"],
+            )
+
+    @pytest.mark.parametrize("tags", [[], ["daemon"]])
+    def test_structural_marker_is_rejected_regardless_of_tags(self, tags):
+        with pytest.raises(ValueError, match="task report"):
+            validate_memory_content_quality(
+                "technical",
+                "## Deliverables\n\nThe release notes live in CHANGELOG.md.",
+                metadata=self._ANCHOR,
+                tags=tags,
+            )
+
+    def test_two_ambiguous_markers_without_tags_are_rejected(self):
+        with pytest.raises(ValueError, match="task report"):
+            validate_memory_content_quality(
+                "technical",
+                "Open a pr: for the change, then confirm task complete.",
+                metadata=self._ANCHOR,
+                tags=[],
+            )
+
+    def test_missing_anchor_still_rejected_by_anchor_rule(self):
+        with pytest.raises(ValueError, match="metadata.category"):
+            validate_memory_content_quality(
+                "technical",
+                "Release builds read the source branch: v.12 from the deploy runbook.",
+                metadata={},
+                tags=["daemon"],
+            )
+
+
 class TestStatusTransitionGuards:
     @pytest.mark.asyncio
     async def test_complete_task_succeeds_for_claimed_and_running(self, wf_repo, wf_org):

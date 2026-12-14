@@ -5,10 +5,11 @@ rendered into a system prompt. Both the daemon (sub-agent dispatch) and the
 server (chat) import these helpers so an agent is composed identically no matter
 which process runs it.
 
-Skills are presented as an on-demand reference list (name, id, description). The
-agent loads a skill's full instructions by calling ``get_skill_definition`` when
-it needs them, mirroring how the cognitive identity references skills rather than
-inlining every skill body into the prompt.
+Skills are presented as a reference list (name, id, description) alongside the
+``<skill_content name="X">`` blocks that carry a granted skill's actual
+instructions. The agent reads a skill from its delivered block; it calls
+``get_skill_definition`` only for a skill it has confirmed is granted and whose
+content is not already in context.
 """
 
 from __future__ import annotations
@@ -23,10 +24,13 @@ MANAGED_TOOLS_HEADER = "--- MANAGED TOOLS ---"
 SKILL_FETCH_TOOL = "get_skill_definition"
 
 _SKILLS_INTRO = (
-    "These skills are reusable procedures available to you. Before doing work "
-    f"that matches a skill, call `{SKILL_FETCH_TOOL}(skill_id)` to load its full "
-    "instructions, then follow them. Do not guess a skill's contents from its "
-    "name."
+    "These skills are reusable procedures available to you. A granted skill's "
+    'content is delivered to you in this prompt as a `<skill_content name="X">` '
+    "block, and that is the primary way to read it — follow the relevant block "
+    "directly. Call "
+    f"`{SKILL_FETCH_TOOL}(skill_id)` only for a skill you have confirmed is "
+    "granted to you and whose content is not already present in your context. "
+    "Do not guess a skill's contents from its name."
 )
 
 _MANAGED_TOOLS_INTRO = (

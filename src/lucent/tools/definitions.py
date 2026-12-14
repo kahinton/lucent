@@ -520,6 +520,36 @@ Returns: JSON with the skill details, or an error if not found."""
         if not org_id:
             return json.dumps({"error": "No organization context"})
 
+        # Reject a non-UUID before the lookup reaches the driver as a bare
+        # error. A value that is not a UUID cannot name a row, so this says
+        # "malformed" rather than implying anything about approval.
+        try:
+            UUID(str(skill_id))
+        except (TypeError, ValueError):
+            return json.dumps({
+                "error": (
+                    f"skill_id must be a UUID; got {skill_id!r}, which is not a "
+                    "valid UUID. The value is echoed exactly as received, so a "
+                    "truncated or invented id is visible here."
+                )
+            })
+
+        # Resolve before applying the consent gate: a nonexistent id must read
+        # as not-found instead of a false claim that the caller has not
+        # approved it. The usage lookup is clearance-driven, so a definition
+        # the caller cannot read resolves to nothing here — the not-found
+        # shape covers both, and another user's definition is never disclosed.
+        skill = await _usage_get_definition_by_id(
+            "skills",
+            skill_id,
+            org_id=str(org_id),
+            user_id=str(user_id) if user_id else None,
+            role=role,
+            memory_scope=memory_scope,
+        )
+        if not skill:
+            return json.dumps({"error": "Skill not found", "skill_id": skill_id})
+
         gate_error = await _capability_gate_error(
             kind="skills",
             resource_id=skill_id,
@@ -531,16 +561,6 @@ Returns: JSON with the skill details, or an error if not found."""
         if gate_error:
             return json.dumps({"error": gate_error, "code": 403})
 
-        skill = await _usage_get_definition_by_id(
-            "skills",
-            skill_id,
-            org_id=str(org_id),
-            user_id=str(user_id) if user_id else None,
-            role=role,
-            memory_scope=memory_scope,
-        )
-        if not skill:
-            return json.dumps({"error": "Skill not found"})
         return json.dumps(skill, default=_serialize)
 
     @mcp.tool(

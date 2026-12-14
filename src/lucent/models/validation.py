@@ -356,15 +356,17 @@ TECHNICAL_MEMORY_ANCHOR_FIELDS = (
     "code_snippet",
     "version_info",
 )
-TECHNICAL_MEMORY_TASK_REPORT_MARKERS = (
+TECHNICAL_MEMORY_TASK_REPORT_STRUCTURAL_MARKERS = (
     "## deliverables",
     "**deliverable**",
     "**deliverables**",
+    "pr link:",
+    "pr creation link:",
+)
+TECHNICAL_MEMORY_TASK_REPORT_AMBIGUOUS_MARKERS = (
     "branch:",
     "commit sha:",
     "pr:",
-    "pr link:",
-    "pr creation link:",
     "task complete",
     "done.",
 )
@@ -481,11 +483,13 @@ def _validate_technical_memory_quality(
     validate_memory_content_length("technical", len(stripped))
 
     preview = stripped[:2_000].lower()
-    marker_count = sum(1 for marker in TECHNICAL_MEMORY_TASK_REPORT_MARKERS if marker in preview)
-    lifecycle_tags = set(normalize_tags(tags or []))
-    if marker_count >= 2 or (
-        marker_count >= 1 and lifecycle_tags & {"daemon", "needs-review", "review-outcome"}
-    ):
+    has_structural_marker = any(
+        marker in preview for marker in TECHNICAL_MEMORY_TASK_REPORT_STRUCTURAL_MARKERS
+    )
+    ambiguous_marker_count = sum(
+        1 for marker in TECHNICAL_MEMORY_TASK_REPORT_AMBIGUOUS_MARKERS if marker in preview
+    )
+    if has_structural_marker or ambiguous_marker_count >= 2:
         raise ValueError(
             "This looks like a task report, PR summary, or deliverable index, "
             "not reusable technical knowledge. Store it as an experience memory "
