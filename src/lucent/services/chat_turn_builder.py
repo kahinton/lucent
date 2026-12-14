@@ -53,6 +53,10 @@ class TurnInput:
     metadata: dict[str, Any] = field(default_factory=dict)
     inbox_id: str | None = None
     attachments: list[dict[str, Any]] = field(default_factory=list)
+    #: Compact provenance rendered with a background event (headline, report
+    #: kind, originating request/task). Only meaningful when ``kind='system'``;
+    #: it never reaches the model, and never carries agent-facing guidance.
+    system_event: dict[str, Any] = field(default_factory=dict)
 
     @property
     def is_system_event(self) -> bool:
@@ -546,6 +550,7 @@ async def build_turn(
         last_message=last_message,
         attachments=attachments,
         input_kind=input.kind,
+        system_event=input.system_event,
     )
     # Delegated work belongs in the model's own context: the conversation is the
     # supervisor of every request it created, so it must never answer "I have no

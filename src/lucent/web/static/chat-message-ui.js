@@ -389,6 +389,21 @@
      * module-level global: the card is rebuilt on every status change, and a
      * collapse the person chose must not spring back open.
      */
+    /**
+     * Background events the person chose to expand.
+     *
+     * Same contract as ``progressCollapsedIds``: the transcript is rebuilt from
+     * scratch on reload and on every report-driven resync, so a choice stored on
+     * the element itself would be lost. Keyed by message id, which survives a
+     * rebuild because it is the durable row identity.
+     */
+    function openBackgroundEvents() {
+        const host = document.getElementById('messages');
+        if (!host) return new Set();
+        if (!host.__bgEventsOpen) host.__bgEventsOpen = new Set();
+        return host.__bgEventsOpen;
+    }
+
     function progressCollapsedIds() {
         const host = document.getElementById('messages');
         if (!host) return new Set();
@@ -1084,23 +1099,80 @@
         return rows.length ? rows[rows.length - 1] : node;
     }
 
+    /**
+     * A background event, collapsed to one quiet line that expands on demand.
+     *
+     * The row is stored as a `user` role message because that is the role the
+     * model must read it in, but it is not the person speaking — rendering it in
+     * their bubble would put words in their mouth after a reload. It is also not
+     * something the person wrote or needs to read every time: it is the record
+     * that the conversation continued on its own. So it collapses to "a message
+     * came back from <request>", with the full text and a link to the request one
+     * click away. A thread with a dozen continuations stays readable.
+     */
+    function renderSystemEventRow(text, msg) {
+        const events = (msg.metadata && msg.metadata.event) || {};
+        // A transcript rebuild re-creates every row, so an expansion the person
+        // chose has to be tracked outside the DOM or it springs shut. Background
+        // events arrive in batches during autonomous work, so losing the open one
+        // on the next poll's rebuild would make the thread unusable.
+        const eventKey = String((msg && msg.id) || (msg && msg.turn_id) || '');
+        const opened = openBackgroundEvents().has(eventKey);
+        const status = String(events.status || '').replace(/_/g, ' ');
+        const subject = events.subject === 'task' ? 'task' : 'request';
+        const headline = String(events.headline || '').trim();
+        const url = String(events.url || '').trim();
+        const summary = headline || (status
+            ? `A ${subject} in this conversation moved to ${status}.`
+            : `A message came back from this conversation's background work.`);
+        const linkHtml = url
+            ? `<a class="bg-event-link" href="${escapeHtml(url)}">View ${subject}</a>`
+            : '';
+        return `
+            <details class="bg-event" data-system-event="1" data-event-key="${escapeHtml(eventKey)}"${opened ? ' open' : ''}>
+                <summary class="bg-event-line">
+                    <span class="bg-event-icon" aria-hidden="true">
+                        <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M2.5 8a5.5 5.5 0 1 1 1.9 4.16" />
+                            <path d="M2.5 12.5V8.8h3.7" />
+                        </svg>
+                    </span>
+                    <span class="bg-event-text">${escapeHtml(summary)}</span>
+                    ${linkHtml}
+                </summary>
+                <div class="bg-event-body">${escapeHtml(text || '')}</div>
+            </details>`;
+    }
+
     function appendUserMessage(container, text, attachments, msg) {
         const div = document.createElement('div');
-        // A background event is stored as a user-role row (that is the role the
-        // model must read it in) but it is not the person speaking. Rendering it
-        // in the user bubble would put words in their mouth after a reload, so it
-        // is shown as a quiet system line instead.
         const isSystemEvent = !!(msg && msg.metadata && msg.metadata.kind === 'system_event');
-        div.className = isSystemEvent ? 'msg-enter px-6 py-2' : 'msg-enter px-6 py-4';
-        const attachmentsHtml = isSystemEvent ? '' : renderMessageAttachmentsHtml(attachments);
-        let textHtml = '';
-        if (text) {
-            textHtml = isSystemEvent
-                ? `<div class="max-w-3xl mx-auto text-[11px] leading-relaxed text-gray-400 italic whitespace-pre-wrap" data-system-event="1">${escapeHtml(text)}</div>`
-                : `<div class="chat-user-bubble max-w-[75%] bg-primary-600 text-white rounded-2xl rounded-br-sm px-4 py-3 text-sm leading-relaxed shadow-sm">${escapeHtml(text)}</div>`;
+        if (isSystemEvent) {
+            div.className = 'msg-enter px-6 py-1';
+            div.innerHTML = `<div class="max-w-3xl mx-auto">${renderSystemEventRow(text, msg)}</div>`;
+            // Record the person's choice so the next transcript rebuild honours
+            // it. No `once`: the element is replaced on rebuild, so listeners
+            // cannot accumulate, and each new node needs its own.
+            const details = div.querySelector('details.bg-event');
+            if (details) {
+                details.addEventListener('toggle', () => {
+                    const key = details.dataset.eventKey || '';
+                    if (!key) return;
+                    const set = openBackgroundEvents();
+                    if (details.open) set.add(key);
+                    else set.delete(key);
+                });
+            }
+            container.appendChild(div);
+            return markTranscriptRow(div, msg);
         }
+        div.className = 'msg-enter px-6 py-4';
+        const attachmentsHtml = renderMessageAttachmentsHtml(attachments);
+        const textHtml = text
+            ? `<div class="chat-user-bubble max-w-[75%] bg-primary-600 text-white rounded-2xl rounded-br-sm px-4 py-3 text-sm leading-relaxed shadow-sm">${escapeHtml(text)}</div>`
+            : '';
         div.innerHTML = `
-            <div class="max-w-3xl mx-auto flex flex-col gap-1 ${isSystemEvent ? '' : 'items-end'}">
+            <div class="max-w-3xl mx-auto flex flex-col items-end gap-1">
                 ${attachmentsHtml}
                 ${textHtml}
             </div>`;

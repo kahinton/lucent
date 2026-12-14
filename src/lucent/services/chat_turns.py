@@ -1219,6 +1219,49 @@ class ChatTurnSpec:
         })
 
 
+def _transcript_event(metadata: dict[str, Any]) -> dict[str, Any]:
+    """Compact provenance for a background event's transcript row.
+
+    The renderer shows a background event as one collapsed line ("a message came
+    back from <request>") that expands on demand, and links out to whatever
+    produced it. That needs three things, all of which the producer already wrote
+    onto the queue row: what to call it, which kind of outcome it was, and where
+    to point.
+
+    Only these fields travel. The row's full input text is the message body, and
+    its ``guidance`` is addressed to the model — surfacing that in a rendered row
+    would put "diagnose it before you describe it" in front of the person as text
+    about them.
+    """
+    request_id = str(metadata.get("request_id") or "").strip()
+    task_id = str(metadata.get("task_id") or "").strip()
+    kind = str(metadata.get("report_kind") or "").strip()
+    event: dict[str, Any] = {
+        "report_kind": kind,
+        "headline": str(metadata.get("headline") or "").strip(),
+    }
+    if request_id:
+        event["request_id"] = request_id
+        # Task outcomes land on the activity page anchored to the task row, the
+        # same deep link Handoff references use, so the click lands on the work
+        # that reported rather than at the top of its request.
+        event["url"] = (
+            f"/activity/{request_id}#task-{task_id}" if task_id else f"/activity/{request_id}"
+        )
+    if task_id:
+        event["task_id"] = task_id
+    # A request-level outcome names the request; a task-level one names the task
+    # and still points at its request, which is where the work is reviewed.
+    status = kind.split(".", 1)[1] if "." in kind else kind
+    if kind.startswith("request."):
+        event["subject"] = "request"
+    elif kind.startswith("task."):
+        event["subject"] = "task"
+    if status:
+        event["status"] = status
+    return event
+
+
 class TurnHandle:
     """Live, in-process state of one executing turn."""
 
@@ -3111,6 +3154,7 @@ class ChatTurnExecutor:
                     source=str(claimed.get("source") or "chat.inbox"),
                     metadata=metadata,
                     inbox_id=str(claimed["id"]),
+                    system_event=_transcript_event(metadata),
                 ),
                 session_id=session_id,
                 surface=str(metadata.get("surface") or "chat"),

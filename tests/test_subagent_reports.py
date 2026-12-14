@@ -1101,10 +1101,17 @@ async def test_a_background_event_is_persisted_as_a_user_turn_with_a_marker(
     from pathlib import Path
 
     js = Path("src/lucent/web/static/chat-message-ui.js").read_text()
-    renderer = js.split("function appendUserMessage(", 1)[1]
-    renderer = renderer.split("function createAssistantMessage(", 1)[0]
-    assert "metadata.kind === 'system_event'" in renderer
-    assert "data-system-event" in renderer
+    row = js.split("function appendUserMessage(", 1)[1]
+    row = row.split("function createAssistantMessage(", 1)[0]
+    assert "metadata.kind === 'system_event'" in row
+    assert "renderSystemEventRow(" in row, (
+        "a background event must render through its own collapsed row, not the "
+        "person's bubble"
+    )
+    # The marker lives on the collapsed block it renders into.
+    collapsed = js.split("function renderSystemEventRow(", 1)[1]
+    collapsed = collapsed.split("function appendUserMessage(", 1)[0]
+    assert "data-system-event" in collapsed
 
 
 @pytest.mark.asyncio

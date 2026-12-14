@@ -1966,10 +1966,23 @@ what it just learned about instead of only describing it.
 
 An event is stored as a `user`-role message — the role the model must read as
 input — carrying `metadata.kind="system_event"`, so it replays but the transcript
-renders it as a system line rather than as something the person said. Its input
-text opens with `[background event]` and states plainly that it grants no new
-authority; the turn's system prompt reinforces that and tells the model to act,
-or to ask with `ask_user` when a decision is genuinely the person's.
+does not present it as something the person said. Its input text opens with
+`[background event]` and states plainly that it grants no new authority; the
+turn's system prompt reinforces that and tells the model to act, or to ask with
+`ask_user` when a decision is genuinely the person's.
+
+In the transcript it collapses to one quiet line — "a message came back from this
+conversation's background work", or the report's headline — that expands to the
+full text and links to the request it came from (`/activity/{request_id}`, or
+`#task-{task_id}` for a task-level outcome). An autonomous conversation can
+produce many of these, and none of them is something the person wrote, so the row
+is deliberately unobtrusive rather than a full message block.
+
+The rendered line is built from a narrow `metadata.event` field — headline,
+outcome kind, request/task ids, and the link — never from the row's full metadata.
+That is a deliberate boundary: the same queue row carries `guidance` addressed to
+the model ("diagnose it before you describe it"), and copying it into a transcript
+row would show the person text about themselves.
 
 Enqueue is idempotent. `pg_notify` is at-least-once and the catch-up sweep
 re-derives the same outcomes from durable state, so each row carries the burst

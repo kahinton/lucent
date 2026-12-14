@@ -258,6 +258,91 @@
 }
 
 /* -------------------------------------------------------------------------
+   Background events (a conversation continuing on its own)
+   -------------------------------------------------------------------------
+   A background event is a transcript row so it survives reload and so the model
+   still reads it on replay — but it is not something the person wrote, and a
+   chat in an autonomous mode can produce many of them. It collapses to a single
+   quiet line that says a message came back and links to what produced it; the
+   full text is one click away. Same visual family as the report card family
+   (line/paper/muted), scaled down so it never competes with the conversation. */
+.bg-event {
+    border-left: 2px solid var(--lucent-line);
+    padding-left: 0.6rem;
+    margin: 0.25rem 0;
+}
+
+.bg-event-line {
+    display: flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-width: 0;
+    cursor: pointer;
+    list-style: none;
+    font-size: 11px;
+    line-height: 1.5;
+    color: var(--lucent-muted);
+}
+
+/* Safari/Chrome draw a disclosure triangle on <summary> that collides with the
+   icon; the state is shown by the icon rotating instead. */
+.bg-event-line::-webkit-details-marker {
+    display: none;
+}
+.bg-event-line::marker {
+    content: '';
+}
+
+.bg-event-line:hover {
+    color: var(--lucent-ink);
+}
+
+.bg-event-icon {
+    flex-shrink: 0;
+    display: inline-flex;
+    width: 12px;
+    height: 12px;
+    transition: transform 120ms ease;
+}
+
+.bg-event-icon svg {
+    width: 100%;
+    height: 100%;
+}
+
+.bg-event[open] > .bg-event-line .bg-event-icon {
+    transform: rotate(90deg);
+}
+
+.bg-event-text {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-style: italic;
+}
+
+.bg-event-link {
+    flex-shrink: 0;
+    color: var(--lucent-teal);
+    text-decoration: none;
+}
+
+.bg-event-link:hover {
+    text-decoration: underline;
+}
+
+.bg-event-body {
+    margin: 0.35rem 0 0.25rem;
+    font-size: 11px;
+    line-height: 1.55;
+    color: var(--lucent-muted);
+    white-space: pre-wrap;
+    max-height: 16rem;
+    overflow-y: auto;
+}
+
+/* -------------------------------------------------------------------------
    Human-in-the-loop interaction cards (tool approval + clarifying question)
    -------------------------------------------------------------------------
    These are prompts, not tool chips: they demand an answer, so they read as a

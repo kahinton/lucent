@@ -605,3 +605,102 @@ async def test_a_retried_turn_can_still_mint_credentials(db_pool, test_user, tes
     assert first, "the first attempt must mint a credential"
     assert second, "a retry must mint its own credential, not collide"
     assert first != second
+
+
+def test_a_background_event_row_is_collapsed_and_linkable():
+    """A row the person did not write must not look like one, or dominate.
+
+    A conversation in an autonomous mode can produce many of these rows, and each
+    is a transcript entry the person never typed. It renders as a collapsed line
+    that says a message came back, expanding on demand, with a link to the request
+    (or the task within it) that produced it — so the events stay available
+    without filling the thread.
+    """
+    from pathlib import Path
+
+    js = Path("src/lucent/web/static/chat-message-ui.js").read_text()
+    renderer = js.split("function renderSystemEventRow(", 1)[1]
+    renderer = renderer.split("function appendUserMessage(", 1)[0]
+
+    # Collapsed by default, and the summary is what is visible.
+    assert '<details class="bg-event"' in renderer
+    assert '<summary class="bg-event-line">' in renderer
+    # It names where the message came from and links out to it.
+    assert "A message came back from this conversation's background work." in renderer
+    assert "events.url" in renderer
+    assert "View ${subject}" in renderer
+    # The full text is present but folded away, not concatenated inline.
+    assert "bg-event-body" in renderer
+
+    css = Path("src/lucent/web/static/chat-message-ui.css").read_text()
+    block = css.split(".bg-event {", 1)[1].split("/* ---", 1)[0]
+    for token in ("var(--lucent-line)", "var(--lucent-muted)", "var(--lucent-teal)"):
+        assert token in block, token
+    # The disclosure marker would collide with the icon.
+    assert "display: none" in css.split(".bg-event-line::-webkit-details-marker {", 1)[1][:80]
+
+
+def test_the_rendered_event_carries_a_link_and_no_agent_guidance():
+    """Only provenance travels; the model's instructions must not be rendered.
+
+    The queue row's metadata also holds ``guidance``, which is addressed to the
+    model ("diagnose it before you describe it"). Copying the metadata wholesale
+    into a transcript row would show the person text about themselves.
+    """
+    from lucent.services.chat_turns import _transcript_event
+
+    event = _transcript_event(
+        {
+            "report_kind": "task.failed",
+            "request_id": "req-1",
+            "task_id": "abc",
+            "headline": "Cause - the test run exited 1.",
+            "guidance": "Diagnose it before you describe it.",
+        }
+    )
+    assert event["url"] == "/activity/req-1#task-abc"
+    assert event["subject"] == "task"
+    assert event["status"] == "failed"
+    assert "guidance" not in event
+    assert "Diagnose" not in str(event)
+
+    # A request-level outcome links to the request itself; a row with no
+    # provenance still renders (summary only), never a broken link.
+    request_event = _transcript_event(
+        {"report_kind": "request.completed", "request_id": "req-2", "headline": "Done."}
+    )
+    assert request_event["url"] == "/activity/req-2"
+    assert "url" not in _transcript_event({"report_kind": "task.completed"})
+
+
+def test_an_expanded_event_survives_a_transcript_rebuild():
+    """The person's choice to expand one event must not be undone by a rebuild.
+
+    The transcript is rebuilt on reload and on every report-driven resync, and an
+    autonomous conversation can produce events in batches. Storing the open state
+    on the element meant it sprang shut on the next rebuild, which made a run of
+    background events unusable. It is keyed by message id and held on the host,
+    the same way the live progress card keeps its collapsed state.
+    """
+    from pathlib import Path
+
+    js = Path("src/lucent/web/static/chat-message-ui.js").read_text()
+
+    helper = js.split("function openBackgroundEvents()", 1)[1]
+    helper = helper.split("function progressCollapsedIds()", 1)[0]
+    assert "__bgEventsOpen" in helper
+    assert "document.getElementById('messages')" in helper
+
+    row = js.split("function appendUserMessage(", 1)[1]
+    row = row.split("function createAssistantMessage(", 1)[0]
+    assert "openBackgroundEvents()" in row
+    assert "details.addEventListener('toggle'" in row
+    # A `once` listener is consumed by the first toggle, so a later rebuild would
+    # render the row open with no way to close it again.
+    toggle_block = row.split("details.addEventListener('toggle'", 1)[1][:200]
+    assert "once: true" not in toggle_block
+
+    renderer = js.split("function renderSystemEventRow(", 1)[1]
+    renderer = renderer.split("function appendUserMessage(", 1)[0]
+    assert "data-event-key" in renderer
+    assert "${opened ? ' open' : ''}" in renderer

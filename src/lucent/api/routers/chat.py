@@ -969,6 +969,7 @@ async def _prepare_persistent_chat_session(
     last_message: str = "",
     attachments: list[dict[str, Any]] | None = None,
     input_kind: str = "user",
+    system_event: dict[str, Any] | None = None,
 ) -> PersistentChatSession:
     """Create/load a DB-backed chat session and persist the current user turn.
 
@@ -983,6 +984,12 @@ async def _prepare_persistent_chat_session(
     transcript UI, and any later reader can tell the two apart. Without that
     marker a background event would become indistinguishable from something the
     person said, and a reload would present it as their own words.
+
+    ``system_event`` is the compact provenance the transcript needs to render the
+    event as one collapsed line with a link back to the request or task that
+    produced it. It is deliberately narrow — a headline, the report kind, and the
+    originating request/task ids — because the full input text is already the
+    message body and the agent-facing guidance must never reach a rendered row.
     """
     turn_id = str(uuid4())
     try:
@@ -1063,6 +1070,9 @@ async def _prepare_persistent_chat_session(
             }
             if input_kind != "user":
                 user_metadata["kind"] = "system_event"
+                event = dict(system_event or {})
+                if event:
+                    user_metadata["event"] = event
             if attachments:
                 from lucent.llm.attachments import get_attachment_store
 
