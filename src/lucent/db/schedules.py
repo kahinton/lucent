@@ -1758,24 +1758,18 @@ class ScheduleRepository:
         omitted the check is org-wide (legacy callers only — every production
         path supplies the owning user).
         """
-        async with scoped_acquire(organization_id=org_id) as conn:
-            signal_count = await conn.fetchval(
-                """
-                SELECT COUNT(*)
-                FROM requests
-                WHERE organization_id = $1::uuid
-                  AND status = 'rejection_processing'
-                  AND ($2::uuid IS NULL OR created_by = $2::uuid)
-                """,
-                org_id,
-                user_id,
-            )
-        if int(signal_count or 0) > 0:
-            return True
-
         from lucent.db.requests import RequestRepository
 
-        targets = await RequestRepository(self.pool).list_planning_targets(
+        request_repo = RequestRepository(self.pool)
+        # One source of truth for the rejection leg: the same counter the
+        # gate action reports as ``rejection_processing_count``.
+        rejection_count = await request_repo.count_rejection_processing(
+            org_id, user_id=user_id
+        )
+        if rejection_count > 0:
+            return True
+
+        targets = await request_repo.list_planning_targets(
             org_id,
             user_id=user_id,
             role="daemon",

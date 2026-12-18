@@ -4049,6 +4049,37 @@ class RequestRepository:
             "has_more": offset + len(rows) < total_count,
         }
 
+    async def count_rejection_processing(
+        self,
+        org_id: str,
+        *,
+        user_id: str | None = None,
+    ) -> int:
+        """Count requests currently sitting in ``rejection_processing``.
+
+        A rejected request stays here until the rejection loop clears it, so
+        it is real pending work even though it is not a plannable goal
+        milestone. ``user_id`` scopes the count to requests the owner
+        created (``created_by``), matching
+        ``ScheduleRepository.cognitive_planning_has_work``. When it is
+        omitted the count is org-wide (legacy callers only).
+        """
+        async with scoped_acquire_on(
+            self.pool, organization_id=org_id
+        ) as conn:
+            count = await conn.fetchval(
+                """
+                SELECT COUNT(*)
+                FROM requests
+                WHERE organization_id = $1::uuid
+                  AND status = 'rejection_processing'
+                  AND ($2::uuid IS NULL OR created_by = $2::uuid)
+                """,
+                UUID(org_id),
+                UUID(user_id) if user_id else None,
+            )
+        return int(count or 0)
+
     async def list_planning_targets(
         self,
         org_id: str,
@@ -4067,18 +4098,27 @@ class RequestRepository:
           - Goal metadata.status is 'active' (or missing — treated as active)
           - The goal's first 'active' milestone (if it has milestones) has
             no ``start_after`` set OR ``start_after`` is in the past
-          - The (goal_id, milestone_index) pair has no open request
-            already targeting it via the structured fields. We use the
-            structured fields (NOT request_memories) because that's the
-            exact in-flight key. The match is strict — ``IS NOT DISTINCT
-            FROM`` — so a NULL milestone index ("advances the whole
-            goal") matches only NULL and does not hide the goal's
-            per-milestone targets. The same key the create-time dedup
-            (``_create_request_in_conn``) and the late-link guard
-            (``link_request_memory``) apply.
+          - The goal has no open request already advancing ANY of its
+            active milestones, matched on the structured fields
+            (``goal_memory_id`` / ``goal_milestone_index``, NOT
+            ``request_memories``) — the same in-flight key the
+            create-time dedup (``_create_request_in_conn``) and the
+            late-link guard (``link_request_memory``) write.
+
+            Coverage is goal-level across active milestones: an open
+            request filed against M6 covers the goal for M1 too. The old
+            per-pair match offered the goal again every cycle for a
+            milestone no request covered, so a goal with more than one
+            active milestone whose real work was in flight was re-picked
+            forever and burned a model session each time. A whole-goal
+            request (NULL milestone index) covers only a goal with no
+            milestones; it does not hide the per-milestone work of a
+            milestone-bearing goal. Terminal requests
+            (``completed``/``cancelled``) never cover anything.
 
         Open-ended goals (no milestones array) are returned with
-        ``next_milestone_index=None`` and the goal-level dedup applies.
+        ``next_milestone_index=None`` and are covered only by an open
+        whole-goal (NULL milestone index) request.
 
         Returns a list of dicts:
             {
@@ -4180,23 +4220,29 @@ class RequestRepository:
                     continue
 
                 # Dedup against the structured (goal_memory_id,
-                # goal_milestone_index) fields. If an open request already
-                # targets this exact pair, skip — the planner shouldn't
-                # double-up. The match is strict: a NULL milestone index
-                # ("advances the whole goal") matches only NULL, so an
-                # open whole-goal request no longer hides this goal's
-                # per-milestone targets. This is the same key the
-                # create-time dedup and link_request_memory's guard use.
+                # goal_milestone_index) fields. An open request that
+                # advances ANY active milestone of this goal covers the
+                # whole goal for this cycle: the planner must not be
+                # handed the same goal again for a different milestone
+                # while its real work is already in flight. Terminal
+                # requests never cover. A NULL milestone index
+                # ("advances the whole goal") covers only a goal with no
+                # milestones, so it does not hide per-milestone work.
+                covered_indexes = summary["active_indexes"]
                 in_flight = await conn.fetchval(
                     """SELECT 1 FROM requests
                        WHERE organization_id = $1::uuid
                          AND goal_memory_id = $2::uuid
-                         AND goal_milestone_index IS NOT DISTINCT FROM $3
                          AND status NOT IN ('completed', 'cancelled')
+                         AND (
+                             goal_milestone_index = ANY($3::int[])
+                             OR ($4::boolean AND goal_milestone_index IS NULL)
+                         )
                        LIMIT 1""",
                     UUID(org_id),
                     str(row["id"]),
-                    next_idx,
+                    covered_indexes,
+                    next_idx is None,
                 )
                 if in_flight:
                     continue
@@ -6963,7 +7009,7 @@ AND (
             for row in stuck_rows:
                 request_org_id = str(row["organization_id"])
                 review_task = await conn.fetchrow(
-                    """SELECT id, status, result, error
+                    """SELECT id, status, result, error, completed_at
                          FROM tasks
                         WHERE request_id = $1
                           AND (agent_type = 'request-review'
@@ -7011,6 +7057,86 @@ AND (
                         fixed += 1
                     continue
                 decision = _recorded_review_decision(review_task["result"])
+                # A recorded decision only speaks for the outputs that existed
+                # when it was written. If some *other* task in the request has
+                # completed (or a remote job has finished) after the review
+                # recorded its verdict, the verdict has already been served: its
+                # rework was dispatched and has since produced new output.
+                # Re-applying it here discards that improved output and re-opens
+                # work that already ran — observed live as a request looping
+                # review → needs_rework → review while the finished rework was
+                # thrown away each sweep. The stale verdict is not applied and
+                # no task is reopened; the current outputs need a fresh review,
+                # which is recorded once so the stall is visible.
+                #
+                # The reference instant is the review task's own completion
+                # *event*, not `tasks.completed_at`: the event is stamped by the
+                # database clock and `completed_at` by the application clock, and
+                # on this stack the DB clock runs tens of milliseconds ahead of
+                # the host. Comparing across the two would mark an earlier task's
+                # completion as "later" whenever it landed inside that skew
+                # (proved: a work task completed ~27 ms before the review was
+                # treated as a superseding completion). Both sides of the guard
+                # comparison are DB timestamps.
+                decision_at = await conn.fetchval(
+                    """SELECT created_at FROM task_events
+                        WHERE task_id = $1
+                          AND event_type IN ('completed', 'remote_finished')
+                        ORDER BY created_at DESC
+                        LIMIT 1""",
+                    review_task["id"],
+                )
+                if decision_at is None and review_task["completed_at"] is not None:
+                    # Fallback for a review task whose completion event is
+                    # missing: `completed_at` is written by the application
+                    # clock, and the database clock runs tens of milliseconds
+                    # ahead of it, so give a second of slack before treating an
+                    # earlier completion as superseding. Erring towards replay
+                    # keeps the pre-existing behaviour: a false replay discards
+                    # real work, a missed one leaves a visible stall.
+                    decision_at = review_task["completed_at"] + timedelta(seconds=1)
+                superseded = decision is not None and decision_at is not None and bool(
+                    await conn.fetchval(
+                        """SELECT 1 FROM task_events e
+                            JOIN tasks t ON t.id = e.task_id
+                           WHERE t.request_id = $1
+                             AND e.task_id <> $3
+                             AND e.event_type IN ('completed', 'remote_finished')
+                             AND e.created_at > $2
+                           LIMIT 1""",
+                        row["id"],
+                        decision_at,
+                        review_task["id"],
+                    )
+                )
+                if superseded:
+                    existing = await conn.fetchval(
+                        """SELECT 1 FROM task_events
+                            WHERE task_id = $1
+                              AND event_type = 'request_review_superseded'""",
+                        review_task["id"],
+                    )
+                    if not existing:
+                        # The name must fit task_events.event_type VARCHAR(32).
+                        await self.add_task_event(
+                            str(review_task["id"]),
+                            "request_review_superseded",
+                            "Request is in review with a recorded decision that "
+                            "has already been served: a task completed after the "
+                            "review decided, so the rework it asked for has "
+                            "already run. The recorded decision is not re-applied "
+                            "and no task is reopened; the current task outputs "
+                            "need a fresh review.",
+                            {
+                                "reconciled": True,
+                                "reason": "decision_superseded_by_later_completion",
+                                "recorded_decision": decision,
+                                "decided_at": decision_at.isoformat(),
+                            },
+                            org_id=request_org_id,
+                        )
+                        fixed += 1
+                    continue
                 if decision == "APPROVED":
                     updated = await self.update_request_status(
                         str(row["id"]),

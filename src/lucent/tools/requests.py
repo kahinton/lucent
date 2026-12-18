@@ -4,12 +4,13 @@ import json
 import logging
 import os
 import re
-from typing import Any
+from typing import Annotated, Any
 from uuid import UUID
 
 import httpx
 from mcp.server import MCPServer as FastMCP
 from mcp.server.mcpserver.exceptions import ToolError
+from pydantic import BeforeValidator
 
 from lucent.auth import get_current_api_key_info
 from lucent.constants import (
@@ -881,6 +882,7 @@ async def _prepare_task_spec(
     ctx: dict,
     request_model: str | None = None,
     request_backend_id: str | None = None,
+    request_remote_target_id: str | None = None,
 ) -> tuple[dict | None, str | None]:
     """Validate one task-plan entry and normalize it for insertion.
 
@@ -954,6 +956,20 @@ async def _prepare_task_spec(
             effective_config = decision_config
         elif resolved_kind == "fusion":
             effective_config = fusion_config
+    # --- Remote placement inheritance ------------------------------------
+    # A remote pin authored on the request applies to every agent entry that
+    # does not name its own. Such a task must run a real agent session on the
+    # remote, so an entry that names no execution at all gets the engine
+    # executor supplied — the same config `create_task` would have demanded.
+    # Decision and script kinds never run on a remote (they resolve their own
+    # placement), so they are left alone rather than rejected.
+    remote_target_id = spec.get("remote_target_id") or None
+    inherited_remote = False
+    if not remote_target_id and resolved_kind == "agent":
+        remote_target_id = request_remote_target_id or None
+        inherited_remote = bool(remote_target_id)
+    if inherited_remote and effective_config is None:
+        effective_config = {"executor": "engine"}
     try:
         validate_task_kind_payload(resolved_kind, effective_config)
     except ValueError as exc:
@@ -984,7 +1000,6 @@ async def _prepare_task_spec(
     # A remote runs the task in its own environment, so a sandbox on the same
     # task would be silently ignored. Reject the combination rather than
     # pretending both apply.
-    remote_target_id = spec.get("remote_target_id") or None
     remote_name: str | None = None
     if remote_target_id:
         if sandbox_template_id or sandbox_overrides:
@@ -1027,7 +1042,12 @@ async def _prepare_task_spec(
                     "the 'engine' executor, or write the work as a fenced shell "
                     "block."
                 )
-            if not (backend_id or model):
+            # The request-level pin counts here: an inherited remote has no
+            # entry-level backend_id/model, and refusing it would make the
+            # inherited placement unusable.
+            if not (
+                backend_id or model or request_backend_id or request_model
+            ):
                 return None, (
                     "A remote engine session needs an explicit backend_id (see "
                     "list_engines) and usually a model."
@@ -1522,6 +1542,45 @@ def _summarize_bounded_results(
     return req
 
 
+def _coerce_json_argument(value: Any, field: str) -> Any:
+    """Decode a structured argument that arrived as JSON text.
+
+    MCP clients sometimes serialize a structured argument (a task plan, a
+    config object) as its JSON string. Both spellings describe the same call,
+    so a string is decoded here and anything else is handed to pydantic's
+    normal validation unchanged. A malformed string raises with the received
+    text echoed, so the caller sees exactly what was rejected instead of a
+    generic type error.
+    """
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError(
+            f"{field} must be a valid JSON string; received {value!r} "
+            f"({exc.msg} at position {exc.pos})"
+        ) from exc
+
+
+def _coerce_task_plan_argument(value: Any) -> Any:
+    """Decode ``task_plan`` and each entry's ``execution_config`` from JSON text."""
+    plan = _coerce_json_argument(value, "task_plan")
+    if not isinstance(plan, list):
+        return plan
+    normalized: list[Any] = []
+    for entry in plan:
+        if isinstance(entry, dict) and isinstance(entry.get("execution_config"), str):
+            entry = {
+                **entry,
+                "execution_config": _coerce_json_argument(
+                    entry["execution_config"], "execution_config"
+                ),
+            }
+        normalized.append(entry)
+    return normalized
+
+
 def register_request_tools(mcp: FastMCP) -> None:
     """Register request tracking tools with the MCP server."""
 
@@ -1577,7 +1636,11 @@ from what actually gets scheduled. Each entry accepts the same fields as
 sub-tasks. Every entry is validated before the request is written.
 
 REMOTE PLACEMENT: an entry may carry `remote_target_id` to run that task on a
-registered remote instead of locally. Call `list_remotes` first, use only an
+registered remote instead of locally, and `remote_target_id` on the request
+itself pins every agent entry that does not name its own (an inherited pin also
+supplies `execution_config={'executor': 'engine'}`, so the task runs a real
+agent session on the remote rather than in the local executor). A request-level
+pin requires a `task_plan`. Call `list_remotes` first, use only an
 `active` remote's id, and write the description to match that remote's
 `description_contract` — a remote running the `shell` executor only executes
 fenced sh/bash/shell/zsh/console code blocks. `remote_target_id` cannot be
@@ -1625,6 +1688,10 @@ status — the answer arrives on its own.
     requested_model: Optional model the daemon should run for this request
         (usually one of the backend's models). Inherited by tasks that do not
         name a model.
+    remote_target_id: Optional remote instance id (from list_remotes). Pins
+        every agent task in `task_plan` that does not set its own
+        `remote_target_id` to run on that remote as an engine session; requires
+        `task_plan`. Omit to run the work locally.
     decomposition_mode: 'planner' (daemon decomposes) or 'author' (you
         decompose). Omit to let `task_plan` decide: a non-empty task_plan
         makes this request author-owned automatically.
@@ -1648,8 +1715,11 @@ do."""
         target_paths: list[str] | None = None,
         backend_id: str | None = None,
         requested_model: str | None = None,
+        remote_target_id: str | None = None,
         decomposition_mode: str = "",
-        task_plan: list[dict] | None = None,
+        task_plan: Annotated[
+            list[dict] | None, BeforeValidator(_coerce_task_plan_argument)
+        ] = None,
     ) -> str:
         user_id, org_id, _, memory_scope, _ = await _get_current_user_context()
         if not org_id:
@@ -1698,6 +1768,21 @@ do."""
             if backend_error:
                 return json.dumps({"error": backend_error})
 
+        # A remote pin is only carried by authored tasks. Letting the planner
+        # decompose with a pin set would drop it silently and run the work in
+        # the local executor — exactly the failure this pin exists to prevent.
+        if remote_target_id and not task_plan:
+            return json.dumps(
+                {
+                    "error": (
+                        "remote_target_id requires a task_plan: a planner "
+                        "decomposition has nowhere to carry the pin, so the "
+                        "tasks would run locally. Author the task plan, or "
+                        "drop remote_target_id to run the work locally."
+                    )
+                }
+            )
+
         # Every task in the plan is validated before anything is written, so a
         # bad spec can never leave a half-authored request behind.
         prepared_specs: list[dict] = []
@@ -1714,6 +1799,7 @@ do."""
                     ctx=authoring_ctx,
                     request_model=requested_model,
                     request_backend_id=backend_id,
+                    request_remote_target_id=remote_target_id,
                 )
                 if error:
                     return json.dumps({"error": f"task_plan[{index}]: {error}"})
@@ -4778,7 +4864,9 @@ the rules the planner used to have to reason about by hand:
   - Goal must be active (metadata.status='active' or missing)
   - Goal must have at least one milestone with status='active', OR no
     milestones array at all (open-ended goals)
-  - Goal must NOT already have an open request linked to it (no duplicates)
+  - Goal must NOT already have an open request advancing ANY of its
+    active milestones (coverage is goal-level, so a request filed against
+    M6 also covers M1; a whole-goal request covers only an open-ended goal)
 
 For each plannable goal, the FIRST active milestone is computed for you and
 returned in 'next_milestone_index' / 'next_milestone_description'. The
@@ -4797,14 +4885,24 @@ Args:
             and never rebuild it from memory of a previous turn. If you only have a short
             form, re-read the record that owns the id.
     limit: Maximum goals to return (default 50).
+    include_rejection_signal: When true, return an object instead of a bare
+        list: {"targets": [...], "rejection_processing_count": N}. N counts
+        this user's requests sitting in rejection_processing — real pending
+        work that is not a goal milestone. The cognitive-planning gate
+        declares only this tool, so this is the one call it can use to see
+        that class of work.
 
 Returns: JSON list of {goal_id, goal_title, next_milestone_index,
     next_milestone_description, suggested_title, total_milestones,
-    active_milestone_indexes, completed_milestone_count}."""
+    active_milestone_indexes, completed_milestone_count} — or, with
+    include_rejection_signal, {"targets": [...],
+    "rejection_processing_count": N}.
+    """
     )
     async def list_planning_targets(
         user_id: str = "",
         limit: int = 50,
+        include_rejection_signal: bool = False,
     ) -> str:
         caller_user_id, org_id, _, _, _ = await _get_current_user_context()
         if not org_id:
@@ -4821,6 +4919,16 @@ Returns: JSON list of {goal_id, goal_title, next_milestone_index,
             user_id=effective_user_id,
             limit=limit,
         )
+        if include_rejection_signal:
+            rejection_count = await repo.count_rejection_processing(
+                str(org_id), user_id=effective_user_id
+            )
+            return json.dumps(
+                {
+                    "targets": targets,
+                    "rejection_processing_count": rejection_count,
+                }
+            )
         return json.dumps(targets)
 
     @mcp.tool(

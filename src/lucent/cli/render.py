@@ -349,10 +349,13 @@ class Renderer:
         elif etype == "subagent_report":
             self._delegated(event)
         elif etype == "hook_context":
+            # The server names the hook in ``hook`` and the injection summary in
+            # ``text`` (the same fields the web UI reads). ``name``/``summary``
+            # are kept as fallbacks for older payloads.
             self._chip(
                 "·",
-                event.get("name") or "hook",
-                event.get("summary") or event.get("detail"),
+                event.get("hook") or event.get("name") or "hook",
+                event.get("text") or event.get("summary") or event.get("detail"),
             )
         elif etype == "turn_finished":
             self._turn_finished(event)
