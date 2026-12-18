@@ -155,6 +155,7 @@
 
             <form method="POST" action="/login" class="space-y-4">
                 <input type="hidden" name="{{ csrf_field_name }}" value="{{ csrf_token }}">
+                <input type="hidden" name="next" value="{{ next_url }}">
                 {% for field in fields %}
                 <div>
                     <label for="{{ field.name }}" class="login-label block text-sm font-medium mb-1">

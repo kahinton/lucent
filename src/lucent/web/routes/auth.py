@@ -31,6 +31,7 @@ from lucent.db import SsoConnectionRepository, get_pool
 # this module; the model-listing/enabling logic itself now lives in
 # ``lucent.bootstrap`` (shared with the non-interactive CLI).
 from lucent.db.models import ModelRepository  # noqa: F401
+from lucent.identity import safe_return_to
 from lucent.public_url import mcp_endpoint_url
 
 from ._shared import (
@@ -57,6 +58,7 @@ async def _render_login_page(
     *,
     error: str | None = None,
     status_code: int = 200,
+    next_url: str = "/",
 ):
     """Render login with a synchronized CSRF form token and cookie."""
     csrf_token = _get_csrf_for_request(request)
@@ -93,6 +95,7 @@ async def _render_login_page(
             "notice": notice,
             "csrf_token": csrf_token,
             "csrf_field_name": CSRF_FIELD_NAME,
+            "next_url": next_url,
             "fields": provider.get_login_fields(),
             "sso_connections": sso_connections,
             "single_organization": single_organization,
@@ -144,23 +147,27 @@ async def _render_setup_page(
 
 
 @router.get("/login", response_class=HTMLResponse)
-async def login_page(request: Request, error: str | None = None):
+async def login_page(request: Request, error: str | None = None, next: str | None = None):
     """Render the login page."""
     pool = await get_pool()
     first_run = await is_first_run(pool)
     if first_run:
         return RedirectResponse(url="/setup", status_code=303)
 
-    # If already logged in, redirect to dashboard
+    # Where to send the user after a successful login. Same-origin relative
+    # paths only; anything else (absolute URLs, ``//host``) falls back to "/".
+    next_url = safe_return_to(next)
+
+    # If already logged in, redirect to the requested page (not always chat).
     session_token = request.cookies.get(SESSION_COOKIE_NAME)
     if session_token:
         from lucent.auth_providers import validate_session
 
         user = await validate_session(pool, session_token)
         if user:
-            return RedirectResponse("/", status_code=303)
+            return RedirectResponse(next_url, status_code=303)
 
-    return await _render_login_page(request, error=error)
+    return await _render_login_page(request, error=error, next_url=next_url)
 
 
 @router.post("/login")
@@ -169,6 +176,10 @@ async def login_submit(request: Request):
     form = await request.form()
     csrf_form_token = str(form.get(CSRF_FIELD_NAME, ""))
     await _check_csrf(request, form_token=csrf_form_token)
+
+    # Carried through the form from the GET page; validated again here because
+    # a hidden field is attacker-controlled. A rejected value falls back to "/".
+    next_url = safe_return_to(str(form.get("next") or ""))
 
     # Rate limit login attempts by IP (proxy-aware)
     from lucent.rate_limit import get_client_ip, get_login_limiter
@@ -182,6 +193,7 @@ async def login_submit(request: Request):
             request,
             error=f"Too many login attempts. Please try again in {retry_after} seconds.",
             status_code=429,
+            next_url=next_url,
         )
 
     pool = await get_pool()
@@ -197,6 +209,7 @@ async def login_submit(request: Request):
             request,
             error="An unexpected error occurred. Please try again later.",
             status_code=500,
+            next_url=next_url,
         )
 
     if user is None:
@@ -209,6 +222,7 @@ async def login_submit(request: Request):
             request,
             error="Invalid credentials. Please try again.",
             status_code=401,
+            next_url=next_url,
         )
 
     # Create session
@@ -220,10 +234,11 @@ async def login_submit(request: Request):
             request,
             error="An unexpected error occurred. Please try again later.",
             status_code=500,
+            next_url=next_url,
         )
 
     params = get_cookie_params()
-    response = RedirectResponse("/", status_code=303)
+    response = RedirectResponse(next_url, status_code=303)
     response.set_cookie(
         key=SESSION_COOKIE_NAME,
         value=token,

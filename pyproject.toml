@@ -71,6 +71,13 @@ dependencies = [
     "azure-mgmt-containerinstance>=11.0.0",
     # ACI exec is a raw WebSocket (password frame first, then output frames).
     "websockets>=17.4.0",
+    # Interactive input for `lucent-cli chat`: completion menus, a live
+    # toolbar and history search. A base dependency, not an extra — a CLI that
+    # loses its menus when installed from a plain `pip install lucent` is a
+    # broken CLI. Pure Python, no compiled extensions, so the server image
+    # costs nothing for it; the CLI imports it lazily so the server never
+    # loads it.
+    "prompt_toolkit>=3.0,<4.0",
 ]
 
 [project.urls]
@@ -111,6 +118,15 @@ tools-images = [
 [project.scripts]
 lucent = "lucent.server:main"
 lucent-daemon = "daemon.daemon:main"
+# First-party terminal client. Deliberately separate from `lucent` (the server):
+# the CLI is a client of a running instance and does no server work.
+lucent-cli = "lucent.cli.main:main"
+# Runs the stdlib-only remote agent that the wheel ships under
+# ``lucent/_shipped/``. `lucent-cli remote bootstrap` installs credentials and
+# prints this as the start command on a host that never had a checkout. The
+# launcher imports only stdlib plus the agent file (no server/API/CLI modules),
+# because Dockerfile copies /usr/local/bin/lucent* into the server image too.
+lucent-remote-agent = "lucent.remote_agent_launcher:main"
 # Provisioning CLIs. `lucent-migrate` applies (or rolls back) schema migrations
 # and exits; `lucent-bootstrap` creates the first user/org/model non-interactively
 # so a fresh instance can be provisioned without a browser.
@@ -133,6 +149,16 @@ lucent-ops-console = "ops_console.app:main"
 # ``ops_console`` is the standalone local org-admin console: also a top-level
 # package, and deliberately *not* part of the server image's runtime surface.
 packages = ["src/lucent", "daemon", "ops_console"]
+
+[tool.hatch.build.targets.wheel.force-include]
+# The remote agent is a single stdlib-only file living at the repository root,
+# outside every packaged directory, so `packages` above cannot carry it and a
+# fresh `pip install lucent` had no way to provision a remote. `force-include`
+# places it (and its shell wrapper) inside the installed package as package
+# data, where `lucent.cli.bootstrap` discovers it via the package location.
+# The agent stays where it is on disk: copyable onto a bare host unchanged.
+"scripts/lucent_remote_agent.py" = "lucent/_shipped/lucent_remote_agent.py"
+"scripts/start_remote_agent.sh" = "lucent/_shipped/start_remote_agent.sh"
 
 [tool.ruff]
 target-version = "py312"

@@ -43,7 +43,8 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
-from lucent.auth_providers import SESSION_COOKIE_NAME, validate_session
+from lucent.api.deps import authenticate_request, current_user_context_dict
+from lucent.auth_providers import SESSION_COOKIE_NAME
 from lucent.db import UserRepository, get_pool
 from lucent.db.llm_sessions import title_from_message
 from lucent.llm.engine_registry import capabilities_for
@@ -67,6 +68,7 @@ from lucent.settings import (
     session_experience_timeout_seconds,
 )
 from lucent.tool_policy import CHAT_ALLOWED_TOOLS
+from lucent.web.routes.chat import _InteractionAnswer as InteractionResolveBody
 
 logger = get_logger("chat")
 
@@ -382,22 +384,17 @@ class PersistentChatSession:
 
 
 async def _get_session_user(request: Request):
-    """Authenticate via session cookie (same as web routes)."""
-    session_token = request.cookies.get(SESSION_COOKIE_NAME)
-    if not session_token:
-        raise HTTPException(401, "Not authenticated")
-    logger.debug("Session token present for chat request")
-    pool = await get_pool()
-    user = await validate_session(pool, session_token)
-    if not user:
-        raise HTTPException(401, "Session expired")
-    try:
-        from lucent.auth import set_current_user
+    """Authenticate the chat surface by web session OR bearer credential.
 
-        set_current_user(user)
-    except Exception:
-        pass
-    return user, pool
+    Delegates to the shared API-key-or-session dependency so a first-party CLI
+    ``hs_`` key can drive chat exactly as a browser session does. The return
+    shape (``(user_dict, pool)``) is unchanged for every route body below.
+    """
+    current_user = await authenticate_request(
+        request, request.headers.get("authorization")
+    )
+    pool = await get_pool()
+    return current_user_context_dict(current_user), pool
 
 
 def _render_pending_capabilities_notice(pending: list[dict[str, Any]]) -> str:
@@ -2186,10 +2183,12 @@ async def chat_intro_summary(request: Request):
 
 @router.get("/status")
 async def chat_status(request: Request):
-    """Check if chat is configured and available."""
-    session_token = request.cookies.get(SESSION_COOKIE_NAME)
-    if not session_token:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+    """Check if chat is configured and available.
+
+    Authenticated through the shared session-or-bearer helper, so a `cli` key
+    can use this as a cheap liveness probe exactly as a browser session does.
+    """
+    await _get_session_user(request)
 
     from lucent.llm import get_engine_name
 
@@ -2521,3 +2520,118 @@ async def cancel_chat_turn(request: Request, turn_id: str):
             requested_at.isoformat() if requested_at is not None else None
         ),
     }
+
+
+@router.post("/interactions/{request_id}/resolve")
+async def resolve_chat_interaction(
+    request: Request, request_id: str, body: InteractionResolveBody
+):
+    """Deliver the person's answer to a waiting tool call or clarifying question.
+
+    REST counterpart of the browser's ``POST /chat/interactions/{id}/resolve``:
+    it accepts the same body and makes the same broker call, but authenticates
+    by web session *or* bearer credential, so a first-party CLI key can finish
+    an interactive turn instead of being redirected to the login page. There is
+    deliberately no CSRF check here — this is not a browser form and a terminal
+    cannot supply a CSRF cookie; the credential is the authority.
+
+    The broker owns both ownership and liveness: an interaction belonging to
+    another user, an unknown id, and one already answered all return ``None``.
+    They are reported as the same 404 so existence is not leaked, and a repeated
+    answer is a clean 404 rather than a crash.
+    """
+    user, _pool = await _get_session_user(request)
+
+    from lucent.llm.tool_approval import interaction_broker
+
+    if body.decision is not None:
+        resolved = interaction_broker.resolve(
+            request_id,
+            answer={
+                "decision": body.decision,
+                "remember": bool(body.remember),
+                "note": body.note,
+            },
+            session_id=body.session_id,
+            user_id=str(user["id"]),
+        )
+        if resolved is None:
+            raise HTTPException(
+                status_code=404, detail="This tool request is no longer waiting"
+            )
+        return {"request_id": request_id, "decision": body.decision, "status": "resolved"}
+
+    answers = (
+        [entry.model_dump() for entry in body.answers]
+        if body.answers is not None
+        else None
+    )
+    resolved = interaction_broker.resolve(
+        request_id,
+        answer={"answer": body.answer, "choice": body.choice, "answers": answers},
+        session_id=body.session_id,
+        user_id=str(user["id"]),
+    )
+    if resolved is None:
+        raise HTTPException(status_code=404, detail="This question is no longer waiting")
+    return {"request_id": request_id, "answered": True, "status": "resolved"}
+
+
+class LocalToolResultBody(BaseModel):
+    """The result a client produced for a tool it executed on its own machine."""
+
+    result: str = Field(
+        description="The tool's output exactly as the client produced it. The server "
+        "relays it to the model labelled as coming from the user's local machine; it "
+        "does not interpret or validate it."
+    )
+
+
+@router.post("/interactions/{request_id}/tool-result")
+async def deliver_local_tool_result(
+    request: Request, request_id: str, body: LocalToolResultBody
+):
+    """Deliver a client-executed tool's result to the turn waiting on it.
+
+    The counterpart of the ``tool_execution_request`` event: a local tool (see
+    ``lucent.services.local_tool_bridge``) hands the model's call to the user's
+    own client, whose answer comes back here. Authentication and resolution are
+    the same as the resolve route above — session or bearer, and the broker
+    owns ownership and liveness, so a foreign user's interaction, an unknown
+    id, and one already answered are all the same 404.
+
+    No path or content validation happens here on purpose. The filesystem in
+    question is not reachable from the server, so a server-side check would be
+    theatre; the client confines itself (see the bridge module's security note).
+
+    The size cap is the one thing the server must enforce: an oversized result
+    would bloat the turn's event stream and the model's context, so it is
+    refused with 413 before the pending interaction is consumed.
+    """
+    user, _pool = await _get_session_user(request)
+
+    from lucent.llm.tool_approval import interaction_broker
+    from lucent.services.local_tool_bridge import MAX_TOOL_RESULT_BYTES
+
+    size = len(body.result.encode("utf-8"))
+    if size > MAX_TOOL_RESULT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"Tool result is {size} bytes, which exceeds the "
+                f"{MAX_TOOL_RESULT_BYTES}-byte limit. Return a smaller result "
+                "(narrow the path or add a filter)."
+            ),
+        )
+
+    resolved = interaction_broker.resolve(
+        request_id,
+        answer={"result": body.result},
+        session_id=None,
+        user_id=str(user["id"]),
+    )
+    if resolved is None:
+        raise HTTPException(
+            status_code=404, detail="This tool request is no longer waiting"
+        )
+    return {"request_id": request_id, "status": "resolved"}

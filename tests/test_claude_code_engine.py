@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import logging
 import os
 
@@ -462,4 +463,126 @@ async def test_system_prompt_file_removed_when_session_raises(fake_sdk, monkeypa
 
     assert result is None
     assert paths and not os.path.exists(paths[0])
+
+
+# ── launch failure (E2BIG) is named, never an opaque Errno 7 ────────────────
+
+#: A review prompt whose task outputs total more than the measured per-argument
+#: limit (131071 bytes on this platform). Well over d0434836's 41529-char task
+#: output, which the review embeds alongside the agent definition and context.
+_REVIEW_SIZED_PROMPT = "TASK OUTPUT: " + ("x" * 200_000)
+
+
+async def test_argv_overflow_launch_failure_is_named_and_actionable(
+    fake_sdk, monkeypatch
+):
+    """A launch failure must carry a named reason and the payload sizes.
+
+    Failing-first: before this path, the error event content was only the raw
+    ``OSError``/SDK text (``Argument list too long``), which leaves the review
+    request parked on ``no_recorded_decision`` with no actionable cause.
+    """
+    errors: list = []
+
+    async def _query(*, prompt, options=None):
+        raise OSError(errno.E2BIG, "Argument list too long")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(cce, "_query", _query)
+    engine = cce.ClaudeCodeEngine()
+    result = await engine.run_session_streaming(
+        model="m",
+        system_message=_REVIEW_SIZED_PROMPT,
+        prompt="Execute this task",
+        on_event=lambda event: (
+            errors.append(event.content)
+            if event.type == SessionEventType.ERROR
+            else None
+        ),
+    )
+
+    assert result is None
+    assert errors
+    message = errors[-1]
+    # Named, with the bound and both payload sizes — not just "Errno 7".
+    assert "could not start" in message.lower()
+    assert "E2BIG" in message
+    assert str(cce.ARGV_PER_ELEMENT_LIMIT_BYTES) in message
+    assert str(len(_REVIEW_SIZED_PROMPT.encode("utf-8"))) in message
+    assert str(len("Execute this task".encode("utf-8"))) in message
+    # The original OS text is preserved so the event is still searchable.
+    assert "Argument list too long" in message
+
+
+async def test_argv_overflow_detected_through_sdk_connection_wrapper(
+    fake_sdk, monkeypatch
+):
+    """The SDK wraps E2BIG in CLIConnectionError; detection must see through it."""
+
+    class CLIConnectionError(Exception):
+        pass
+
+    errors: list = []
+
+    async def _query(*, prompt, options=None):
+        raise CLIConnectionError(
+            "Failed to start Claude Code: [Errno 7] Argument list too long: "
+            "'/usr/local/lib/python3.12/site-packages/claude_agent_sdk/"
+            "_bundled/claude'"
+        )
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(cce, "_query", _query)
+    engine = cce.ClaudeCodeEngine()
+    await engine.run_session_streaming(
+        model="m",
+        system_message=_REVIEW_SIZED_PROMPT,
+        prompt="Execute this task",
+        on_event=lambda event: (
+            errors.append(event.content)
+            if event.type == SessionEventType.ERROR
+            else None
+        ),
+    )
+
+    assert errors
+    assert "E2BIG" in errors[-1]
+    assert "could not start" in errors[-1].lower()
+
+
+async def test_review_sized_prompt_is_delivered_out_of_band(
+    fake_sdk, monkeypatch
+):
+    """A review-sized system prompt never becomes an over-limit argv element.
+
+    This is the regression guard for the out-of-band transport: the SDK is
+    handed a ``--system-prompt-file`` spec and a short path, so the composed
+    prompt cannot exceed the per-argument limit. The task prompt travels on
+    stdin and must not appear among the SDK options at all.
+    """
+    seen: dict = {}
+
+    async def _query(*, prompt, options=None):
+        seen["kwargs"] = options.kwargs
+        spec = options.kwargs["system_prompt"]
+        seen["prompt_spec"] = spec
+        seen["path"] = spec["path"] if isinstance(spec, dict) else None
+        yield ResultMessage(result="ok")
+
+    monkeypatch.setattr(cce, "_query", _query)
+    engine = cce.ClaudeCodeEngine()
+    await engine.run_session(
+        model="m",
+        system_message=_REVIEW_SIZED_PROMPT,
+        prompt="Execute this task",
+    )
+
+    assert isinstance(seen["prompt_spec"], dict)
+    assert seen["prompt_spec"]["type"] == "file"
+    assert len(seen["path"].encode("utf-8")) < cce.ARGV_PER_ELEMENT_LIMIT_BYTES
+    for value in seen["kwargs"].values():
+        if isinstance(value, str):
+            assert len(value.encode("utf-8")) < cce.ARGV_PER_ELEMENT_LIMIT_BYTES
+    # The full prompt is not an SDK option (it is written to stdin).
+    assert "Execute this task" not in seen["kwargs"].values()
 

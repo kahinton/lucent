@@ -760,6 +760,14 @@ def create_app() -> FastAPI:
     # periodic key verification). Must NOT be team-only so personal-mode
     # daemons can verify their key; see lucent.api.routers.auth.
     app.include_router(auth.router, prefix="/api/auth", tags=["Auth"])
+    # First-party CLI authorization (device flow + PKCE loopback). Lives under
+    # /api/auth/cli so the client's unauthenticated start/poll endpoints sit
+    # next to the credential probe they precede.
+    from lucent.api.routers import cli_auth as cli_auth_router
+
+    app.include_router(
+        cli_auth_router.router, prefix="/api/auth/cli", tags=["CLI Auth"]
+    )
     app.include_router(
         daemon_tasks_router.router,
         prefix="/api/daemon/tasks",

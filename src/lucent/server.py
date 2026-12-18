@@ -149,6 +149,13 @@ from lucent.tools.interaction import register_interaction_tools  # noqa: E402
 
 register_interaction_tools(mcp)
 
+# Register tools the person's own local client executes (a server-side chat
+# turn cannot read their machine). The handler relays the call over the turn's
+# interaction channel and awaits the client's result; see the module docstring.
+from lucent.services.local_tool_bridge import register_local_client_tools  # noqa: E402
+
+register_local_client_tools(mcp)
+
 # Get logger for this module
 logger = get_logger("server")
 

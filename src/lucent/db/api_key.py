@@ -51,7 +51,7 @@ ADMIN_ORGS_SCOPE = "admin-orgs"
 #   - ``sandbox-memory`` / ``sandbox-task-events``: minted for the in-sandbox
 #     bridge key (``lucent.sandbox.manager``), proxied to the bridge's REST
 #     endpoints only.
-MCP_REST_ONLY_SCOPES = frozenset({"sandbox-memory", "sandbox-task-events"})
+MCP_REST_ONLY_SCOPES = frozenset({"sandbox-memory", "sandbox-task-events", "cli"})
 
 
 # Scopes deliberately granted MCP reach. This records the decision; it is not a

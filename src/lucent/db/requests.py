@@ -2001,6 +2001,11 @@ class RequestRepository:
             # request already targets this exact (goal, milestone),
             # return it instead of inserting a duplicate. This is
             # robust against parallel cycles and across descriptions.
+            # The match is strict: a NULL milestone index ("advances the
+            # whole goal") matches only NULL and never blocks a
+            # per-milestone request on the same goal. Same rule
+            # list_planning_targets applies, and the meaning migration
+            # 068 documents.
             dedup_row = await conn.fetchrow(
                 """SELECT * FROM requests
                    WHERE organization_id = $1::uuid
@@ -2014,8 +2019,18 @@ class RequestRepository:
                 goal_milestone_index,
             )
             if dedup_row:
+                # An exact duplicate is a refusal, not a success. Return the
+                # documented skip contract — non-destructive: nothing was
+                # inserted, cancelled, or task-modified — and carry the
+                # existing request's id so the caller can reuse it.
                 existing = dict(dedup_row)
-                existing["_preexisting"] = True
+                existing["status"] = "skipped"
+                existing["reason"] = "duplicate_goal_milestone"
+                existing["detail"] = (
+                    "Another open request already targets this exact goal "
+                    "milestone."
+                )
+                existing["existing_request_id"] = str(existing["id"])
                 return existing, False
 
         # === LEGACY MEMORY_IDS CONTEXT-LINKING PATH ===
@@ -2065,23 +2080,53 @@ class RequestRepository:
                             ),
                         }, False
 
-                # Dedup against any other open request linked to the
-                # same memory(ies). 'failed' counts as active because
-                # the user/operator may want to retry.
-                existing = await conn.fetchrow(
-                    """SELECT r.* FROM requests r
-                       JOIN request_memories rm ON r.id = rm.request_id
-                       WHERE r.organization_id = $1
-                         AND rm.memory_id = ANY($2)
-                         AND r.status NOT IN ('completed', 'cancelled')
-                       ORDER BY r.created_at DESC LIMIT 1""",
-                    UUID(org_id),
-                    mem_ids,
-                )
-                if existing:
-                    existing_row = dict(existing)
-                    existing_row["_preexisting"] = True
-                    return existing_row, False
+                # Dedup against the same strict (goal_memory_id,
+                # goal_milestone_index) key the structured path uses.
+                # Only memory_ids entries the caller marks relation='goal'
+                # are duplicate candidates — a relation='context' (or any
+                # other) link must never make a request a "duplicate".
+                # This path carries no milestone of its own, so the key is
+                # (<goal>, NULL): only an open whole-goal request on one
+                # of those goals matches. The goal already validated via
+                # goal_id is skipped for the same reason as the goal-state
+                # loop above — the structured dedup checked its exact
+                # milestone already, and a different milestone of it is
+                # not a duplicate.
+                # 'failed' counts as active because the user/operator may
+                # want to retry.
+                goal_mem_ids = [
+                    UUID(m["id"])
+                    for m in memory_ids
+                    if m.get("relation", "goal") == "goal"
+                    and not (goal_id and str(m["id"]) == str(goal_id))
+                ]
+                if goal_mem_ids:
+                    existing = await conn.fetchrow(
+                        """SELECT * FROM requests
+                           WHERE organization_id = $1::uuid
+                             AND goal_memory_id = ANY($2::uuid[])
+                             AND goal_milestone_index IS NULL
+                             AND status NOT IN ('completed', 'cancelled')
+                           ORDER BY created_at DESC
+                           LIMIT 1""",
+                        UUID(org_id),
+                        goal_mem_ids,
+                    )
+                    if existing:
+                        # Same documented skip contract as the structured
+                        # dedup: a refusal, not a pre-existing row. No row
+                        # was inserted, and nothing is marked _preexisting.
+                        existing_row = dict(existing)
+                        existing_row["status"] = "skipped"
+                        existing_row["reason"] = "duplicate_goal_milestone"
+                        existing_row["detail"] = (
+                            "Another open request already targets this "
+                            "goal (whole-goal link)."
+                        )
+                        existing_row["existing_request_id"] = str(
+                            existing_row["id"]
+                        )
+                        return existing_row, False
 
         row = await conn.fetchrow(
             """INSERT INTO requests
@@ -2119,18 +2164,49 @@ class RequestRepository:
         )
 
         # Link memories to the new request
+        mirrored_goal = False
         if memory_ids and row:
             for m in memory_ids:
                 try:
+                    relation = m.get("relation", "goal")
                     await conn.execute(
                         """INSERT INTO request_memories (request_id, memory_id, relation)
                            VALUES ($1, $2, $3) ON CONFLICT DO NOTHING""",
                         row["id"],
                         UUID(m["id"]),
-                        m.get("relation", "goal"),
+                        relation,
                     )
+                    if relation == "goal":
+                        # Mirror the link into the structured field — the
+                        # same invariant link_request_memory enforces for
+                        # late links. The planner and both dedup guards read
+                        # only the structured columns, so a goal link that
+                        # lives only in request_memories is invisible to
+                        # them. Never overwrite a different goal, and only
+                        # mirror real goal memories.
+                        await conn.execute(
+                            """UPDATE requests r
+                               SET goal_memory_id = $2::uuid
+                               WHERE r.id = $1::uuid
+                                 AND (r.goal_memory_id IS NULL
+                                      OR r.goal_memory_id = $2::uuid)
+                                 AND EXISTS (
+                                     SELECT 1 FROM memories m
+                                     WHERE m.id = $2::uuid
+                                       AND m.type = 'goal'
+                                       AND m.deleted_at IS NULL
+                                 )""",
+                            row["id"],
+                            UUID(m["id"]),
+                        )
+                        mirrored_goal = True
                 except Exception:
                     pass  # Best-effort — don't fail request creation on link errors
+
+        if mirrored_goal and row:
+            row = await conn.fetchrow(
+                "SELECT * FROM requests WHERE id = $1::uuid", row["id"]
+            )
 
         # If the request advances a goal via the structured field, also
         # mirror that into request_memories(relation='goal') so the
@@ -2759,8 +2835,10 @@ class RequestRepository:
             - ``None`` if the request doesn't exist (or doesn't belong to org)
             - a dict with ``{"duplicate_of": <existing_request_id>, ...}`` when
               ``block_duplicates`` is True (default), ``relation == 'goal'``,
-              and another active or recently-completed request is already
-              linked to the same memory. The link is NOT inserted in this case.
+              and another OPEN request targets the same structured
+              ``(goal_memory_id, goal_milestone_index)`` pair. A request
+              advancing a DIFFERENT milestone of the same goal is not a
+              duplicate. The link is NOT inserted in this case.
             - ``None`` if the link already existed (insert was a no-op)
 
         The duplicate check is the structural backstop for the
@@ -2786,7 +2864,8 @@ class RequestRepository:
 
                 # Verify the request exists and belongs to the org.
                 req_row = await conn.fetchrow(
-                    "SELECT id, title, source, organization_id FROM requests "
+                    "SELECT id, title, source, organization_id, "
+                    "goal_milestone_index FROM requests "
                     "WHERE id = $1::uuid"
                     + (" AND organization_id = $2::uuid" if org_id else ""),
                     *((request_id, UUID(org_id)) if org_id else (request_id,)),
@@ -2820,21 +2899,30 @@ class RequestRepository:
                     # the same time is still a duplicate-work signal worth
                     # catching, regardless of the goal's metadata state.
 
-                    # 1) Any OTHER active goal-linked request for this memory?
+                    # 1) Any OTHER OPEN request targeting the same
+                    # structured (goal, milestone) pair? This reads the
+                    # same columns list_planning_targets and the
+                    # create_request dedup use, so a request advancing a
+                    # different milestone of this goal is NOT a duplicate
+                    # (that over-blocking is the bug this guard used to
+                    # cause by reading request_memories, which has no
+                    # milestone dimension). A NULL milestone means
+                    # "advances the whole goal" and matches only NULL.
                     active_dup = await conn.fetchrow(
                         """SELECT r.id, r.title, r.status
                            FROM requests r
-                           JOIN request_memories rm ON rm.request_id = r.id
-                           WHERE rm.memory_id = $1::uuid
-                             AND r.organization_id = $2
+                           WHERE r.organization_id = $2
                              AND r.id != $3::uuid
-                             AND rm.relation = 'goal'
+                             AND r.goal_memory_id = $1::uuid
+                             AND r.goal_milestone_index
+                                 IS NOT DISTINCT FROM $4
                              AND r.status NOT IN ('completed', 'cancelled')
                            ORDER BY r.created_at
                            LIMIT 1""",
                         memory_id,
                         req_org_id,
                         request_id,
+                        req_row["goal_milestone_index"],
                     )
                     if active_dup:
                         return {
@@ -2890,6 +2978,29 @@ class RequestRepository:
                     memory_id,
                     relation,
                 )
+
+                # Mirror a goal link into the structured field, which is
+                # what list_planning_targets dedups on. Without this a
+                # create-then-link caller left the goal looking unplanned
+                # and the planner started duplicate work for it.
+                #
+                # Placed after the duplicate checks so this request can
+                # never be judged a duplicate of itself. The milestone
+                # index stays NULL: a late link does not know which
+                # milestone it advances, and NULL means "advances the
+                # whole goal" — the conservative behaviour migration 068
+                # documents. Never overwrite a different goal the request
+                # already advances.
+                if relation == "goal":
+                    await conn.execute(
+                        """UPDATE requests
+                           SET goal_memory_id = $2::uuid
+                           WHERE id = $1::uuid
+                             AND (goal_memory_id IS NULL
+                                  OR goal_memory_id = $2::uuid)""",
+                        request_id,
+                        memory_id,
+                    )
         return dict(row) if row else None
 
     async def approve_request(
@@ -3959,7 +4070,12 @@ class RequestRepository:
           - The (goal_id, milestone_index) pair has no open request
             already targeting it via the structured fields. We use the
             structured fields (NOT request_memories) because that's the
-            exact in-flight key.
+            exact in-flight key. The match is strict — ``IS NOT DISTINCT
+            FROM`` — so a NULL milestone index ("advances the whole
+            goal") matches only NULL and does not hide the goal's
+            per-milestone targets. The same key the create-time dedup
+            (``_create_request_in_conn``) and the late-link guard
+            (``link_request_memory``) apply.
 
         Open-ended goals (no milestones array) are returned with
         ``next_milestone_index=None`` and the goal-level dedup applies.
@@ -4066,19 +4182,16 @@ class RequestRepository:
                 # Dedup against the structured (goal_memory_id,
                 # goal_milestone_index) fields. If an open request already
                 # targets this exact pair, skip — the planner shouldn't
-                # double-up. Also skip if any open request targets the
-                # same goal with a NULL milestone index (which represents
-                # "advancing the whole goal" — blocks per-milestone work
-                # until it completes; also covers legacy rows backfilled
-                # by migration 068 that only have goal_memory_id set).
+                # double-up. The match is strict: a NULL milestone index
+                # ("advances the whole goal") matches only NULL, so an
+                # open whole-goal request no longer hides this goal's
+                # per-milestone targets. This is the same key the
+                # create-time dedup and link_request_memory's guard use.
                 in_flight = await conn.fetchval(
                     """SELECT 1 FROM requests
                        WHERE organization_id = $1::uuid
                          AND goal_memory_id = $2::uuid
-                         AND (
-                             goal_milestone_index IS NOT DISTINCT FROM $3
-                             OR goal_milestone_index IS NULL
-                         )
+                         AND goal_milestone_index IS NOT DISTINCT FROM $3
                          AND status NOT IN ('completed', 'cancelled')
                        LIMIT 1""",
                     UUID(org_id),

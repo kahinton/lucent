@@ -9,7 +9,7 @@ from uuid import UUID
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from lucent.auth_providers import SESSION_COOKIE_NAME, validate_session
+from lucent.api.deps import authenticate_request, current_user_context_dict
 from lucent.db import get_pool
 from lucent.db.projects import (
     ProjectNotFoundError,
@@ -21,15 +21,16 @@ router = APIRouter(prefix="/projects", tags=["projects"])
 
 
 async def _get_session_user(request: Request):
-    """Authenticate via session cookie (same as the chat router)."""
-    session_token = request.cookies.get(SESSION_COOKIE_NAME)
-    if not session_token:
-        raise HTTPException(401, "Not authenticated")
+    """Authenticate by web session OR bearer credential.
+
+    Delegates to the shared API-key-or-session dependency; the return shape
+    (``(user_dict, pool)``) is unchanged for the handlers below.
+    """
+    current_user = await authenticate_request(
+        request, request.headers.get("authorization")
+    )
     pool = await get_pool()
-    user = await validate_session(pool, session_token)
-    if not user:
-        raise HTTPException(401, "Session expired")
-    return user, pool
+    return current_user_context_dict(current_user), pool
 
 
 def _scope(user) -> tuple[str, str]:

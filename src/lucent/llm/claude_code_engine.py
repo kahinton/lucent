@@ -10,6 +10,7 @@ provider (Ollama >= 0.14 serves the Anthropic Messages API) via ``ANTHROPIC_BASE
 from __future__ import annotations
 
 import contextlib
+import errno
 import json
 import os
 import tempfile
@@ -36,9 +37,60 @@ logger = get_logger("llm.claude_code")
 # truncated: the file carries the prompt verbatim.
 SYSTEM_PROMPT_ARGV_MAX_BYTES = 96 * 1024
 
+#: Linux caps one argv element at MAX_ARG_STRLEN (32 * PAGE_SIZE = 128 KiB).
+#: Measured on this stack: 131071 bytes is the largest single argument execve
+#: accepts; one byte more fails with E2BIG. Kept as a named constant so a
+#: launch failure can state the bound instead of echoing a bare Errno 7.
+ARGV_PER_ELEMENT_LIMIT_BYTES = 128 * 1024
+
 _ClaudeAgentOptions: Any = None
 _query: Any = None
 _sdk_available: bool | None = None
+
+
+class ClaudeCodeLaunchError(RuntimeError):
+    """The Claude Code CLI could not be started for this session.
+
+    Carries an argv overflow (E2BIG) so a review task that never launched
+    leaves an actionable reason — payload sizes and the fix — instead of the
+    SDK's opaque ``[Errno 7] Argument list too long``.
+    """
+
+
+def _is_argv_overflow(exc: BaseException) -> bool:
+    """True when ``exc`` is an execve argv-length failure (E2BIG).
+
+    The SDK wraps the underlying ``OSError`` in a ``CLIConnectionError`` whose
+    text is ``Failed to start Claude Code: [Errno 7] Argument list too long``,
+    so the errno is not always reachable as an attribute. Walk the cause chain
+    for ``OSError(E2BIG)`` and fall back to the message the SDK emits.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, OSError) and current.errno == errno.E2BIG:
+            return True
+        if "[Errno 7]" in str(current) or "Argument list too long" in str(current):
+            return True
+        current = current.__cause__ or current.__context__
+    return False
+
+
+def _argv_overflow_error(
+    system_message: str, prompt: str, cause: BaseException
+) -> ClaudeCodeLaunchError:
+    """Build the actionable error recorded when the CLI cannot be launched."""
+    return ClaudeCodeLaunchError(
+        "Claude Code could not start: a process argument exceeded the OS "
+        f"argument-vector limit ({ARGV_PER_ELEMENT_LIMIT_BYTES} bytes per "
+        "argument, E2BIG). "
+        f"system prompt: {len(system_message.encode('utf-8'))} bytes; "
+        f"task prompt: {len(prompt.encode('utf-8'))} bytes. "
+        "Large prompts must be delivered out of band (stdin or "
+        "--system-prompt-file), not through argv. Original error: "
+        f"{cause}"
+    )
 
 
 def _system_prompt_exceeds_argv_budget(system_message: str) -> bool:
@@ -486,6 +538,16 @@ class ClaudeCodeEngine(LLMEngine):
                     for event in self._map_message(message, state):
                         emit(event)
             except Exception as exc:
+                if _is_argv_overflow(exc):
+                    # A launch failure is not a model failure: the CLI never
+                    # started, so no turn ran and no answer can exist. Record a
+                    # named reason with the payload sizes so the review task's
+                    # event names the cause instead of parking the request on
+                    # an opaque Errno 7.
+                    named = _argv_overflow_error(system_message, text, exc)
+                    logger.error("%s", named, exc_info=True)
+                    emit(SessionEvent(type=SessionEventType.ERROR, content=str(named)))
+                    return None
                 logger.warning("Claude Code session failed: %s", exc, exc_info=True)
                 emit(SessionEvent(type=SessionEventType.ERROR, content=str(exc)))
                 return None

@@ -10,7 +10,11 @@ from lucent.access_control import AccessControlService
 from lucent.auth import (
     set_current_user,
 )
-from lucent.auth_providers import organization_allows_access
+from lucent.auth_providers import (
+    SESSION_COOKIE_NAME,
+    organization_allows_access,
+    validate_session,
+)
 from lucent.db import ApiKeyRepository, UserRepository, get_pool
 from lucent.db.api_key import ADMIN_ORGS_SCOPE, API_KEY_PREFIXES
 from lucent.log_context import set_user_id
@@ -391,6 +395,322 @@ def _enforce_admin_orgs_allowlist(request: Request, user: CurrentUser) -> None:
         )
 
 
+# ── First-party CLI keys ─────────────────────────────────────────────────
+#
+# A CLI credential is a *user* key, not a service key, so it inherits every
+# permission its owner has. The default read+write scopes are unrestricted by
+# design (`CurrentUser.has_scope` returns True for everything when they are
+# present) and ordinary routes never call `require_scope`, so a key minted with
+# only ``cli`` would otherwise reach secrets, users, and organizations the
+# moment it exists. This allowlist is what makes ``scopes=["cli"]`` a genuine
+# restriction: the credential can drive the client-facing data plane and
+# nothing else. It is an allowlist, deliberately, so a route added later is
+# denied until someone decides the CLI needs it.
+CLI_SCOPE = "cli"
+
+CLI_ALLOWED_ROUTES: tuple[tuple[str, str], ...] = (
+    # Chat — the whole conversation surface, including SSE streaming.
+    ("GET", r"^/api/chat(?:/.*)?$"),
+    ("POST", r"^/api/chat(?:/.*)?$"),
+    ("PATCH", r"^/api/chat(?:/.*)?$"),
+    ("DELETE", r"^/api/chat(?:/.*)?$"),
+    # Interaction resolution for a turn the CLI started (tool approvals and
+    # clarifying questions). The catch-all above already admits it; stated
+    # explicitly so narrowing the chat surface cannot silently strand a
+    # terminal turn waiting on an answer.
+    ("POST", r"^/api/chat/interactions/[^/]+/resolve/?$"),
+    # Results for tools the user's own client executes (a server-side turn
+    # cannot read their machine). Same one-shot interaction channel, so the
+    # same explicit admission as the resolve route above.
+    ("POST", r"^/api/chat/interactions/[^/]+/tool-result/?$"),
+    # Projects — the CLI's project/work surface. List, detail, create, and
+    # metadata update are admitted, as is membership of sub-resources
+    # (sessions/files/memories/interactions) the REPL works with. Deleting a
+    # project itself (DELETE /api/projects/{id}) is destructive org-level
+    # state and deliberately absent.
+    ("GET", r"^/api/projects(?:/[^/]+(?:/(?:sessions|files|memories|interactions))?)?/?$"),
+    ("POST", r"^/api/projects(?:/?|/[^/]+/(?:sessions|files|memories|interactions)/?)$"),
+    ("PATCH", r"^/api/projects/[^/]+/?$"),
+    ("DELETE", r"^/api/projects/[^/]+/(?:sessions|files|memories|interactions)/?$"),
+    # Memories, including export/import mounted under the same prefix.
+    ("GET", r"^/api/memories(?:/.*)?$"),
+    ("POST", r"^/api/memories(?:/.*)?$"),
+    ("PATCH", r"^/api/memories(?:/.*)?$"),
+    ("DELETE", r"^/api/memories(?:/.*)?$"),
+    # Search.
+    ("GET", r"^/api/search(?:/.*)?$"),
+    ("POST", r"^/api/search(?:/.*)?$"),
+    # Requests, tasks, activity, and the task queue. The daemon instance
+    # registry under `/instances` is control-plane, not client surface.
+    ("GET", r"^/api/requests(?:/(?!instances(?:/|$)).*)?$"),
+    ("POST", r"^/api/requests(?:/(?!instances(?:/|$)).*)?$"),
+    ("PATCH", r"^/api/requests(?:/(?!instances(?:/|$)).*)?$"),
+    ("DELETE", r"^/api/requests(?:/(?!instances(?:/|$)).*)?$"),
+    # Reviews.
+    ("GET", r"^/api/reviews(?:/.*)?$"),
+    ("POST", r"^/api/reviews(?:/.*)?$"),
+    ("PATCH", r"^/api/reviews(?:/.*)?$"),
+    ("DELETE", r"^/api/reviews(?:/.*)?$"),
+    # Handoffs (human-in-the-loop messages). Creation still applies the
+    # route's own daemon-tasks policy for non-admin users.
+    ("GET", r"^/api/handoffs(?:/.*)?$"),
+    ("POST", r"^/api/handoffs(?:/.*)?$"),
+    ("PATCH", r"^/api/handoffs(?:/.*)?$"),
+    ("DELETE", r"^/api/handoffs(?:/.*)?$"),
+    # Files.
+    ("GET", r"^/api/files(?:/.*)?$"),
+    ("POST", r"^/api/files(?:/.*)?$"),
+    ("PATCH", r"^/api/files(?:/.*)?$"),
+    ("DELETE", r"^/api/files(?:/.*)?$"),
+    # Definitions — reads plus the three review decisions a terminal user can
+    # reasonably make: approve/reject a proposed agent, skill, or hook. Every
+    # other mutation (create/update/delete, grants, import) remains POST/PATCH/
+    # DELETE and therefore unreachable. mcp-server, managed-tool, and
+    # sandbox-template approval stay outside the allowlist: reviewing those is
+    # an administrative act, not part of the first-party client surface.
+    # RBAC still runs inside each handler, so a non-admin key can still be
+    # refused after the allowlist admits the route.
+    ("GET", r"^/api/definitions(?:/.*)?$"),
+    ("POST", r"^/api/definitions/(?:agents|skills|hooks)/[^/]+/(?:approve|reject)/?$"),
+    # Workflows: list/detail and trigger. The inbound `/webhook` endpoint is a
+    # server-to-server ingress, not something a local client drives.
+    ("GET", r"^/api/workflows(?:/summary|/[^/]+)?/?$"),
+    ("POST", r"^/api/workflows/?$"),
+    ("POST", r"^/api/workflows/[^/]+/trigger/?$"),
+    # Schedules.
+    ("GET", r"^/api/schedules(?:/.*)?$"),
+    ("POST", r"^/api/schedules(?:/.*)?$"),
+    ("PUT", r"^/api/schedules(?:/.*)?$"),
+    ("PATCH", r"^/api/schedules(?:/.*)?$"),
+    ("DELETE", r"^/api/schedules(?:/.*)?$"),
+    # Remotes — management is CLI-driven: register (mints the one-time `lr_`
+    # token), update (revocation is status=revoked), rotate the token, and
+    # requeue a remote's tasks. Claim/heartbeat are the remote-agent
+    # credential's protocol and are deliberately absent: a human CLI key must
+    # not be able to impersonate an agent.
+    ("GET", r"^/api/remotes(?:/.*)?$"),
+    ("POST", r"^/api/remotes/?$"),
+    ("PATCH", r"^/api/remotes/[^/]+/?$"),
+    ("POST", r"^/api/remotes/[^/]+/(?:rotate-token|requeue-tasks)/?$"),
+    # Usage.
+    ("GET", r"^/api/usage(?:/.*)?$"),
+    # Cheap credential probe used by the CLI at startup.
+    ("GET", r"^/api/auth/verify/?$"),
+    # Self-revoke (`auth logout`) is called *with* the cli key being revoked,
+    # so it must pass the allowlist before the handler runs. The other
+    # `/api/auth/cli/*` endpoints are called without a cli key and are
+    # intentionally absent here.
+    ("POST", r"^/api/auth/cli/revoke/?$"),
+    # Identity display for `auth status`. Exact path only: the rest of
+    # `/api/users` remains an operator surface.
+    ("GET", r"^/api/users/me/?$"),
+)
+
+
+def _enforce_cli_allowlist(request: Request, user: CurrentUser) -> None:
+    """Confine a ``cli``-scoped key to the first-party client surface.
+
+    Raises:
+        HTTPException: 403 for any route outside the allowlist, naming the
+            scope so the caller can tell a policy refusal from a bad request.
+    """
+    method = request.method.upper()
+    path = request.url.path
+
+    if not any(
+        method == allowed_method and re.match(pattern, path)
+        for allowed_method, pattern in CLI_ALLOWED_ROUTES
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"API key scope '{CLI_SCOPE}' does not allow this endpoint",
+        )
+
+
+def _enforce_api_key_scopes(request: Request, user: CurrentUser) -> None:
+    """Apply every allowlist/hard-denial that confines a scoped API key."""
+    if user.auth_method != "api_key":
+        return
+
+    # Sandbox bridge scoped keys are restricted to specific API endpoints.
+    if any(scope.startswith("sandbox-") for scope in user.api_key_scopes):
+        allowed_method_path_patterns = (
+            ("POST", r"^/api/memories$"),
+            ("PATCH", r"^/api/memories/[^/]+$"),
+            ("POST", r"^/api/search(?:$|/full$)"),
+            ("POST", r"^/api/requests/tasks/[^/]+/(?:events|memories)$"),
+        )
+        path = request.url.path
+        method = request.method.upper()
+        if not any(
+            method == allowed_method and re.match(pattern, path)
+            for allowed_method, pattern in allowed_method_path_patterns
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="API key scope does not allow this endpoint",
+            )
+        task_match = re.match(
+            r"^/api/requests/tasks/([^/]+)/(?:events|memories)$", path
+        )
+        if (
+            task_match
+            and user.sandbox_task_id
+            and task_match.group(1) != user.sandbox_task_id
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Sandbox API key is scoped to a different task",
+            )
+
+    # Remote-agent keys (Agent Control Protocol) are the narrowest scope in
+    # the system: one remote may only claim/heartbeat for *itself* and report
+    # on tasks *it* claimed.
+    if "remote-agent" in user.api_key_scopes:
+        _enforce_remote_agent_allowlist(request, user)
+
+    # Control-plane keys are the narrowest *instance-level* scope: a key minted
+    # for tenant provisioning may reach the admin organization endpoints and
+    # nothing else, even though its owner is a hyperadmin. Checked on scope
+    # membership (not `has_scope`) so a key that also carries read/write stays
+    # confined.
+    if ADMIN_ORGS_SCOPE in user.api_key_scopes:
+        _enforce_admin_orgs_allowlist(request, user)
+
+    # Remote engine session keys are minted per task and ship to a host Lucent
+    # does not control, so they must be useless off the MCP endpoint.
+    if "remote-session" in user.api_key_scopes:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=("A remote engine session key is only valid on the MCP endpoint"),
+        )
+
+    # Script tool-access keys back a declared ``tool_access`` on a script task.
+    if "script-tool-access" in user.api_key_scopes:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=("A script tool-access key is only valid on the MCP endpoint"),
+        )
+
+    # First-party CLI keys: narrow the credential to the client surface even
+    # though its owner may hold broad permissions.
+    if CLI_SCOPE in user.api_key_scopes:
+        _enforce_cli_allowlist(request, user)
+
+
+async def _authenticate_with_session_token(token: str) -> dict[str, Any] | None:
+    """Validate a raw session token (cookie or ``Authorization: Bearer``)."""
+    if not token:
+        return None
+    pool = await get_pool()
+    return await validate_session(pool, token)
+
+
+def _current_user_from_session(user: dict[str, Any]) -> CurrentUser:
+    """Build a :class:`CurrentUser` from a validated session user record."""
+    return CurrentUser(
+        id=user["id"],
+        organization_id=user.get("organization_id"),
+        role=user.get("role", "member"),
+        email=user.get("email"),
+        display_name=user.get("display_name"),
+        auth_method="session",
+        external_id=user.get("external_id"),
+    )
+
+
+async def authenticate_request(
+    request: Request, authorization: str | None = None
+) -> CurrentUser:
+    """Authenticate a REST request by API key OR web session.
+
+    Accepts, in this order (mirroring ``MCPAuthMiddleware``):
+
+    1. a bearer API key (``hs_``/``lr_``) verified through
+       :func:`_authenticate_with_api_key`;
+    2. a bearer session token;
+    3. the ``lucent_session`` cookie.
+
+    This is the one auth path the first-party CLI and the browser share. It is
+    a *superset* of :func:`get_current_user` only in that it also accepts a
+    session; every scoped-key allowlist is still enforced through
+    :func:`_enforce_api_key_scopes`.
+    """
+    if authorization:
+        token = authorization[7:] if authorization.startswith("Bearer ") else authorization
+        if token.startswith(API_KEY_PREFIXES):
+            user = await _authenticate_with_api_key(token)
+            if not user:
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid or expired API key",
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+            _enforce_api_key_scopes(request, user)
+            set_user_id(str(user.id))
+            return user
+
+        # Not an API key — treat the bearer value as a session token.
+        raw_user = await _authenticate_with_session_token(token)
+        if raw_user:
+            set_current_user(raw_user)
+            user = _current_user_from_session(raw_user)
+            set_user_id(str(user.id))
+            return user
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired credentials",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    # No Authorization header — accept the browser session cookie.
+    session_token = request.cookies.get(SESSION_COOKIE_NAME)
+    if session_token:
+        raw_user = await _authenticate_with_session_token(session_token)
+        if raw_user:
+            set_current_user(raw_user)
+            user = _current_user_from_session(raw_user)
+            set_user_id(str(user.id))
+            return user
+
+    raise HTTPException(
+        status_code=status.HTTP_401_UNAUTHORIZED,
+        detail="API key or session token required. Use Authorization: Bearer <token>",
+        headers={"WWW-Authenticate": "Bearer"},
+    )
+
+
+async def get_current_user_or_session(
+    request: Request,
+    authorization: Annotated[str | None, Header()] = None,
+) -> CurrentUser:
+    """FastAPI dependency: API key or web session authentication."""
+    return await authenticate_request(request, authorization)
+
+
+def current_user_context_dict(user: CurrentUser) -> dict[str, Any]:
+    """Render a :class:`CurrentUser` as the dict shape route bodies expect.
+
+    The chat and projects handlers were written against the raw session-user
+    dict. Routing them through the shared dependency must not change what they
+    read, so this exposes the same keys from a ``CurrentUser``.
+    """
+    return {
+        "id": user.id,
+        "organization_id": user.organization_id,
+        "role": user.role.value,
+        "email": user.email,
+        "display_name": user.display_name,
+        "external_id": user.external_id,
+        "auth_method": user.auth_method,
+        "api_key_id": user.api_key_id,
+        "api_key_scopes": user.api_key_scopes,
+        "api_key_name": user.api_key_name,
+        "memory_scope_user_id": user.memory_scope_user_id,
+        "memory_scope": user.memory_scope,
+    }
+
+
 async def get_current_user(
     request: Request,
     authorization: Annotated[str | None, Header()] = None,
@@ -406,103 +726,11 @@ async def get_current_user(
     if authorization:
         user = await _authenticate_with_api_key(authorization)
         if user:
-            # Sandbox bridge scoped keys are restricted to specific API endpoints.
-            has_sandbox_scope = any(
-                scope.startswith("sandbox-") for scope in user.api_key_scopes
-            )
-            if user.auth_method == "api_key" and has_sandbox_scope:
-                allowed_method_path_patterns = (
-                    ("POST", r"^/api/memories$"),
-                    ("PATCH", r"^/api/memories/[^/]+$"),
-                    ("POST", r"^/api/search(?:$|/full$)"),
-                    ("POST", r"^/api/requests/tasks/[^/]+/(?:events|memories)$"),
-                )
-                path = request.url.path
-                method = request.method.upper()
-                if not any(
-                    method == allowed_method and re.match(pattern, path)
-                    for allowed_method, pattern in allowed_method_path_patterns
-                ):
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="API key scope does not allow this endpoint",
-                    )
-                task_match = re.match(
-                    r"^/api/requests/tasks/([^/]+)/(?:events|memories)$", path
-                )
-                if (
-                    task_match
-                    and user.sandbox_task_id
-                    and task_match.group(1) != user.sandbox_task_id
-                ):
-                    raise HTTPException(
-                        status_code=status.HTTP_403_FORBIDDEN,
-                        detail="Sandbox API key is scoped to a different task",
-                    )
-
-            # Remote-agent keys (Agent Control Protocol) are the narrowest
-            # scope in the system: one remote may only claim/heartbeat for
-            # *itself* and report on tasks *it* claimed. Two independent
-            # bindings are enforced here rather than in the route handlers, so
-            # a future route added to this router cannot accidentally inherit
-            # remote access:
-            #   1. path → key identity (remote_id in the URL must equal the id
-            #      embedded in the key name);
-            #   2. task → claim identity (task transitions must target a task
-            #      whose claimed_by is this remote's instance id).
-            if (
-                user.auth_method == "api_key"
-                and "remote-agent" in user.api_key_scopes
-            ):
-                _enforce_remote_agent_allowlist(request, user)
-
-            # Control-plane keys are the narrowest *instance-level* scope: a
-            # key minted for tenant provisioning may reach the admin
-            # organization endpoints and nothing else, even though its owner
-            # is a hyperadmin. Checked on scope membership (not `has_scope`)
-            # so a key that also carries read/write stays confined.
-            if (
-                user.auth_method == "api_key"
-                and ADMIN_ORGS_SCOPE in user.api_key_scopes
-            ):
-                _enforce_admin_orgs_allowlist(request, user)
-
-            # Remote *engine session* keys are minted per task and ship to a
-            # host Lucent does not control, so they must be useless off the MCP
-            # endpoint. They exist for one reason: to let the agent running on
-            # that host call Lucent's own tools. MCP has its own auth
-            # middleware, so denying every REST route here is the whole
-            # restriction — and it is what stops a leaked session key from
-            # being usable as a daemon-role REST credential.
-            if (
-                user.auth_method == "api_key"
-                and "remote-session" in user.api_key_scopes
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=(
-                        "A remote engine session key is only valid on the MCP "
-                        "endpoint"
-                    ),
-                )
-
-            # Script tool-access keys back a declared ``tool_access`` on a
-            # script task. They exist only to call the declared MCP tools, so,
-            # like remote-session keys, they must be useless on REST: a REST
-            # credential would act as the daemon-service owner with the
-            # script's user memory scope and bypass the MCP policy entirely.
-            if (
-                user.auth_method == "api_key"
-                and "script-tool-access" in user.api_key_scopes
-            ):
-                raise HTTPException(
-                    status_code=status.HTTP_403_FORBIDDEN,
-                    detail=(
-                        "A script tool-access key is only valid on the MCP "
-                        "endpoint"
-                    ),
-                )
-
+            # Every narrow-scope key family (sandbox bridge, remote agent,
+            # control plane, remote-session, script tool-access, CLI) is
+            # confined here rather than in the route handlers, so a future
+            # route added to any router cannot accidentally inherit reach.
+            _enforce_api_key_scopes(request, user)
             set_user_id(str(user.id))
             return user
 
@@ -603,6 +831,7 @@ async def get_access_control() -> AccessControlService:
 
 # Type alias for dependency injection
 AuthenticatedUser = Annotated[CurrentUser, Depends(get_current_user)]
+AuthenticatedUserOrSession = Annotated[CurrentUser, Depends(get_current_user_or_session)]
 OptionalUser = Annotated[CurrentUser | None, Depends(get_optional_user)]
 AdminUser = Annotated[CurrentUser, Depends(require_role(Role.ADMIN))]
 OwnerUser = Annotated[CurrentUser, Depends(require_role(Role.OWNER))]

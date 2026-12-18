@@ -1276,6 +1276,252 @@ async def _prepare_task_spec(
     return prepared, None
 
 
+# ── get_request_details payload bound ───────────────────────────────────────
+# The MCP *client* transport frames a tool result as one SSE event and aborts
+# any event larger than its default limit (1 MiB) before the caller can parse
+# it — ``SSE stream failed: Server-sent event exceeded the 1048576 byte
+# limit`` (mcp/client/streamable_http.py, DEFAULT_MAX_SSE_EVENT_SIZE, enforced
+# by httpx2/_sse.py). The server applies no cap, so a response that cannot be
+# delivered is a server defect. A request's detail payload carries every
+# task's full ``result`` text, and each task is serialized twice (once in
+# ``tasks`` and once in the ``task_tree`` built from the same dicts), so a
+# request with a few dozen completed tasks has no deliverable detail response
+# at all. Only the per-task output text is bounded: status, placement, the
+# event timeline, memory links and the review count are always preserved.
+DETAIL_FRAME_LIMIT_BYTES = 1_048_576
+# Target comfortably under the hard frame limit, leaving room for the JSON-RPC
+# envelope and SSE framing overhead.
+_DETAIL_RESPONSE_BUDGET_BYTES = 900_000
+# Total characters of ``result`` text returned when no task is named for full
+# output. Distributed evenly across tasks that have output, so a normal
+# request (a handful of tasks) is returned intact while a large one stays
+# transportable.
+_RESULT_EXCERPT_POOL_CHARS = 50_000
+# Never hand back an excerpt so short it reads as "no output".
+_MIN_RESULT_EXCERPT_CHARS = 200
+# Total characters of full ``result`` text a caller may request for named
+# tasks in one call. Each task's full output is available, but one call must
+# stay transportable, so a caller asks for the tasks it actually needs.
+_FULL_RESULT_TOTAL_BUDGET_CHARS = 300_000
+
+
+def _detail_json_default(obj: Any) -> str:
+    """JSON default for request-detail serialization (types the DB returns)."""
+    if hasattr(obj, "isoformat"):
+        return obj.isoformat()
+    if isinstance(obj, UUID):
+        return str(obj)
+    return str(obj)
+
+
+def _detail_serialized_size(payload: Any) -> int:
+    """UTF-8 byte length of the exact serialization the tool returns."""
+    return len(
+        json.dumps(payload, default=_detail_json_default).encode("utf-8")
+    )
+
+
+def _result_full_fetch_hint(request_id: str, task_id: str) -> str:
+    """The exact call that returns this one task's untruncated result."""
+    return (
+        f'get_request_details(request_id="{request_id}", '
+        f'full_result_task_ids=["{task_id}"])'
+    )
+
+
+def _apply_result_excerpts(
+    tasks: list[dict[str, Any]],
+    originals: dict[str, str],
+    caps: dict[str, int],
+    *,
+    request_id: str,
+) -> None:
+    """Truncate each task's ``result`` to its cap, recording what was elided.
+
+    Every reduction is machine-readable: a truncated task keeps
+    ``result_truncated``/``result_bytes`` (original size)/``result_chars``/
+    ``result_excerpt_chars`` and a ``result_full_fetch`` call that returns it
+    in full. A cap of 0 removes the field entirely and sets ``result_omitted``.
+    """
+    for task in tasks:
+        task_id = str(task.get("id"))
+        original = originals.get(task_id)
+        if not original:
+            continue
+        # Always truncate from the original, never from a prior excerpt.
+        cap = caps.get(task_id, 0)
+        if cap >= len(original):
+            task["result"] = original
+            task.pop("result_truncated", None)
+            task.pop("result_omitted", None)
+            continue
+        task["result_truncated"] = True
+        task["result_bytes"] = len(original.encode("utf-8"))
+        task["result_chars"] = len(original)
+        task["result_excerpt_chars"] = cap
+        task["result_full_fetch"] = _result_full_fetch_hint(request_id, task_id)
+        if cap <= 0:
+            task.pop("result", None)
+            task["result_omitted"] = True
+        else:
+            task["result"] = original[:cap]
+            task.pop("result_omitted", None)
+
+
+def _bound_request_detail(
+    req: dict[str, Any],
+    *,
+    full_task_ids: set[str] | None = None,
+    budget: int = _DETAIL_RESPONSE_BUDGET_BYTES,
+) -> dict[str, Any]:
+    """Bound a request-detail payload to one transportable SSE frame.
+
+    Reductions are staged and every one is reported: per-task result excerpts
+    first, then progressively shorter excerpts, then event ``detail`` text
+    (the timeline's structure — type, timestamp, metadata — is kept). A
+    payload that cannot be bounded inside one frame raises ``ToolError``
+    naming the measured size rather than returning a dead transport.
+    """
+    full_task_ids = {str(t) for t in (full_task_ids or ())}
+    tasks = req.get("tasks") or []
+    request_id = str(req.get("id") or "")
+    originals: dict[str, str] = {
+        str(task.get("id")): task["result"]
+        for task in tasks
+        if isinstance(task.get("result"), str) and task["result"]
+    }
+
+    requested_full = {tid: originals[tid] for tid in full_task_ids if tid in originals}
+    requested_full_bytes = sum(len(v.encode("utf-8")) for v in requested_full.values())
+    if requested_full_bytes > _FULL_RESULT_TOTAL_BUDGET_CHARS:
+        sizes = sorted(
+            ((len(v.encode("utf-8")), tid) for tid, v in requested_full.items()),
+            reverse=True,
+        )
+        detail = ", ".join(f"{tid}={n} bytes" for n, tid in sizes[:5])
+        raise ToolError(
+            "full_result_task_ids exceeds the per-call full-output budget: "
+            f"requested {requested_full_bytes} bytes across "
+            f"{len(requested_full)} task(s), budget is "
+            f"{_FULL_RESULT_TOTAL_BUDGET_CHARS} bytes ({detail}). "
+            "Request fewer tasks — one call per task that actually needs its "
+            "full output — or omit full_result_task_ids and read each task's "
+            "result_truncated excerpt instead."
+        )
+
+    excerpt_ids = [tid for tid in originals if tid not in requested_full]
+    caps: dict[str, int] = {
+        tid: len(originals[tid]) for tid in requested_full
+    }
+    total_chars = sum(len(originals[tid]) for tid in excerpt_ids)
+    if total_chars <= _RESULT_EXCERPT_POOL_CHARS:
+        # Small request: nothing to elide, so the payload shape is unchanged.
+        caps.update({tid: len(originals[tid]) for tid in excerpt_ids})
+    else:
+        per_task = max(
+            _MIN_RESULT_EXCERPT_CHARS,
+            _RESULT_EXCERPT_POOL_CHARS // max(len(excerpt_ids), 1),
+        )
+        caps.update({tid: per_task for tid in excerpt_ids})
+
+    _apply_result_excerpts(tasks, originals, caps, request_id=request_id)
+    if _detail_serialized_size(req) <= budget:
+        return _summarize_bounded_results(req, originals, tasks, request_id)
+
+    # Stage 2 — halve the excerpts until the payload fits (or reach the floor).
+    excerpt_caps = {tid: caps.get(tid, len(originals[tid])) for tid in excerpt_ids}
+    for _ in range(8):
+        excerpt_caps = {
+            tid: max(0, cap // 2) if cap > _MIN_RESULT_EXCERPT_CHARS else cap
+            for tid, cap in excerpt_caps.items()
+        }
+        caps.update(excerpt_caps)
+        _apply_result_excerpts(tasks, originals, caps, request_id=request_id)
+        if _detail_serialized_size(req) <= budget:
+            return _summarize_bounded_results(req, originals, tasks, request_id)
+
+    # Stage 3 — omit result text entirely; the tree and events still describe
+    # what the tasks were and did.
+    caps.update({tid: 0 for tid in excerpt_ids})
+    _apply_result_excerpts(tasks, originals, caps, request_id=request_id)
+    if _detail_serialized_size(req) <= budget:
+        return _summarize_bounded_results(req, originals, tasks, request_id)
+
+    # Stage 4 — shed the event timeline's free text but keep every event row
+    # (type, timestamp, metadata), which is what the timeline is read for.
+    elided_events = 0
+    for task in tasks:
+        for event in task.get("events") or []:
+            if isinstance(event, dict) and event.get("detail"):
+                event["detail_elided"] = True
+                event.pop("detail", None)
+                elided_events += 1
+    if elided_events:
+        req["events_detail_elided"] = elided_events
+    if _detail_serialized_size(req) <= budget:
+        return _summarize_bounded_results(req, originals, tasks, request_id)
+
+    size = _detail_serialized_size(req)
+    if requested_full:
+        raise ToolError(
+            f"Request detail cannot fit one transport frame: {size} bytes for "
+            f"{len(tasks)} task(s), budget {budget} bytes (hard frame limit "
+            f"{DETAIL_FRAME_LIMIT_BYTES}), even after removing event detail. "
+            f"Full output was requested for {len(requested_full)} task(s) "
+            f"({requested_full_bytes} bytes); the rest is the task tree, "
+            "events, memory links and metadata, which are always complete. "
+            "Request full output for fewer tasks — one call per task whose "
+            'output you actually need — and omit full_result_task_ids to read '
+            "bounded excerpts for the others. This is a server-side bound, "
+            "not a transport failure."
+        )
+    raise ToolError(
+        "Request detail exceeds the transport budget even with task output "
+        f"and event detail removed: {size} bytes for {len(tasks)} task(s), "
+        f"budget {budget} bytes (hard frame limit "
+        f"{DETAIL_FRAME_LIMIT_BYTES}). The bulk is in task/event structural "
+        "fields, not output text. This is a server-side bound, not a "
+        "transport failure — report it rather than retrying."
+    )
+
+
+def _summarize_bounded_results(
+    req: dict[str, Any],
+    originals: dict[str, str],
+    tasks: list[dict[str, Any]],
+    request_id: str,
+) -> dict[str, Any]:
+    """Add request-level markers when any task's output text was elided."""
+    truncated_ids = [
+        str(task.get("id"))
+        for task in tasks
+        if task.get("result_truncated")
+    ]
+    if not truncated_ids:
+        return req
+    original_bytes = sum(len(text.encode("utf-8")) for text in originals.values())
+    returned_bytes = sum(
+        len(task["result"].encode("utf-8"))
+        for task in tasks
+        if isinstance(task.get("result"), str)
+    )
+    req["result_text_bounded"] = True
+    req["result_bytes_original"] = original_bytes
+    req["result_bytes_returned"] = returned_bytes
+    req["result_truncated_task_ids"] = truncated_ids
+    req["results_note"] = (
+        f"{len(truncated_ids)} task result(s) were elided "
+        f"({original_bytes - returned_bytes} bytes removed) so this response "
+        "fits one transport frame. Each elided task carries result_truncated, "
+        "result_bytes, result_chars and a result_full_fetch call. To read one "
+        "task's output in full, call "
+        f'get_request_details(request_id="{request_id}", '
+        "full_result_task_ids=[<task id>]). Status, placement, the event "
+        "timeline, memory links and review count are always complete."
+    )
+    return req
+
+
 def register_request_tools(mcp: FastMCP) -> None:
     """Register request tracking tools with the MCP server."""
 
@@ -1558,6 +1804,12 @@ do."""
                 "goal_not_found": (
                     "STOP. goal_id does not refer to an active goal "
                     "memory in this org."
+                ),
+                "duplicate_goal_milestone": (
+                    "STOP. An open request already targets this exact goal "
+                    "milestone. Do NOT create duplicate work — reuse the "
+                    "existing request (existing_request_id) or pick a "
+                    "different milestone."
                 ),
             }
             return json.dumps({
@@ -4008,33 +4260,24 @@ Returns: JSON confirmation."""
             })
 
         # Duplicate detected: the DB layer refused the link because another
-        # request is already (or was recently) handling work for this goal.
-        # Auto-cancel the freshly-created request so we don't leak orphans
-        # into the queue, and tell the caller to use the existing one.
+        # OPEN request already targets this same goal AND milestone. The link
+        # was not inserted. A refusal must be NON-DESTRUCTIVE — do NOT cancel
+        # or otherwise mutate the caller's request (creating-then-cancelling
+        # leaks orphan rows and cancelled tasks). Return the documented skip
+        # contract so the caller reuses the existing request instead.
         if isinstance(result, dict) and "duplicate_of" in result:
             existing_id = result["duplicate_of"]
-            try:
-                await repo.update_request_status(
-                    request_id, "cancelled", org_id=str(org_id)
-                )
-            except Exception as e:
-                logger.warning(
-                    "Failed to auto-cancel duplicate request %s: %s",
-                    request_id, e,
-                )
             return json.dumps({
-                "status": "duplicate",
-                "request_id": request_id,
-                "cancelled": True,
+                "status": "skipped",
+                "reason": result.get("reason") or "duplicate_goal_milestone",
                 "existing_request_id": existing_id,
                 "existing_title": result.get("existing_title"),
                 "existing_status": result.get("existing_status"),
-                "reason": result.get("reason"),
                 "note": (
-                    "STOP. A request for this goal already exists "
-                    f"({existing_id}). The new request {request_id} has been "
-                    "auto-cancelled to prevent duplicate work. Use the "
-                    "existing request instead — do NOT create more tasks."
+                    "STOP. An open request already targets this exact goal "
+                    f"milestone ({existing_id}). Nothing was created or "
+                    "cancelled. Use the existing request instead — do NOT "
+                    "create more tasks for it."
                 ),
             })
 
@@ -4080,8 +4323,16 @@ Returns: JSON confirmation."""
         })
 
     @mcp.tool(
-        description="""Get the full details of a tracked request
-including its task tree, events, memory links, and review history.
+        description="""Get the details of a tracked request including its
+task tree, events, memory links, and review history.
+
+Per-task ``result`` output text is elided when the full payload would exceed
+one transport frame. The response is then self-describing: it carries
+``result_text_bounded``, ``result_bytes_original``/``result_bytes_returned``
+and ``result_truncated_task_ids``, and each elided task carries
+``result_truncated``, ``result_bytes`` and a ``result_full_fetch`` call naming
+exactly how to read that task's output in full. Status, placement, the event
+timeline, memory links and the review count are always complete.
 
 Args:
     request_id: ID of the request.
@@ -4089,10 +4340,19 @@ Args:
         verbatim — never abbreviate it to a short prefix, never zero-pad or extend it,
         and never rebuild it from memory of a previous turn. If you only have a short
         form, re-read the record that owns the id.
+    full_result_task_ids: Optional task ids whose untruncated ``result`` text
+        must be returned in this call. Ask for the specific tasks whose output
+        you actually need — one call per task if the output is large. The
+        combined full text is bounded, and exceeding that bound raises a named
+        error naming the sizes rather than returning a transport failure.
+        Omit it to read the bounded excerpts.
 
 Returns: JSON with request details, task breakdown, events timeline, memory links, and reviews."""
     )
-    async def get_request_details(request_id: str) -> str:
+    async def get_request_details(
+        request_id: str,
+        full_result_task_ids: list[str] | None = None,
+    ) -> str:
         user_id, org_id, user_role, memory_scope, _ = await _get_current_user_context()
         if not org_id:
             return json.dumps({"error": "No organization context"})
@@ -4101,6 +4361,10 @@ Returns: JSON with request details, task breakdown, events timeline, memory link
 
         # Validate before the repository turns it into a bare ValueError.
         request_id = _require_uuid_argument("request_id", request_id)
+        full_ids = [
+            _require_uuid_argument("full_result_task_ids[]", task_id)
+            for task_id in (full_result_task_ids or [])
+        ]
 
         repo = await _get_request_repository()
         req = await repo.get_request_with_tasks(
@@ -4141,15 +4405,23 @@ Returns: JSON with request details, task breakdown, events timeline, memory link
         reviews = await review_repo.get_reviews_for_request(request_id, str(org_id))
         req["reviews"] = reviews
 
-        # Serialize for JSON
-        def serialize(obj):
-            if hasattr(obj, "isoformat"):
-                return obj.isoformat()
-            if isinstance(obj, UUID):
-                return str(obj)
-            return str(obj)
+        if full_ids:
+            task_ids = {str(task.get("id")) for task in req.get("tasks") or []}
+            unknown = [task_id for task_id in full_ids if task_id not in task_ids]
+            if unknown:
+                raise ToolError(
+                    "full_result_task_ids names task(s) that are not tasks of "
+                    f"request {request_id}: {', '.join(unknown)}. Use the "
+                    "36-character task ids from this request's task tree (the "
+                    "``id`` field of each task) — not a request or output id."
+                )
 
-        return json.dumps(req, default=serialize)
+        # A detail response must always fit one transport frame. Only per-task
+        # result text is bounded; the tree, events, links and review count are
+        # preserved, and every elision is reported on the response itself.
+        req = _bound_request_detail(req, full_task_ids=set(full_ids))
+
+        return json.dumps(req, default=_detail_json_default)
 
     @mcp.tool(
         annotations=MUTATING,

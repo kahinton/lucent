@@ -1,0 +1,82 @@
+{% extends "auth_base.html" %}
+{% block title %}Authorize command-line access - Lucent{% endblock %}
+{% block tagline %}
+{% if mode == 'confirm' %}A command-line application wants to sign in{% else %}Command-line authorization{% endif %}
+{% endblock %}
+
+{% block card %}
+{% if mode == 'enter' %}
+<h2 class="auth-heading text-lg font-semibold mb-1">Enter your code</h2>
+<p class="auth-subtitle text-sm mb-6">
+    Your terminal is showing a short code. Enter it here to review the request before
+    authorizing anything.
+</p>
+<form method="GET" action="/api/auth/cli/device" class="space-y-4">
+    <div>
+        <label for="user_code" class="auth-label block text-sm font-medium mb-1">Device code</label>
+        <input type="text" id="user_code" name="user_code" autocomplete="off"
+               autocapitalize="characters" spellcheck="false" placeholder="ABCD-EFGH"
+               class="w-full px-3 py-2 border text-sm tracking-widest uppercase">
+    </div>
+    <button type="submit" class="auth-submit w-full py-2.5 px-4 font-semibold text-sm transition-all">
+        Continue
+    </button>
+</form>
+
+{% elif mode == 'confirm' %}
+<h2 class="auth-heading text-lg font-semibold mb-1">Authorize this device?</h2>
+<p class="auth-subtitle text-sm mb-6">
+    Only continue if you started this sign-in yourself. Approving grants the application
+    a key that acts as you on the data it is allowed to reach.
+</p>
+
+<dl class="mb-6 space-y-3 text-sm">
+    <div class="flex justify-between gap-4 border-b pb-2" style="border-color: var(--auth-line);">
+        <dt class="auth-label">Application</dt>
+        <dd class="auth-heading font-medium text-right">{{ device.application_name }}</dd>
+    </div>
+    <div class="flex justify-between gap-4 border-b pb-2" style="border-color: var(--auth-line);">
+        <dt class="auth-label">Device</dt>
+        <dd class="auth-heading font-medium text-right">{{ device.device_name }}</dd>
+    </div>
+    <div class="flex justify-between gap-4">
+        <dt class="auth-label">Workspace</dt>
+        <dd class="auth-heading font-medium text-right">{{ organization_name }}</dd>
+    </div>
+</dl>
+
+<div class="mb-6 p-3 auth-notice rounded-lg text-sm">
+    A raw code on its own authorizes nothing — this decision is the only thing that
+    can. If you did not start this request, deny it.
+</div>
+
+<form method="POST" action="/api/auth/cli/device/decision" class="space-y-3">
+    <input type="hidden" name="{{ csrf_field_name }}" value="{{ csrf_token }}">
+    <input type="hidden" name="user_code" value="{{ user_code }}">
+    <button type="submit" name="decision" value="approve"
+            class="auth-submit w-full py-2.5 px-4 font-semibold text-sm transition-all">
+        Approve and grant access
+    </button>
+    <button type="submit" name="decision" value="deny"
+            class="w-full py-2.5 px-4 font-semibold text-sm rounded border transition-all"
+            style="color: var(--auth-text); border-color: var(--auth-line);">
+        Deny
+    </button>
+</form>
+
+{% elif mode == 'result' %}
+<h2 class="auth-heading text-lg font-semibold mb-2">Done</h2>
+<p class="auth-subtitle text-sm">{{ message }}</p>
+
+{% else %}
+<h2 class="auth-heading text-lg font-semibold mb-2">Could not authorize</h2>
+<p class="auth-subtitle text-sm">{{ message }}</p>
+<p class="mt-6 text-center text-sm auth-subtitle">
+    <a href="/api/auth/cli/device" class="auth-link">Try another code</a>
+</p>
+{% endif %}
+{% endblock %}
+
+{% block footer %}
+Authorization codes expire ten minutes after they are issued and can be used only once.
+{% endblock %}

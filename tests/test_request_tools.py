@@ -11,11 +11,13 @@ from uuid import UUID, uuid4
 import pytest
 import pytest_asyncio
 from mcp.server import MCPServer as FastMCP
+from mcp.server.mcpserver.exceptions import ToolError
 
 from lucent.auth import set_current_user
 from lucent.db import UserRepository
 from lucent.db.requests import RequestRepository
 from lucent.settings import clear_runtime_setting_cache, set_runtime_setting_cache
+from lucent.tools import requests as requests_module
 from lucent.tools.requests import register_request_tools
 
 # ============================================================================
@@ -194,6 +196,15 @@ async def _call(mcp, tool_name: str, args: dict | None = None) -> dict | list:
     """Call an MCP tool and parse the JSON response."""
     result = await mcp._tool_manager.call_tool(tool_name, args or {}, None)
     return json.loads(result)
+
+
+async def _raw_call(mcp, tool_name: str, args: dict | None = None) -> str:
+    """Call an MCP tool and return the exact serialized result string.
+
+    The MCP client transport frames this string as one SSE event, so its
+    encoded length is the number the frame limit is applied to.
+    """
+    return await mcp._tool_manager.call_tool(tool_name, args or {}, None)
 
 
 _GATE_CONTRACT = {
@@ -1163,6 +1174,184 @@ class TestGetRequestDetails:
         result = await _call(mcp, "get_request_details", {"request_id": request_id})
         statuses = {t["id"]: t["status"] for t in result["tasks"]}
         assert statuses[str(task["id"])] == "short_circuited"
+
+    # ── payload bound (SSE frame limit) ──────────────────────────────────
+    #
+    # The MCP client transport aborts any SSE event over its default 1 MiB
+    # limit with "SSE stream failed: Server-sent event exceeded the 1048576
+    # byte limit". A request's detail payload carries every task's full
+    # ``result`` text and serializes each task twice (``tasks`` and the
+    # ``task_tree`` built from the same dicts), so a request with a few dozen
+    # completed tasks had no deliverable detail response at all.
+
+    @pytest_asyncio.fixture
+    async def large_request(self, repo, db_pool, test_organization, auth_user):
+        """A request whose unbounded detail payload exceeds one SSE frame.
+
+        Twenty tasks at ~50 KB of result text each — the largest result seen
+        in production is ~51 KB — which is the exact shape that produced the
+        transport failure.
+        """
+        req = await repo.create_request(
+            title="Large Details Test",
+            org_id=str(test_organization["id"]),
+            description="Oversized detail payload",
+            created_by=str(auth_user["id"]),
+        )
+        request_id = str(req["id"])
+        task_ids = []
+        async with db_pool.acquire() as conn:
+            for i in range(20):
+                task = await repo.create_task(
+                    request_id=request_id,
+                    title=f"Task {i}",
+                    org_id=str(test_organization["id"]),
+                    sequence_order=i,
+                )
+                task_ids.append(str(task["id"]))
+                await conn.execute(
+                    "UPDATE tasks SET status = 'completed', result = $2 "
+                    "WHERE id = $1::uuid",
+                    task["id"],
+                    f"result-{i}-" + ("x" * 50_000),
+                )
+        return request_id, task_ids
+
+    @pytest.mark.asyncio
+    async def test_unbounded_detail_payload_would_exceed_the_frame(
+        self, repo, large_request, auth_user
+    ):
+        """Sanity: the fixture really does reproduce the transport defect."""
+        request_id, _ = large_request
+        req = await repo.get_request_with_tasks(
+            request_id, str(auth_user["organization_id"])
+        )
+        req["reviews"] = []
+        raw = json.dumps(req, default=requests_module._detail_json_default)
+        assert len(raw.encode("utf-8")) > 1_048_576
+
+    @pytest.mark.asyncio
+    async def test_detail_stays_under_the_sse_frame_limit(self, mcp, large_request):
+        """The bound holds server-side even though the limit is client-side."""
+        request_id, task_ids = large_request
+        raw = await _raw_call(mcp, "get_request_details", {"request_id": request_id})
+        assert len(raw.encode("utf-8")) < 1_048_576
+        # Bounded to the budget, not merely to the hard limit.
+        assert len(raw.encode("utf-8")) <= 900_000
+
+        body = json.loads(raw)
+        # Everything the planner reasons on survives the bound.
+        assert body["title"] == "Large Details Test"
+        assert body["status"]
+        assert len(body["tasks"]) == 20
+        assert len(body["task_tree"]) == 20
+        assert {t["id"] for t in body["tasks"]} == {
+            t["id"] for t in body["task_tree"]
+        }
+        assert all(t["status"] == "completed" for t in body["tasks"])
+        assert body["stats"]["total"] == 20
+        assert body["reviews"] == []
+
+    @pytest.mark.asyncio
+    async def test_truncated_task_names_how_to_get_full_output(
+        self, mcp, large_request
+    ):
+        request_id, task_ids = large_request
+        body = await _call(mcp, "get_request_details", {"request_id": request_id})
+
+        assert body["result_text_bounded"] is True
+        assert body["result_bytes_original"] > 1_000_000
+        assert body["result_bytes_returned"] < body["result_bytes_original"]
+        assert body["result_truncated_task_ids"]
+        assert "full_result_task_ids" in body["results_note"]
+
+        task = body["tasks"][0]
+        assert task["result_truncated"] is True
+        assert task["result_bytes"] == len("result-0-" + ("x" * 50_000))
+        assert task["result_chars"] > len(task["result"])
+        assert task["id"] in task["result_full_fetch"]
+        assert "full_result_task_ids" in task["result_full_fetch"]
+        assert "request_id" in task["result_full_fetch"]
+        # The task_tree copy is the same dict, so it carries the marker too.
+        assert body["task_tree"][0]["result_truncated"] is True
+
+    @pytest.mark.asyncio
+    async def test_full_result_opt_in_returns_the_named_task_untruncated(
+        self, mcp, large_request
+    ):
+        request_id, task_ids = large_request
+        body = await _call(
+            mcp,
+            "get_request_details",
+            {"request_id": request_id, "full_result_task_ids": [task_ids[0]]},
+        )
+        named = body["tasks"][0]
+        assert "result_truncated" not in named
+        assert named["result"] == "result-0-" + ("x" * 50_000)
+        # Every other task stays bounded — one call never returns all output.
+        assert body["tasks"][1]["result_truncated"] is True
+        assert body["result_truncated_task_ids"] == task_ids[1:]
+
+    @pytest.mark.asyncio
+    async def test_full_result_opt_in_over_budget_names_the_error(
+        self, mcp, large_request
+    ):
+        request_id, task_ids = large_request
+        with pytest.raises(ToolError) as excinfo:
+            await _call(
+                mcp,
+                "get_request_details",
+                {"request_id": request_id, "full_result_task_ids": task_ids},
+            )
+        message = str(excinfo.value)
+        assert "full_result_task_ids" in message
+        assert "budget" in message
+        # The message names offending tasks and their sizes, not a bare
+        # transport failure.
+        assert any(task_id in message for task_id in task_ids)
+        assert "bytes" in message
+
+    @pytest.mark.asyncio
+    async def test_unknown_full_result_task_id_is_rejected(
+        self, mcp, request_id, auth_user
+    ):
+        with pytest.raises(ToolError) as excinfo:
+            await _call(
+                mcp,
+                "get_request_details",
+                {
+                    "request_id": request_id,
+                    "full_result_task_ids": ["00000000-0000-0000-0000-000000000001"],
+                },
+            )
+        assert "not tasks of request" in str(excinfo.value)
+
+    @pytest.mark.asyncio
+    async def test_small_request_shape_is_unchanged(
+        self, mcp, repo, db_pool, request_id, auth_user
+    ):
+        """A normal request is returned intact, with no bound markers."""
+        task = await repo.create_task(
+            request_id=request_id,
+            title="Small task",
+            org_id=str(auth_user["organization_id"]),
+            sequence_order=0,
+        )
+        async with db_pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE tasks SET status = 'completed', result = $2 "
+                "WHERE id = $1::uuid",
+                task["id"],
+                "short output",
+            )
+
+        body = await _call(mcp, "get_request_details", {"request_id": request_id})
+        assert body["tasks"][0]["result"] == "short output"
+        assert "result_truncated" not in body["tasks"][0]
+        assert "result_text_bounded" not in body
+        assert "results_note" not in body
+        assert len(body["tasks"]) == 1
+        assert len(body["task_tree"]) == 1
 
     @pytest.mark.asyncio
     async def test_not_found(self, mcp, auth_user):

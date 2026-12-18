@@ -716,6 +716,49 @@ def _missing_required_task_tools(
     )
 
 
+def _is_cli_launch_failure(reason: str | None) -> bool:
+    """True when a session never started because the CLI could not be launched.
+
+    An execve argv overflow (E2BIG) surfaces from the Claude Agent SDK as
+    ``Failed to start Claude Code: [Errno 7] Argument list too long``. It is a
+    launch failure, not a model failure: no turn ran, so no review decision
+    could possibly exist. Recognizing it lets the dispatcher name the cause on
+    the task instead of leaving the request to look silently undecided.
+    """
+    text = (reason or "").lower()
+    return (
+        "argument list too long" in text
+        or "[errno 7]" in text
+        or "e2big" in text
+        or "failed to start claude code" in text
+    )
+
+
+async def _record_review_launch_failure(
+    task_id: str, task: dict, reason: str | None
+) -> None:
+    """Name a review task's launch failure on the request timeline.
+
+    A review that never started leaves the request in ``review`` with no
+    decision. The request-level reconciliation only records a generic
+    "no recorded review decision" marker, which hides that the cause was a
+    process-launch failure. Emitting the ``request_review_manual_required``
+    marker here carries the reason instead — and reconciliation treats that
+    event as already present, so the generic note cannot replace it.
+    """
+    if not _is_cli_launch_failure(reason):
+        return
+    title = str(task.get("title") or "").strip().lower()
+    if title != REQUEST_REVIEW_TASK_TITLE.lower():
+        return
+    await RequestAPI.add_event(
+        task_id,
+        "request_review_manual_required",
+        f"Post-completion review could not launch: {(reason or '')[:1000]}",
+        {"reason": "review_launch_failed", "launch_failure": True},
+    )
+
+
 def _task_skips_tool_validation(agent_type: str | None) -> bool:
     """Return True for task agents whose success must never depend on tool calls."""
     return task_policy.task_skips_tool_validation(agent_type)
@@ -5546,8 +5589,14 @@ class LucentDaemon(
                         )
                     else:
                         await _needs_review_owned(task_id, interruption_reason, result=result)
+                        await _record_review_launch_failure(
+                            task_id, task, interruption_reason
+                        )
                 else:
                     await _needs_review_owned(task_id, interruption_reason, result=result)
+                    await _record_review_launch_failure(
+                        task_id, task, interruption_reason
+                    )
                 dispatched += 1
                 continue
 

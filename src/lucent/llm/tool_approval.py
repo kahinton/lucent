@@ -105,6 +105,10 @@ READ_ONLY_TOOLS: frozenset[str] = frozenset({
     "list_projects",
     "list_user_files",
     "read_user_file",
+    # A directory listing of the person's own machine, relayed to their
+    # connected client, only reads. Asking them to approve a listing they
+    # explicitly asked for is noise, so it never prompts in "ask" mode.
+    "local_list_directory",
     "fetch_open_meteo_forecast",
     # Asking the person a question is not a side effect.
     "ask_user",
@@ -532,6 +536,81 @@ class InteractionBroker:
         return ToolApprovalDecision(
             approved=decision == "approve", note=str(answer.get("note") or "")
         )
+
+    async def request_tool_result(
+        self,
+        *,
+        session_id: str | None,
+        tool_name: str,
+        tool_input: Any,
+        timeout_seconds: float,
+        turn_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Ask the connected client to run *tool_name* on its own machine.
+
+        Some tools cannot run server-side at all: reading a directory on the
+        person's laptop is the client's job, not the container's. This is the
+        same channel, the same pending map, and the same one-shot resolution as
+        an approval prompt — only the event type (`tool_execution_request`) and
+        the answer shape (`{"result": "..."}`) differ — so the browser's
+        ``/resolve`` and the CLI's result route remain the single delivery
+        path rather than a second future registry.
+
+        Returns ``None`` when no client is connected or nothing came back
+        inside *timeout_seconds*, so the calling tool can hand the model a
+        clean "no response" result instead of hanging the turn.
+
+        ``timeout_seconds`` is honoured exactly: the human-facing factory
+        floors its budget at five seconds, which is too coarse for a tool the
+        client is expected to answer immediately.
+        """
+        key = str(session_id or "").strip()
+        channel = self._channels.get(key)
+        if channel is None:
+            return None
+        bare = canonical_tool_name(tool_name) or str(tool_name or "")
+        timeout = max(0.05, float(timeout_seconds or 0))
+        pending = self._create_pending(
+            kind="tool_execution",
+            session_id=key,
+            user_id=channel.user_id,
+            tool_name=bare,
+            tool_input=tool_input,
+            question="",
+            choices=[],
+            allow_freeform=False,
+            header="",
+            timeout_seconds=max(1, int(timeout)),
+        )
+        pending.deadline = pending.created_at + timeout
+        channel.emit({
+            "type": "tool_execution_request",
+            **pending.public(),
+            "turn_id": turn_id,
+        })
+        answer = await self._await(pending)
+        if answer is None:
+            # Drop it so a result posted after the wait expired is a clean 404
+            # ("no longer waiting") rather than a 200 no one consumed.
+            self._pending.pop(pending.id, None)
+            channel.emit({
+                "type": "tool_execution_result",
+                "request_id": pending.id,
+                "session_id": key,
+                "turn_id": turn_id,
+                "tool": bare,
+                "status": "timed_out",
+            })
+            return None
+        channel.emit({
+            "type": "tool_execution_result",
+            "request_id": pending.id,
+            "session_id": key,
+            "turn_id": turn_id,
+            "tool": bare,
+            "status": "completed",
+        })
+        return {"result": str(answer.get("result") or "")}
 
     async def ask_questions(
         self,
