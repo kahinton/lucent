@@ -77,8 +77,10 @@ COMPACT_HINT = "/help · Enter · Tab · ^C · ^D"
 #: How a chat user opens the sections this summary counts, one keystroke from
 #: the prompt. Appended to the second line, and dropped before the hint itself
 #: is. ``/browse`` runs the same switcher, so the hint names the faster key.
-SECTION_HINT = "Ctrl-S sections"
-COMPACT_SECTION_HINT = "Ctrl-S"
+#: The direct jumps are named here too, so the mapping is learnable from the
+#: chrome alone — a shortcut nobody can discover is not a shortcut.
+SECTION_HINT = "Ctrl-S sections · ⌥1-5 jump"
+COMPACT_SECTION_HINT = "Ctrl-S · ⌥1-5"
 
 #: How often the state line re-reads the server, and the floor it may never go
 #: below. Seven small reads on a slow beat is a status line; on a fast one it
@@ -708,12 +710,27 @@ def build_key_bindings() -> KeyBindings:
     :data:`SECTION_REQUEST`; :meth:`InteractiveSession.read` draws the
     switcher and prompts again, which is what keeps this binding from having
     to nest one prompt inside another.
+
+    Alt-1..Alt-5 open a section directly and exit with the same kind of
+    sentinel (:func:`section_jump_request`). A terminal delivers Alt-N as
+    ``ESC`` followed by the digit, which prompt_toolkit parses as two keys, so
+    the binding is written as that pair. The chord carries the same
+    no-filter contract as Ctrl-S: it fires whatever the buffer holds, because
+    a modifier chord can never be part of the typed message. Escape was
+    already a meta prefix in the prompt's stock emacs bindings, so the pair
+    does not add a new key wait.
     """
     bindings = KeyBindings()
 
     @bindings.add(SECTION_KEY)
     def _open_sections(event: Any) -> None:
         event.app.exit(result=SECTION_REQUEST)
+
+    for number in range(1, SECTION_SHORTCUTS + 1):
+
+        @bindings.add("escape", str(number))
+        def _jump_to_section(event: Any, _index: int = number - 1) -> None:
+            event.app.exit(result=section_jump_request(_index))
 
     @bindings.add("c-c")
     def _interrupt_or_clear(event: Any) -> None:
@@ -833,7 +850,10 @@ def _open_completion_menu(current: str | None = None) -> None:
 # ---------------------------------------------------------------------------
 #
 # Ctrl-S opens a small chooser over the prompt; picking one draws that section
-# above the prompt until the user leaves it. This is the same section set the
+# above the prompt until the user leaves it. Alt-1..Alt-5 skip the chooser and
+# open a section directly, in the registry order the chooser lists. Both routes
+# end in the same :meth:`InlineSections.choose`, so there is one render path and
+# one return path. This is the same section set the
 # ``lucent-cli browse`` container presents, built from the same panes and
 # drawing through the same :class:`~lucent.cli.browse.BrowseState` — body
 # rendering, pane-first key dispatch, capture detection and footer live there,
@@ -847,6 +867,40 @@ SECTION_REQUEST = "\x00lucent:sections\x00"
 
 #: The one keystroke that opens the switcher. Tab stays completion's key.
 SECTION_KEY = "c-s"
+
+#: How many direct-jump shortcuts exist, one per section in registry order.
+#: Alt-1..Alt-5 map to the five sections the registry ships today. A registry
+#: with more sections simply has no shortcut past this number; a smaller one
+#: ignores the out-of-range jumps and shows the chooser instead.
+SECTION_SHORTCUTS = 5
+
+#: The sentinel prefix a direct jump exits the prompt with. Like
+#: :data:`SECTION_REQUEST` it carries NULs, so no submitted line can mean it.
+SECTION_JUMP_PREFIX = "\x00lucent:section:"
+
+
+def section_jump_request(index: int) -> str:
+    """The prompt's exit result for "open section *index*" (0-based)."""
+    return f"{SECTION_JUMP_PREFIX}{int(index)}\x00"
+
+
+def section_jump_index(line: str) -> int | None:
+    """The section index a submitted *line* asked to jump to, or ``None``.
+
+    Only a value produced by :func:`section_jump_request` matches: the
+    sentinel is NUL-framed so a typed line cannot accidentally select a
+    section.
+    """
+    if not line.startswith(SECTION_JUMP_PREFIX):
+        return None
+    body = line[len(SECTION_JUMP_PREFIX) :]
+    if not body.endswith("\x00"):
+        return None
+    digits = body[:-1]
+    if not digits.isdigit():
+        return None
+    return int(digits)
+
 
 #: The chooser's heading and its single footer affordance.
 CHOOSER_TITLE = "Sections"
@@ -961,11 +1015,21 @@ class SectionChooser:
         return None
 
     def render(self, width: int = 0) -> list[str]:
-        """The chooser as plain lines, one row per section."""
+        """The chooser as plain lines, one row per section.
+
+        Each row carries the shortcut that opens it straight from the prompt,
+        so the mapping is visible at the moment it is useful rather than
+        living in documentation. Sections past :data:`SECTION_SHORTCUTS` have
+        no shortcut and their rows end after the title.
+        """
         lines = ["", f"  {CHOOSER_TITLE}", ""]
+        title_width = max(len(entry.title) for entry in self.entries)
         for index, entry in enumerate(self.entries):
             marker = "> " if index == self.index else "  "
-            lines.append(f"  {marker}{entry.title}")
+            row = f"  {marker}{entry.title:<{title_width}}"
+            if index < SECTION_SHORTCUTS:
+                row = f"{row}  ⌥{index + 1}"
+            lines.append(row.rstrip())
         lines.append("")
         if width > 0:
             lines = [line[:width] for line in lines]
@@ -987,6 +1051,7 @@ class InlineSections:
         self,
         entries: Sequence[SectionEntry],
         *,
+        start: int | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         wall: Callable[[], float] = time.time,
     ) -> None:
@@ -995,6 +1060,10 @@ class InlineSections:
         self.entry: SectionEntry | None = None
         self._monotonic = monotonic
         self._wall = wall
+        # A direct shortcut passes its section here, so the chooser is never
+        # painted for a jump. An out-of-range index leaves the chooser up.
+        if start is not None:
+            self.open_at(start)
 
     @property
     def mode(self) -> str:
@@ -1016,6 +1085,20 @@ class InlineSections:
             wall=self._wall,
         )
         return self.entry
+
+    def open_at(self, index: int) -> SectionEntry | None:
+        """Show the section at *index*, replacing any section already shown.
+
+        This is the one place a shortcut becomes a view: it moves the chooser
+        highlight and reuses :meth:`choose`, so a jump and a pick render and
+        return identically. An out-of-range index is a no-op that returns
+        ``None`` — a shortcut past the registry's last section leaves the
+        chooser available rather than inventing an empty view.
+        """
+        if not 0 <= index < len(self.chooser.entries):
+            return None
+        self.chooser.index = index
+        return self.choose()
 
     def cancel(self) -> None:
         """Return to choosing; only meaningful before a section was picked."""
@@ -1131,6 +1214,7 @@ def build_sections_application(
 def run_sections(
     *,
     panes: Sequence[Any] | None = None,
+    start: int | None = None,
     json_mode: bool = False,
     stdin: TextIO | None = None,
     stdout: TextIO | None = None,
@@ -1144,6 +1228,11 @@ def run_sections(
     written to stdout, exactly as ``lucent-cli browse`` refuses: ``--json``
     is one object per line, and a pipe has no screen to draw above. A refused
     run returns 2 with one plain line on stderr and never blocks on a key.
+
+    *start* is the 0-based section a direct shortcut asked for. It is applied
+    through :meth:`InlineSections.open_at`, so the chooser is skipped but the
+    section renders and returns exactly as a picked one does; an index past
+    the registry falls back to the chooser.
 
     ``input``/``output`` are the prompt_toolkit objects a live prompt already
     owns; tests supply a pipe input and a dummy output. When they are absent
@@ -1176,7 +1265,7 @@ def run_sections(
         print("lucent-cli: no sections are available.", file=errors)
         return 2
 
-    viewer = InlineSections(entries)
+    viewer = InlineSections(entries, start=start)
     try:
         build_sections_application(viewer, input=input, output=output).run()
     except KeyboardInterrupt:
@@ -1286,10 +1375,12 @@ class InteractiveSession:
     def read(self, state: PromptState) -> str:
         """Read one submitted line.
 
-        Ctrl-S makes the prompt exit with :data:`SECTION_REQUEST`; the
-        switcher is then drawn, and the same prompt is opened again below it.
-        Nesting one prompt_toolkit application inside another is what this
-        loop exists to avoid — the transcript between them stays intact.
+        Ctrl-S makes the prompt exit with :data:`SECTION_REQUEST`, and
+        Alt-1..Alt-5 with a :func:`section_jump_request`; the switcher is then
+        drawn — at the chooser, or at the named section — and the same prompt
+        is opened again below it. Nesting one prompt_toolkit application
+        inside another is what this loop exists to avoid — the transcript
+        between them stays intact.
 
         Raises ``EOFError`` on Ctrl-D and ``KeyboardInterrupt`` on a Ctrl-C at
         an empty prompt, exactly as ``input()`` does, so the REPL keeps one
@@ -1302,17 +1393,25 @@ class InteractiveSession:
             line = self._session.prompt(
                 message=prompt_message(self.status, state.prompt)
             )
-            if line != SECTION_REQUEST:
+            jump = section_jump_index(line)
+            if jump is None and line != SECTION_REQUEST:
                 return line
-            self.open_sections()
+            # The chooser path keeps calling the no-argument entry point, so
+            # Ctrl-S remains the same call it always was; only a jump names a
+            # section.
+            if jump is None:
+                self.open_sections()
+            else:
+                self.open_sections(index=jump)
 
-    def open_sections(self) -> int:
+    def open_sections(self, index: int | None = None) -> int:
         """Draw the inline section switcher, then let the caller re-prompt.
 
-        Returns the switcher's exit code (0 for a normal close, 2 when it
-        could not run). A pane supplier that fails costs one reported line,
-        never the REPL. The prompt's own input and output are handed over so
-        the switcher draws on the terminal the prompt already owns.
+        *index* is the 0-based section a direct shortcut named; ``None`` opens
+        the chooser. Returns the switcher's exit code (0 for a normal close, 2
+        when it could not run). A pane supplier that fails costs one reported
+        line, never the REPL. The prompt's own input and output are handed
+        over so the switcher draws on the terminal the prompt already owns.
         """
         panes: Sequence[Any] | None = None
         if self._sections is not None:
@@ -1327,6 +1426,7 @@ class InteractiveSession:
                 return 2
         return run_sections(
             panes=panes,
+            start=index,
             input=self._session.input,
             output=self._session.output,
         )
@@ -1555,8 +1655,10 @@ __all__ = [
     "MIN_CHROME_REFRESH_SECONDS",
     "PromptState",
     "SECTION_HINT",
+    "SECTION_JUMP_PREFIX",
     "SECTION_KEY",
     "SECTION_REQUEST",
+    "SECTION_SHORTCUTS",
     "SLASH_COMMANDS",
     "STATE_FIELDS",
     "SectionChooser",
@@ -1575,6 +1677,8 @@ __all__ = [
     "fuzzy_rank",
     "prompt_message",
     "run_sections",
+    "section_jump_index",
+    "section_jump_request",
     "section_key_name",
     "split_completion_context",
     "toolbar_fragments",

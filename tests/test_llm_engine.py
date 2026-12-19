@@ -700,8 +700,146 @@ class TestLangChainEngine:
         assert result is None
         assert all(event.type != SessionEventType.SESSION_IDLE for event in events)
         assert [event.content for event in events if event.type == SessionEventType.ERROR] == [
-            "LangChain tool round limit (3) reached before a final response"
+            "LangChain tool round limit (3) reached before a final response. The "
+            "session was interrupted to stop a repeating tool loop; raise "
+            "langchain.max_tool_rounds if this turn legitimately needs more rounds."
         ]
+
+    @pytest.mark.asyncio
+    async def test_nonexistent_tool_loop_terminates_at_the_default_round_limit(
+        self, monkeypatch
+    ):
+        """A model stuck on a tool that does not exist is bounded by default.
+
+        Regression for the 2026-12-18 runaway: ``langchain.max_tool_rounds``
+        defaulted to 0 == unlimited, so a model that kept requesting a tool
+        missing from every surface re-called the provider until the 3600s
+        session timeout (1,591 calls in task d0e95804).
+        """
+        from langchain_core.messages import AIMessage
+
+        from lucent import settings as runtime_settings
+        from lucent.llm import langchain_engine
+        from lucent.llm.langchain_engine import LangChainEngine
+
+        monkeypatch.delenv("LUCENT_LANGCHAIN_MAX_TOOL_ROUNDS", raising=False)
+        runtime_settings.clear_runtime_setting_cache()
+        default_rounds = runtime_settings.langchain_max_tool_rounds()
+        assert default_rounds > 0, "the default must bound the loop"
+
+        class FakeChatModel:
+            def __init__(self):
+                self.calls = 0
+
+            def bind_tools(self, _schemas):
+                return self
+
+            async def astream(self, _messages):
+                self.calls += 1
+                yield AIMessage(
+                    content="",
+                    tool_calls=[{
+                        "name": "tool_that_does_not_exist",
+                        "args": {"query": "x"},
+                        "id": f"call-{self.calls}",
+                    }],
+                )
+
+        chat_model = FakeChatModel()
+
+        async def fake_get_chat_model(*_args, **_kwargs):
+            return chat_model
+
+        monkeypatch.setattr(langchain_engine, "_get_chat_model", fake_get_chat_model)
+        engine = LangChainEngine()
+
+        events = []
+        result = await engine.run_session_streaming(
+            model="test-model",
+            system_message="system",
+            prompt="do the thing",
+            mcp_config=None,
+            on_event=events.append,
+        )
+
+        # Terminated in a bounded number of provider calls, not by a timeout.
+        assert chat_model.calls == default_rounds
+        assert result is None
+        errors = [e for e in events if e.type == SessionEventType.ERROR]
+        assert len(errors) == 1
+        assert errors[0].content == (
+            f"LangChain tool round limit ({default_rounds}) reached before a final "
+            f"response; {default_rounds} of those calls requested a tool that is not "
+            "available (last: tool_that_does_not_exist). The session was interrupted "
+            "to stop a repeating tool loop; raise langchain.max_tool_rounds if this "
+            "turn legitimately needs more rounds."
+        )
+
+    @pytest.mark.asyncio
+    async def test_unavailable_tool_call_is_emitted_and_turn_continues(self, monkeypatch, caplog):
+        """The unavailable-tool branch emits TOOL_CALL/TOOL_RESULT and a warning."""
+        import logging
+
+        from langchain_core.messages import AIMessage
+
+        from lucent.llm import langchain_engine
+        from lucent.llm.langchain_engine import LangChainEngine
+
+        class FakeChatModel:
+            def __init__(self):
+                self.calls = 0
+
+            def bind_tools(self, _schemas):
+                return self
+
+            async def astream(self, _messages):
+                self.calls += 1
+                if self.calls == 1:
+                    yield AIMessage(
+                        content="",
+                        tool_calls=[{
+                            "name": "tool_that_does_not_exist",
+                            "args": {},
+                            "id": "call-1",
+                        }],
+                    )
+                    return
+                yield AIMessage(content="done")
+
+        async def fake_get_chat_model(*_args, **_kwargs):
+            return FakeChatModel()
+
+        monkeypatch.setattr(langchain_engine, "_get_chat_model", fake_get_chat_model)
+        monkeypatch.setattr(logging.getLogger("lucent"), "propagate", True)
+        caplog.set_level(logging.WARNING, logger="lucent.llm.langchain")
+
+        engine = LangChainEngine()
+        events = []
+        result = await engine.run_session_streaming(
+            model="test-model",
+            system_message="system",
+            prompt="do the thing",
+            mcp_config=None,
+            on_event=events.append,
+        )
+
+        # A single bad request does not fail or truncate the turn.
+        assert result == "done"
+        assert not [e for e in events if e.type == SessionEventType.ERROR]
+
+        tool_calls = [e for e in events if e.type == SessionEventType.TOOL_CALL]
+        tool_results = [e for e in events if e.type == SessionEventType.TOOL_RESULT]
+        assert [e.tool_name for e in tool_calls] == ["tool_that_does_not_exist"]
+        assert [e.tool_name for e in tool_results] == ["tool_that_does_not_exist"]
+        assert tool_results[0].tool_output == (
+            "Error calling tool tool_that_does_not_exist: tool is not available"
+        )
+
+        warnings = [
+            r for r in caplog.records
+            if "requested unavailable tool" in r.message
+        ]
+        assert warnings and "tool_that_does_not_exist" in warnings[0].message
 
     @pytest.mark.asyncio
     async def test_builtin_tools_are_bound_and_executed(self, tmp_path, monkeypatch):

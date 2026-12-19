@@ -248,6 +248,7 @@ async def build_turn(
     surface: str,
     model: str | None = None,
     reasoning_effort: str | None = None,
+    reasoning_effort_explicit: bool = False,
     agent_id: str | None = None,
     page_context: dict[str, Any] | None = None,
     session_token: str | None = None,
@@ -306,7 +307,10 @@ async def build_turn(
     )
     if not model:
         model = defaults.get("model")
-    if not reasoning_effort:
+    # An explicit value — including an explicit null, which clears a stored
+    # preference — is used verbatim. Only an absent value falls back to the
+    # conversation's saved default.
+    if not reasoning_effort and not reasoning_effort_explicit:
         reasoning_effort = defaults.get("reasoning_effort")
     if not agent_id:
         agent_id = defaults.get("agent_id")

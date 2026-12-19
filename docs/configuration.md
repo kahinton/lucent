@@ -513,7 +513,7 @@ With the vector arm on, `similarity_score` is `0.70 × lexical + 0.30 × cosine 
 |----------|---------|-------------|
 | `LUCENT_SESSION_TIMEOUT` | `3600` | Overall session timeout in seconds (1 hour) |
 | `LUCENT_SESSION_IDLE_TIMEOUT` | `300` | Idle session timeout in seconds (5 minutes) |
-| `LUCENT_LANGCHAIN_MAX_TOOL_ROUNDS` | `0` | Maximum consecutive LangChain tool-call rounds per session. `0` is unlimited; a positive value from `1–1000` interrupts and requeues the task on exhaustion rather than marking it complete. |
+| `LUCENT_LANGCHAIN_MAX_TOOL_ROUNDS` | `100` | Maximum consecutive LangChain tool-call rounds per session. The default bound interrupts and requeues the task on exhaustion rather than marking it complete; `0` disables the bound (a looping model is then limited only by the session timeout). |
 | `LUCENT_WATCHDOG_TIMEOUT` | `900` | Watchdog timeout for stuck sessions (15 minutes) |
 | `LUCENT_MAX_RESULT_LENGTH` | `8000` | Maximum characters stored from sub-agent results |
 

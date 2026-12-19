@@ -1268,9 +1268,15 @@ def validate_fusion_config(
 #     must proceed; without this, every gated plan deadlocks behind its own
 #     gate stop, because that level has no 'completed' row.
 #   * 'cancelled' and 'failed' keep their existing behaviour exactly — a
-#     strict level still blocks on them. Widening this set any further would
-#     silently let a failed or cancelled prerequisite through, so it stays
-#     exactly one status wider than it was.
+#     strict level still blocks later *work* on them. Widening this set any
+#     further would silently let a failed or cancelled prerequisite through,
+#     so it stays exactly one status wider than it was.
+#   * The daemon's post-completion review task is exempt from the per-level
+#     success gate entirely (it is still subject to the unfinished-predecessor
+#     clause). A review is a function of the whole request, not a later work
+#     stage, and the request only reaches `review` after all work has settled.
+#     Without the exemption, cancelling an intermediate stage — which request
+#     owners do routinely — strands the request in `review` forever.
 DISPATCHABLE_TASKS_FROM = "FROM tasks t JOIN requests r ON t.request_id = r.id"
 
 DISPATCHABLE_TASK_PREDICATE = """t.organization_id = $1
@@ -1288,28 +1294,42 @@ DISPATCHABLE_TASK_PREDICATE = """t.organization_id = $1
                                                      'short_circuited'
                                                  )
                                          )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM (
-                           SELECT DISTINCT sequence_order AS seq
-                           FROM tasks
-                           WHERE request_id = t.request_id
-                             AND sequence_order < t.sequence_order
-                       ) earlier_seqs
-                       WHERE NOT EXISTS (
-                           SELECT 1 FROM tasks t2
-                           WHERE t2.request_id = t.request_id
-                             AND t2.sequence_order = earlier_seqs.seq
-                             AND CASE COALESCE(r.dependency_policy, 'strict')
-                                 WHEN 'permissive'
-                                   THEN t2.status IN (
-                                       'completed', 'failed', 'cancelled',
-                                       'short_circuited'
-                                   )
-                                 ELSE t2.status IN (
-                                     'completed', 'short_circuited'
-                                 )
-                                 END
-                       )
+                     AND (
+                         -- A post-completion review is a function of the whole
+                         -- request, not a later work stage: `_check_request_completion`
+                         -- only creates it once every work task has settled. The
+                         -- per-level success gate exists so a later *work* stage
+                         -- does not run on an incomplete one, and applying it to
+                         -- the review would strand any request whose intermediate
+                         -- stage the owner cancelled (e.g. a duplicate) in
+                         -- `review` forever. The unfinished-predecessor clause
+                         -- above still applies, so a review cannot run while
+                         -- earlier work is actually pending or running.
+                         t.agent_type = 'request-review'
+                         OR t.title = 'Post-completion review'
+                         OR NOT EXISTS (
+                           SELECT 1 FROM (
+                               SELECT DISTINCT sequence_order AS seq
+                               FROM tasks
+                               WHERE request_id = t.request_id
+                                 AND sequence_order < t.sequence_order
+                           ) earlier_seqs
+                           WHERE NOT EXISTS (
+                               SELECT 1 FROM tasks t2
+                               WHERE t2.request_id = t.request_id
+                                 AND t2.sequence_order = earlier_seqs.seq
+                                 AND CASE COALESCE(r.dependency_policy, 'strict')
+                                     WHEN 'permissive'
+                                       THEN t2.status IN (
+                                           'completed', 'failed', 'cancelled',
+                                           'short_circuited'
+                                       )
+                                     ELSE t2.status IN (
+                                         'completed', 'short_circuited'
+                                     )
+                                     END
+                           )
+                         )
                      )"""
 
 
@@ -1333,28 +1353,42 @@ REMOTE_DISPATCHABLE_TASK_PREDICATE = """t.organization_id = $1
                                  'short_circuited'
                              )
                      )
-                     AND NOT EXISTS (
-                       SELECT 1 FROM (
-                           SELECT DISTINCT sequence_order AS seq
-                           FROM tasks
-                           WHERE request_id = t.request_id
-                             AND sequence_order < t.sequence_order
-                       ) earlier_seqs
-                       WHERE NOT EXISTS (
-                           SELECT 1 FROM tasks t2
-                           WHERE t2.request_id = t.request_id
-                             AND t2.sequence_order = earlier_seqs.seq
-                             AND CASE COALESCE(r.dependency_policy, 'strict')
-                                 WHEN 'permissive'
-                                   THEN t2.status IN (
-                                       'completed', 'failed', 'cancelled',
-                                       'short_circuited'
-                                   )
-                                 ELSE t2.status IN (
-                                     'completed', 'short_circuited'
-                                 )
-                                 END
-                       )
+                     AND (
+                         -- A post-completion review is a function of the whole
+                         -- request, not a later work stage: `_check_request_completion`
+                         -- only creates it once every work task has settled. The
+                         -- per-level success gate exists so a later *work* stage
+                         -- does not run on an incomplete one, and applying it to
+                         -- the review would strand any request whose intermediate
+                         -- stage the owner cancelled (e.g. a duplicate) in
+                         -- `review` forever. The unfinished-predecessor clause
+                         -- above still applies, so a review cannot run while
+                         -- earlier work is actually pending or running.
+                         t.agent_type = 'request-review'
+                         OR t.title = 'Post-completion review'
+                         OR NOT EXISTS (
+                           SELECT 1 FROM (
+                               SELECT DISTINCT sequence_order AS seq
+                               FROM tasks
+                               WHERE request_id = t.request_id
+                                 AND sequence_order < t.sequence_order
+                           ) earlier_seqs
+                           WHERE NOT EXISTS (
+                               SELECT 1 FROM tasks t2
+                               WHERE t2.request_id = t.request_id
+                                 AND t2.sequence_order = earlier_seqs.seq
+                                 AND CASE COALESCE(r.dependency_policy, 'strict')
+                                     WHEN 'permissive'
+                                       THEN t2.status IN (
+                                           'completed', 'failed', 'cancelled',
+                                           'short_circuited'
+                                       )
+                                     ELSE t2.status IN (
+                                         'completed', 'short_circuited'
+                                     )
+                                     END
+                           )
+                         )
                      )"""
 
 
@@ -4592,6 +4626,12 @@ class RequestRepository:
         non-'completed' status a strict level accepts: a gate that decides
         not to act settles its level successfully, so the next level must
         proceed rather than deadlock behind a level that can never complete.
+
+        The daemon's post-completion review task is exempt from the per-level
+        gate entirely: it judges a request whose work has already settled, so
+        a cancelled intermediate level must not bar it. The unfinished-
+        predecessor clause still applies — a review never runs while earlier
+        work is pending or running.
         """
         base = f"""{DISPATCHABLE_TASKS_FROM}
                    WHERE {DISPATCHABLE_TASK_PREDICATE}"""

@@ -71,6 +71,53 @@ def _describe_provider_error(model: str, error: BaseException) -> str:
     return message
 
 
+async def _audit_unavailable_tool_call(
+    *,
+    tool_name: str,
+    tool_args: Any,
+    result: str,
+    round_number: int,
+    max_tool_rounds: int,
+    audit_context: dict[str, Any] | None,
+) -> None:
+    """Write a ``tool_call_audit_log`` row for a tool name the model invented.
+
+    Lucent's own tools are audited inside the MCP server, but a name that
+    exists on no surface never reaches it — so without this write a
+    "keep calling a tool that isn't there" loop shows up only in the token
+    ledger. Best-effort by design: an audit failure is logged and must never
+    change the outcome of the turn.
+    """
+    context = dict(audit_context or {})
+    if not context.get("organization_id"):
+        # Nothing to attribute the row to; the warning log is the record.
+        return
+    try:
+        from lucent.db import get_pool
+        from lucent.db.tool_audit import ToolAuditRepository, classify_tool_result
+
+        status, failure_class, error_message = classify_tool_result(result)
+        await ToolAuditRepository(await get_pool()).log_tool_call(
+            tool_name=tool_name,
+            status=status,
+            source="langchain.unavailable_tool",
+            input_payload=tool_args,
+            output_payload=result,
+            failure_class=failure_class,
+            error_message=error_message,
+            context={**context, "engine": "langchain"},
+            metadata={
+                "unavailable_tool": True,
+                "round": round_number,
+                "max_tool_rounds": max_tool_rounds or None,
+            },
+        )
+    except Exception:  # noqa: BLE001 — observability never fails the turn
+        logger.warning(
+            "Failed to audit unavailable tool request %r", tool_name, exc_info=True
+        )
+
+
 # Provider mapping: our model IDs → LangChain provider + provider model ID
 # The Copilot SDK uses short names; direct API providers need different IDs.
 PROVIDER_MODEL_MAP: dict[str, tuple[str, str]] = {
@@ -940,7 +987,20 @@ class LangChainEngine(LLMEngine):
             max_tool_rounds = runtime_settings.langchain_max_tool_rounds(
                 organization_id=organization_id
             )
-            tool_rounds = range(max_tool_rounds) if max_tool_rounds else count()
+            if max_tool_rounds > 0:
+                tool_rounds = range(max_tool_rounds)
+            else:
+                # Explicit operator opt-out (0). Loud once per turn so an
+                # unbounded loop is at least attributable in the log — the
+                # 2026-12-18 runaway (task d0e95804) left no other trace.
+                logger.warning(
+                    "LangChain tool-round limit is disabled "
+                    "(langchain.max_tool_rounds=0); a looping model is bounded "
+                    "only by the session timeout"
+                )
+                tool_rounds = count()
+            unavailable_tool_requests = 0
+            last_unavailable_tool: str | None = None
             for _round in tool_rounds:
                 before_model = await hook_manager.before_model_call(
                     messages=_messages_for_hooks(messages),
@@ -1105,7 +1165,49 @@ class LangChainEngine(LLMEngine):
                         and tool_name not in tool_to_bridge
                         and tool_name not in managed_tool_to_definition
                     ):
+                        # A name that is on none of the three surfaces never
+                        # reaches an MCP server, so the MCP-layer audit never
+                        # sees it. Before 2026-12-18 this branch also emitted no
+                        # event, which is why a model that kept asking for a
+                        # tool that does not exist could burn the whole session
+                        # timeout (1,591 provider calls in task d0e95804) and
+                        # leave nothing in tool_call_audit_log. Emit the normal
+                        # TOOL_CALL/TOOL_RESULT pair and record the row here.
                         result = f"Error calling tool {tool_name}: tool is not available"
+                        unavailable_tool_requests += 1
+                        last_unavailable_tool = tool_name
+                        logger.warning(
+                            "Model requested unavailable tool %r (round %d of %s; "
+                            "%d tool(s) on the composed surface)",
+                            tool_name,
+                            _round + 1,
+                            max_tool_rounds or "unlimited",
+                            len(tool_schemas),
+                        )
+                        if on_event:
+                            on_event(
+                                SessionEvent(
+                                    type=SessionEventType.TOOL_CALL,
+                                    tool_name=tool_name,
+                                    tool_input=tool_args,
+                                )
+                            )
+                        await _audit_unavailable_tool_call(
+                            tool_name=tool_name,
+                            tool_args=tool_args,
+                            result=result,
+                            round_number=_round + 1,
+                            max_tool_rounds=max_tool_rounds,
+                            audit_context=audit_context,
+                        )
+                        if on_event:
+                            on_event(
+                                SessionEvent(
+                                    type=SessionEventType.TOOL_RESULT,
+                                    tool_name=tool_name,
+                                    tool_output=result[:300],
+                                )
+                            )
                         messages.append(ToolMessage(content=result, tool_call_id=tool_id))
                         continue
 
@@ -1224,10 +1326,20 @@ class LangChainEngine(LLMEngine):
                         )
                     )
             else:
-                raise _ToolRoundLimitExceeded(
-                    "LangChain tool round limit "
-                    f"({max_tool_rounds}) reached before a final response"
+                detail = ""
+                if unavailable_tool_requests:
+                    detail = (
+                        f"; {unavailable_tool_requests} of those calls requested a "
+                        f"tool that is not available (last: {last_unavailable_tool})"
+                    )
+                limit_message = (
+                    f"LangChain tool round limit ({max_tool_rounds}) reached before "
+                    f"a final response{detail}. The session was interrupted to stop "
+                    "a repeating tool loop; raise langchain.max_tool_rounds if this "
+                    "turn legitimately needs more rounds."
                 )
+                logger.error(limit_message)
+                raise _ToolRoundLimitExceeded(limit_message)
 
             if on_event:
                 on_event(SessionEvent(type=SessionEventType.SESSION_IDLE))

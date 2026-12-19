@@ -249,11 +249,14 @@ def test_daemon_source_reload_is_disabled_by_default(monkeypatch):
     assert definition.requires_restart is True
 
 
-def test_langchain_tool_round_limit_defaults_to_unlimited_and_accepts_env_override(monkeypatch):
+def test_langchain_tool_round_limit_defaults_to_a_bound_and_accepts_env_override(
+    monkeypatch,
+):
     monkeypatch.delenv("LUCENT_LANGCHAIN_MAX_TOOL_ROUNDS", raising=False)
     runtime_settings.clear_runtime_setting_cache()
 
-    assert runtime_settings.langchain_max_tool_rounds() == 0
+    # Default is a positive bound: 0 == unlimited was the runaway-loop defect.
+    assert runtime_settings.langchain_max_tool_rounds() == 100
 
     monkeypatch.setenv("LUCENT_LANGCHAIN_MAX_TOOL_ROUNDS", "250")
     assert runtime_settings.langchain_max_tool_rounds() == 250

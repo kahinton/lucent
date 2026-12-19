@@ -494,6 +494,15 @@ CLI_ALLOWED_ROUTES: tuple[tuple[str, str], ...] = (
     ("POST", r"^/api/remotes/[^/]+/(?:rotate-token|requeue-tasks)/?$"),
     # Usage.
     ("GET", r"^/api/usage(?:/.*)?$"),
+    # Sandboxes — read-only discovery of what a terminal user may run. Only the
+    # instance list and the template reads are admitted. Every mutation
+    # (create/launch/stop/exec/files, template create/update/delete, and the
+    # approve/reject decisions) stays outside the allowlist on purpose: a human
+    # CLI key must not be able to provision, start, or change compute. The
+    # quota endpoint is control-plane accounting and stays out too.
+    ("GET", r"^/api/sandboxes/?$"),
+    ("GET", r"^/api/sandboxes/templates/?$"),
+    ("GET", r"^/api/sandboxes/templates/[^/]+/?$"),
     # Cheap credential probe used by the CLI at startup.
     ("GET", r"^/api/auth/verify/?$"),
     # Self-revoke (`auth logout`) is called *with* the cli key being revoked,

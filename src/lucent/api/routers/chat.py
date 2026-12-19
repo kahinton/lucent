@@ -865,6 +865,11 @@ async def _generate_intro_summary(user: dict, pool) -> tuple[str, str, str]:
     validation_error = validate_model(model)
     if validation_error:
         raise RuntimeError(f"intro model validation failed: {validation_error}")
+    logger.info(
+        "Chat intro summary using model=%s (setting chat.intro_summary_model=%s)",
+        model,
+        model_override or "<unset>",
+    )
     engine = get_engine_for_model(model)
     result = await engine.run_session(
         model=model,
@@ -2265,9 +2270,15 @@ async def chat_stream_v2(
         selected_model = auto_choice.model_id
     else:
         selected_model = _resolve_chat_model(raw_model)
+    # Distinguish "absent" from "explicit null". An explicit null is the client
+    # asking to clear the conversation's stored preference (the UI's "default"
+    # option sends one); absent means "keep using what this conversation has
+    # saved". Collapsing both to None made clearing impossible: every turn
+    # re-resolved the stored value from the session row and wrote it back.
+    reasoning_effort_explicit = "reasoning_effort" in body.model_fields_set
     reasoning_effort = (
         body.reasoning_effort
-        if body.reasoning_effort is not None
+        if reasoning_effort_explicit
         else session_defaults.get("reasoning_effort")
     )
     agent_id = body.agent_id or session_defaults.get("agent_id")
@@ -2360,6 +2371,9 @@ async def chat_stream_v2(
             surface=body.surface,
             model=selected_model,
             reasoning_effort=reasoning_effort,
+            # An explicit null above is a deliberate clear: the builder must not
+            # re-apply the session value it was just asked to drop.
+            reasoning_effort_explicit=reasoning_effort_explicit,
             agent_id=agent_id,
             page_context=body.page_context,
             session_token=session_token,

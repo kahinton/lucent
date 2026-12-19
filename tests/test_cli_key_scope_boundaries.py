@@ -288,6 +288,91 @@ async def test_cli_key_reaches_users_me(raw_client, cli_key, test_user):
     assert response.json()["email"] == test_user["email"]
 
 
+# ── Sandboxes: reads admitted, compute denied ─────────────────────────────
+#
+# ``lucent-cli sandbox list``/``get`` need the template reads. Everything that
+# could start, stop, or change compute stays outside the ``cli`` allowlist: a
+# human CLI key must never be able to provision a sandbox.
+
+_SANDBOX_ID = "00000000-0000-4000-8000-0000000000ff"
+_SANDBOX_TEMPLATE_ID = "00000000-0000-4000-8000-0000000000fe"
+
+
+@pytest.mark.asyncio
+async def test_cli_key_reaches_sandbox_list_and_template_list(raw_client, cli_key):
+    """Both read endpoints are admitted; the payload is the shared envelope."""
+    _record, plain_key = cli_key
+    headers = _bearer(plain_key)
+
+    sandboxes = await raw_client.get("/api/sandboxes", headers=headers)
+    assert sandboxes.status_code == 200, sandboxes.text
+    assert isinstance(sandboxes.json().get("items"), list)
+
+    templates = await raw_client.get("/api/sandboxes/templates", headers=headers)
+    assert templates.status_code == 200, templates.text
+    body = templates.json()
+    assert isinstance(body.get("items"), list)
+    assert "sandboxes_enabled" in body
+
+
+@pytest.mark.asyncio
+async def test_cli_key_template_detail_is_admitted_but_clearance_driven(
+    raw_client, cli_key
+):
+    """An unknown id reaches the handler (404), not the allowlist (403).
+
+    This is the precise proof that ``sandbox get <id>`` is admitted even when
+    the caller has no template to look at: the refusal, if any, comes from the
+    clearance-driven repository rather than from the CLI scope.
+    """
+    _record, plain_key = cli_key
+    response = await raw_client.get(
+        f"/api/sandboxes/templates/{_SANDBOX_TEMPLATE_ID}",
+        headers=_bearer(plain_key),
+    )
+    assert response.status_code == 404, response.text
+    assert "does not allow this endpoint" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [
+        # Instance lifecycle — starting, stopping, and deleting compute.
+        ("POST", "/api/sandboxes"),
+        ("POST", f"/api/sandboxes/{_SANDBOX_ID}/exec"),
+        ("POST", f"/api/sandboxes/{_SANDBOX_ID}/stop"),
+        ("DELETE", f"/api/sandboxes/{_SANDBOX_ID}"),
+        ("GET", "/api/sandboxes/quota"),
+        # Template writes and the approval decisions.
+        ("POST", "/api/sandboxes/templates"),
+        ("PATCH", f"/api/sandboxes/templates/{_SANDBOX_TEMPLATE_ID}"),
+        ("DELETE", f"/api/sandboxes/templates/{_SANDBOX_TEMPLATE_ID}"),
+        ("POST", f"/api/sandboxes/templates/{_SANDBOX_TEMPLATE_ID}/approve"),
+        ("POST", f"/api/sandboxes/templates/{_SANDBOX_TEMPLATE_ID}/reject"),
+        ("POST", f"/api/sandboxes/templates/{_SANDBOX_TEMPLATE_ID}/launch"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_cli_key_cannot_mutate_sandboxes(raw_client, cli_key, method, path):
+    """Every sandbox mutation is refused by the allowlist, before any handler."""
+    _record, plain_key = cli_key
+    response = await raw_client.request(
+        method, path, headers=_bearer(plain_key), json={}
+    )
+    assert response.status_code == 403, f"{method} {path}: {response.text}"
+    assert "cli" in response.text
+
+
+@pytest.mark.asyncio
+async def test_cli_key_still_refused_on_admin_surfaces(raw_client, cli_key):
+    """Admitting sandbox reads must not open any administrative read."""
+    _record, plain_key = cli_key
+    for path in ("/api/admin/models", "/api/admin/backends", "/api/admin/engines"):
+        response = await raw_client.get(path, headers=_bearer(plain_key))
+        assert response.status_code == 403, f"{path}: {response.text}"
+        assert "cli" in response.text
+
+
 # ── Still-refused surfaces ────────────────────────────────────────────────
 
 

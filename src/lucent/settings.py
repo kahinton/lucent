@@ -1346,13 +1346,25 @@ _RUNTIME_SETTING_DEFINITIONS: tuple[RuntimeSettingDefinition, ...] = (
         key="langchain.max_tool_rounds",
         env_var="LUCENT_LANGCHAIN_MAX_TOOL_ROUNDS",
         value_type="integer",
-        default=0,
+        # Bounded by default since 2026-12-18. This used to default to 0 ==
+        # unlimited, which meant nothing except the 3600s session timeout
+        # stopped a model that kept re-calling the provider: one request-review
+        # session in task d0e95804 logged 1,591 provider calls. 100 rounds is
+        # far above a normal tool-using turn (the median session in
+        # tool_call_audit_log shows 5 tool calls) while capping a runaway at
+        # roughly 6% of that incident's damage. 0 is kept as an explicit
+        # operator opt-out, not a default.
+        default=100,
         title="LangChain maximum tool rounds",
         section="Models",
-        description="Maximum consecutive LangChain tool-call rounds before the session is interrupted; 0 is unlimited.",
+        description=(
+            "Maximum consecutive LangChain tool-call rounds before the session is "
+            "interrupted; 0 disables the bound."
+        ),
         help_text=(
-            "Leave at 0 for unlimited tool workflows. Set a positive limit to interrupt "
-            "looping models; exhaustion is recorded as a session interruption."
+            "Defaults to 100 rounds, which is enough for a normal tool-using turn and "
+            "stops a looping model. Set 0 only to disable the bound entirely; "
+            "exhaustion is reported as a session interruption."
         ),
         min_value=0,
         max_value=1000,

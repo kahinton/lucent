@@ -1374,6 +1374,81 @@ class TestListPendingTasks:
         with pytest.raises(ValueError, match="Invalid dependency_policy"):
             await _make_request(repo, org_id, dependency_policy="invalid")
 
+    async def test_review_task_dispatches_after_cancelled_intermediate_stage(
+        self, repo, org_id
+    ):
+        """A cancelled intermediate stage must not strand the review task.
+
+        Observed live on ad402342: seq 0 completed, seq 1 cancelled (a
+        duplicate the owner stopped), review task pending at seq 10000000.
+        Strict policy blocked the review forever because the cancelled level
+        has no 'completed' row. The review is not a later work stage — it
+        judges the settled request — so it must dispatch. (Work stages are
+        unaffected: ``test_strict_blocks_on_cancelled_predecessor`` still
+        pins the cancelled-level block for them.)
+        """
+        req = await _make_request(repo, org_id)
+        rid = str(req["id"])
+        first = await _make_task(repo, rid, org_id, title="Step 0", sequence_order=0)
+        duplicate = await _make_task(
+            repo, rid, org_id, title="Step 1 duplicate", sequence_order=1
+        )
+        review = await _make_task(
+            repo,
+            rid,
+            org_id,
+            title="Post-completion review",
+            agent_type="request-review",
+            sequence_order=10000000,
+        )
+        async with repo.pool.acquire() as conn:
+            await conn.execute(
+                "UPDATE tasks SET status = 'completed' WHERE id = $1",
+                first["id"],
+            )
+            await conn.execute(
+                "UPDATE tasks SET status = 'cancelled' WHERE id = $1",
+                duplicate["id"],
+            )
+        await repo.update_request_status(rid, "review", org_id=org_id)
+
+        pending = await repo.list_pending_tasks(org_id)
+        titles = [t["title"] for t in pending["items"]]
+        # The review is a function of the whole request: dispatch it.
+        assert "Post-completion review" in titles
+        assert str(review["id"]) in {str(t["id"]) for t in pending["items"]}
+
+    async def test_review_task_waits_for_running_earlier_stage(self, repo, org_id):
+        """The exemption is only from the per-level success gate.
+
+        A review cannot run while an earlier stage is genuinely still
+        executing: the review would judge partial output. The
+        unfinished-predecessor clause must still hold it back.
+        """
+        req = await _make_request(repo, org_id)
+        rid = str(req["id"])
+        first = await _make_task(repo, rid, org_id, title="Step 0", sequence_order=0)
+        await _make_task(
+            repo,
+            rid,
+            org_id,
+            title="Post-completion review",
+            agent_type="request-review",
+            sequence_order=10000000,
+        )
+        await repo.update_request_status(rid, "review", org_id=org_id)
+        await repo.claim_task(str(first["id"]), "inst-test", org_id=org_id)
+        await repo.start_task(str(first["id"]), org_id=org_id)
+
+        pending = await repo.list_pending_tasks(org_id)
+        titles = [t["title"] for t in pending["items"]]
+        assert "Post-completion review" not in titles
+
+        await repo.complete_task(str(first["id"]), "Done", org_id=org_id)
+        pending = await repo.list_pending_tasks(org_id)
+        titles = [t["title"] for t in pending["items"]]
+        assert "Post-completion review" in titles
+
     # ── retry scenario tests ─────────────────────────────────────────────
 
     async def test_strict_unblocks_when_retry_completes(self, repo, org_id):

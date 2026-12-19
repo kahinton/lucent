@@ -445,6 +445,37 @@ def _refresh_config_from_runtime_settings() -> None:
     ALLOW_GIT_COMMIT = runtime_settings.daemon_git_commit_allowed()
     ALLOW_GIT_PUSH = runtime_settings.daemon_git_push_allowed()
     MCP_URL = runtime_settings.daemon_mcp_url()
+    _log_effective_background_models()
+
+
+_LOGGED_BACKGROUND_MODELS: dict[str, str] | None = None
+
+
+def _log_effective_background_models() -> None:
+    """Log the effective background models once, whenever they change.
+
+    ``models.default_model``, ``models.daemon_model``,
+    ``requests.review_model`` and ``chat.intro_summary_model`` are four
+    independent keys, and the last two can silently diverge from the default.
+    Refreshes run every dispatch cycle, so this logs on change only: one line
+    at startup and one per settings change, never per cycle.
+    """
+    global _LOGGED_BACKGROUND_MODELS
+    effective = {
+        "default": runtime_settings.default_model_id() or "",
+        "daemon": MODEL,
+        "review": REQUEST_REVIEW_MODEL,
+        "intro_summary": runtime_settings.chat_intro_summary_model_id() or "",
+    }
+    if effective == _LOGGED_BACKGROUND_MODELS:
+        return
+    _LOGGED_BACKGROUND_MODELS = effective
+    log(
+        "Effective background models: "
+        + ", ".join(
+            f"{name}={value or '<unset>'}" for name, value in effective.items()
+        )
+    )
 
 
 def _resolve_default_model(preferred_model: str | None = None) -> str:

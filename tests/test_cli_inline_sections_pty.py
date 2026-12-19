@@ -327,6 +327,80 @@ def test_opening_and_closing_a_section_keeps_the_transcript(tmp_path: Path) -> N
         session.close()
 
 
+def test_alt_digit_jumps_straight_to_its_section(tmp_path: Path) -> None:
+    """``ESC 2`` — Option-2 — opens Requests without the chooser.
+
+    This is the wire form: a terminal sends Alt-2 as an escape byte followed
+    by ``2``, so the test sends those two bytes, not a prompt_toolkit key
+    name. If this passes, the chord works in a real terminal that has Option
+    as Meta.
+    """
+    session = PtySession([sys.executable, "-c", REPL_SCRIPT])
+    try:
+        assert session.wait_until(lambda data: b"lucent>" in data), plain(session.data)[-2000:]
+
+        session.send(b"\x1b2")
+        assert session.wait_until(lambda data: b"REQUESTS-BODY-MARKER" in data), plain(
+            session.data
+        )[-2000:]
+        # The chooser never painted: the shortcut is a jump, not a faster pick.
+        assert b"up/down choose" not in session.data
+
+        session.send(b"q")
+        assert session.wait_until(
+            lambda data: _prompt_returned_after(data, b"REQUESTS-BODY-MARKER")
+        ), plain(session.data)[-2000:]
+
+        session.send(b"/quit\r")
+        assert session.finish() == 0
+
+        # Scrollback survived the jump and the section frame is still there.
+        assert b"PRIOR-TRANSCRIPT-MARKER" in session.data
+        assert b"REQUESTS-BODY-MARKER" in session.data
+        assert ALT_SCREEN_ON not in session.data
+    finally:
+        session.close()
+
+
+def test_alt_digit_works_mid_draft_and_the_chooser_labels_the_shortcuts(
+    tmp_path: Path,
+) -> None:
+    session = PtySession([sys.executable, "-c", REPL_SCRIPT])
+    try:
+        assert session.wait_until(lambda data: b"lucent>" in data), plain(session.data)[-2000:]
+
+        # A half-typed message does not swallow the chord: it is a modifier
+        # chord, so it can never be part of the text.
+        session.send(b"a draft message")
+        session.send(b"\x1b4")  # Handoffs
+        assert session.wait_until(lambda data: b"HANDOFFS-BODY-MARKER" in data), plain(
+            session.data
+        )[-2000:]
+
+        session.send(b"q")
+        assert session.wait_until(
+            lambda data: _prompt_returned_after(data, b"HANDOFFS-BODY-MARKER")
+        ), plain(session.data)[-2000:]
+
+        # The chooser teaches its own mapping: every row names its shortcut.
+        session.send(b"\x13")
+        assert session.wait_until(lambda data: b"up/down choose" in data), plain(session.data)[
+            -2000:
+        ]
+        screen = _screen(session).text()
+        assert "Sections" in screen
+        for label in ("⌥1", "⌥2", "⌥3", "⌥4", "⌥5"):
+            assert label in screen, (label, screen[-1500:])
+
+        session.send(b"\x1b")
+        session.send(b"/quit\r")
+        assert session.finish() == 0
+
+        assert ALT_SCREEN_ON not in session.data
+    finally:
+        session.close()
+
+
 def test_a_section_key_is_handled_instead_of_quitting(tmp_path: Path) -> None:
     session = PtySession([sys.executable, "-c", REPL_SCRIPT])
     try:
